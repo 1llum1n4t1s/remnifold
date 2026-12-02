@@ -627,6 +627,61 @@ mod tests {
         }
     }
 
+    mod without_a_claude_hooks_target {
+        use super::*;
+
+        fn decide(
+            state: &State,
+            version: &str,
+            claude_hooks_target: bool,
+            detect: impl Fn(&str) -> Detection,
+        ) -> Option<Plan> {
+            plan_with_hooks_target(
+                state,
+                "/A.app/x",
+                version,
+                false,
+                McpMode::Auto,
+                |tool| tool == "claude",
+                detect,
+                claude_hooks_target,
+            )
+        }
+
+        fn only_codex_done() -> State {
+            done(&registered_state(), &["codex"])
+        }
+
+        #[test]
+        fn a_claude_skip_is_recorded_only_when_the_hooks_have_a_target() {
+            let plan = decide(&only_codex_done(), "1.0.0", true, served).unwrap();
+            assert_eq!(plan.skips, vec![("claude", SKIP_TOOLPORT)]);
+            assert!(!plan.fresh && !plan.logon && plan.tools.is_empty());
+        }
+
+        #[test]
+        fn a_lone_claude_skip_without_a_target_leaves_nothing_to_do() {
+            assert_eq!(decide(&only_codex_done(), "1.0.0", false, served), None);
+        }
+
+        #[test]
+        fn other_work_still_runs_but_without_the_claude_skip() {
+            let plan = decide(&only_codex_done(), "1.0.1", false, served).unwrap();
+            assert!(plan.logon && plan.skips.is_empty() && !plan.fresh);
+            let fresh = decide(&State::default(), "1.0.0", false, served).unwrap();
+            assert_eq!(fresh.skips, vec![("codex", SKIP_TOOLPORT)]);
+            assert!(fresh.fresh && fresh.logon);
+        }
+
+        #[test]
+        fn direct_registrations_are_not_affected_by_the_missing_target() {
+            let plan = decide(&only_codex_done(), "1.0.0", false, |_| {
+                Detection::NotConnected
+            });
+            assert_eq!(plan.map(|plan| plan.tools), Some(vec!["claude"]));
+        }
+    }
+
     #[test]
     fn a_hook_budget_stops_before_a_registration_that_might_not_finish() {
         use std::cell::Cell;

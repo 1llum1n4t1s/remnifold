@@ -490,4 +490,229 @@ mod tests {
         assert_eq!(docs[0]["containerTag"], "memories");
         assert_eq!(docs[0]["metadata"]["sm_scope"], "shared");
     }
+
+    mod is_domestic_phone {
+        use super::*;
+
+        fn accepts(m: &str) -> bool {
+            is_domestic_phone(m, None, None)
+        }
+
+        #[test]
+        fn a_mobile_number() {
+            assert!(accepts("090-1234-5678"));
+        }
+
+        #[test]
+        fn an_ip_phone_number() {
+            assert!(accepts("050-1234-5678"));
+        }
+
+        #[test]
+        fn a_toll_free_number_with_a_four_digit_prefix() {
+            assert!(accepts("0800-123-4567"));
+        }
+
+        #[test]
+        fn a_toll_free_number_with_a_three_digit_prefix() {
+            assert!(accepts("0120-123-456"));
+        }
+
+        #[test]
+        fn a_navi_dial_number() {
+            assert!(accepts("0570-123-456"));
+        }
+
+        #[test]
+        fn a_tokyo_landline() {
+            assert!(accepts("03-1234-5678"));
+        }
+
+        #[test]
+        fn an_osaka_landline() {
+            assert!(accepts("06-1234-5678"));
+        }
+
+        #[test]
+        fn a_landline_with_a_real_three_digit_area_code() {
+            assert!(accepts("045-123-4567"));
+        }
+
+        #[test]
+        fn a_landline_with_a_four_digit_area_code() {
+            assert!(accepts("0123-45-6789"));
+        }
+
+        #[test]
+        fn a_two_digit_area_code_that_is_not_tokyo_or_osaka() {
+            assert!(!accepts("04-1234-5678"));
+        }
+
+        #[test]
+        fn a_three_digit_area_code_that_does_not_exist() {
+            assert!(!accepts("031-123-4567"));
+        }
+
+        #[test]
+        fn an_eleven_digit_number_with_an_unknown_prefix() {
+            assert!(!accepts("030-1234-5678"));
+        }
+
+        #[test]
+        fn a_toll_free_prefix_with_the_wrong_group_lengths() {
+            assert!(!accepts("0120-1234-56"));
+        }
+
+        #[test]
+        fn a_second_digit_of_zero() {
+            assert!(!accepts("00-1234-5678"));
+        }
+
+        #[test]
+        fn only_two_groups() {
+            assert!(!accepts("03-12345678"));
+        }
+
+        #[test]
+        fn four_groups() {
+            assert!(!accepts("03-12-34-5678"));
+        }
+
+        #[test]
+        fn a_digit_before_the_number() {
+            assert!(!is_domestic_phone("090-1234-5678", Some('1'), None));
+        }
+
+        #[test]
+        fn a_hyphen_after_the_number() {
+            assert!(!is_domestic_phone("090-1234-5678", None, Some('-')));
+        }
+
+        #[test]
+        fn japanese_text_around_the_number() {
+            assert!(is_domestic_phone("090-1234-5678", Some('は'), Some('で')));
+        }
+    }
+
+    mod build_documents {
+        use super::*;
+
+        fn build(events: &[SessionEvent], project: Value, title: &str, container: Option<&str>) -> Vec<Value> {
+            super::build_documents(&candidate(), events, &project, title, container)
+        }
+        fn one(kind: EventKind, text: &str, qa: Vec<QaPair>) -> Value {
+            build(&[event(kind, "k", text, qa)], json!({}), "T", None).remove(0)
+        }
+
+        #[test]
+        fn no_events() {
+            assert_eq!(build(&[], json!({}), "T", None), Vec::<Value>::new());
+        }
+
+        #[test]
+        fn an_empty_title_becomes_the_default_task_title() {
+            let doc = build(&[event(EventKind::Message, "k", "hi", vec![])], json!({}), "", None).remove(0);
+            assert_eq!(doc["metadata"]["title"], "Claude Code task");
+        }
+
+        #[test]
+        fn the_custom_id_names_the_session_kind_and_key() {
+            assert_eq!(one(EventKind::Answer, "", vec![pair("q", "a", &[])])["customId"], "claude-event-v1:sess-1:answer:k");
+        }
+
+        #[test]
+        fn a_custom_id_of_exactly_255_units_is_kept() {
+            let key = "k".repeat(255 - "claude-event-v1:sess-1:message:".len());
+            let docs = build(&[event(EventKind::Message, &key, "hi", vec![])], json!({}), "T", None);
+            assert_eq!(docs.len(), 1);
+        }
+
+        #[test]
+        fn a_custom_id_of_256_units_is_skipped() {
+            let key = "k".repeat(256 - "claude-event-v1:sess-1:message:".len());
+            let docs = build(&[event(EventKind::Message, &key, "hi", vec![])], json!({}), "T", None);
+            assert_eq!(docs.len(), 0);
+        }
+
+        #[test]
+        fn a_project_scopes_the_record() {
+            let doc = build(
+                &[event(EventKind::Message, "k", "hi", vec![])],
+                json!({"containerTag":"proj","projectName":"demo"}),
+                "T",
+                None,
+            )
+            .remove(0);
+            let m = &doc["metadata"];
+            assert_eq!(
+                (m["sm_scope"].clone(), m["sm_project_id"].clone(), m["project"].clone()),
+                (json!("project"), json!("proj"), json!("demo"))
+            );
+        }
+
+        #[test]
+        fn no_project_leaves_the_record_shared() {
+            let m = one(EventKind::Message, "hi", vec![])["metadata"].clone();
+            assert_eq!(m["sm_scope"], "shared");
+            assert!(m.get("sm_project_id").is_none() && m.get("project").is_none());
+        }
+
+        #[test]
+        fn a_blank_container_falls_back_to_memories() {
+            let doc = build(&[event(EventKind::Message, "k", "hi", vec![])], json!({}), "T", Some("")).remove(0);
+            assert_eq!(doc["containerTag"], "memories");
+        }
+
+        #[test]
+        fn the_event_timestamp_is_the_source_timestamp() {
+            assert_eq!(one(EventKind::Message, "hi", vec![])["metadata"]["sourceTimestamp"], "2026-11-12T00:00:00Z");
+        }
+
+        #[test]
+        fn an_event_without_a_timestamp_has_no_source_timestamp() {
+            let mut e = event(EventKind::Message, "k", "hi", vec![]);
+            e.timestamp.clear();
+            let doc = build(&[e], json!({}), "T", None).remove(0);
+            assert!(doc["metadata"].get("sourceTimestamp").is_none());
+        }
+
+        #[test]
+        fn a_message_is_stored_as_a_mid_turn_message() {
+            let doc = one(EventKind::Message, "hello", vec![]);
+            assert_eq!(doc["content"], "# T\n\n### User message sent mid-turn\nhello");
+            assert_eq!(doc["metadata"]["memoryIndex"]["sourceKind"], "mid-turn-message");
+        }
+
+        #[test]
+        fn a_compaction_is_never_recallable() {
+            let doc = one(EventKind::Compaction, "summary", vec![]);
+            assert_eq!(doc["metadata"]["memoryIndex"]["recallable"], false);
+            assert!(doc["content"].as_str().unwrap().ends_with("\n\nsummary"));
+        }
+
+        #[test]
+        fn a_compaction_hides_contact_details() {
+            let doc = one(EventKind::Compaction, "mail me at a@example.com", vec![]);
+            assert!(doc["content"].as_str().unwrap().ends_with("mail me at [REDACTED_EMAIL]"));
+        }
+
+        #[test]
+        fn an_answer_lists_the_question_and_the_answer() {
+            let doc = one(EventKind::Answer, "", vec![pair("Which?", "A", &["A", "B"])]);
+            assert_eq!(doc["content"], "# T\n\n### Questions and user answers\n- Q: Which?\n  A: A");
+            assert_eq!(doc["metadata"]["memoryIndex"]["sourceKind"], "question-answer");
+        }
+
+        #[test]
+        fn several_events_keep_their_order() {
+            let docs = build(
+                &[event(EventKind::Message, "a", "1", vec![]), event(EventKind::Message, "b", "2", vec![])],
+                json!({}),
+                "T",
+                None,
+            );
+            let ids: Vec<_> = docs.iter().map(|d| d["metadata"]["eventId"].as_str().unwrap().to_owned()).collect();
+            assert_eq!(ids, ["message:a", "message:b"]);
+        }
+    }
 }

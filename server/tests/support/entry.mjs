@@ -31,6 +31,22 @@ import "../add-memory-load.test.mjs";
 import "../embedding-first.test.mjs";
 import "../embedding-retry.test.mjs";
 import "../extraction-retry.test.mjs";
+import "../http-rules.test.mjs";
+import "../enrichment-rules.test.mjs";
+import "../extraction-rules.test.mjs";
+import "../mcp-oauth-rules.test.mjs";
+import "../mcp-rules.test.mjs";
+import "../mcp-requests.test.mjs";
+import "../memory-index.test.mjs";
+import "../memory-redaction.test.mjs";
+import "../request-projection.test.mjs";
+import "../unicode-text.test.mjs";
+import "../organization-rules.test.mjs";
+import "../organization-source-rules.test.mjs";
+import "../search-rules.test.mjs";
+import "../search-request-rules.test.mjs";
+import "../consolidation-rules.test.mjs";
+import "../document-rules.test.mjs";
 class TestDatabase {
   constructor(ctx) {
     this.ctx = ctx;

@@ -278,6 +278,19 @@ mod tests {
         assert!(!is_under(root, root));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn the_process_list_reports_this_process_with_its_image_path() {
+        let list = list_processes().unwrap();
+        let own = list
+            .iter()
+            .find(|(pid, _)| *pid == std::process::id())
+            .expect("this process is listed");
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(normalize(&own.1), normalize(&exe));
+        assert!(list.len() > 1);
+    }
+
     /// 導入先（.app）配下から動いている別プロセスを、リンクを含むパスで指定しても見つけられる。
     #[cfg(target_os = "macos")]
     #[test]

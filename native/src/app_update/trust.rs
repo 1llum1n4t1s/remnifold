@@ -716,6 +716,90 @@ mod tests {
         assert!(!owned_and_private(1001, 1000, 0o40755, 1000, 1000));
     }
 
+    mod rejection_reasons {
+        use super::*;
+
+        const NOT_ALLOWED: &str = "The update package has an entry name that is not allowed.";
+        const ONE_APPIMAGE: &str = "The update package must contain exactly one AppImage.";
+        const ONE_EXE_AND_UPDATER: &str =
+            "The update package must contain exactly one main executable and one updater.";
+
+        fn mac(items: &[&str]) -> Vec<(String, u64)> {
+            items.iter().map(|item| (item.to_string(), 1)).collect()
+        }
+
+        fn reason<T>(result: Result<T>) -> String {
+            result
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or_default()
+        }
+
+        #[test]
+        fn linux_names_report_why_the_package_is_refused() {
+            for bad in ["lib/app/../x", "/abs", "lib\\app\\x", "C:/x"] {
+                let items = names(&["lib/app/A.AppImage", bad]);
+                assert_eq!(reason(linux_package_names(&items)), NOT_ALLOWED, "{bad}");
+            }
+            for items in [
+                vec![],
+                vec!["lib/app/readme.md"],
+                vec!["lib/app/.appimage.txt"],
+            ] {
+                assert_eq!(reason(linux_package_names(&names(&items))), ONE_APPIMAGE);
+            }
+        }
+
+        #[test]
+        fn linux_accepts_dots_inside_names_and_any_case_of_the_extension() {
+            let items = names(&["lib/app/R..e.APPIMAGE", "lib/a..b/x", "lib/app/notes..txt"]);
+            assert!(linux_package_names(&items).is_ok());
+        }
+
+        #[test]
+        fn mac_requires_both_executables_and_reports_the_reason() {
+            let main = "lib/app/Contents/MacOS/remnifold";
+            let updater = "lib/app/Contents/MacOS/UpdateMac";
+            for items in [vec![main], vec![updater], vec![], vec![main, main, updater]] {
+                assert_eq!(reason(mac_package_names(&mac(&items))), ONE_EXE_AND_UPDATER);
+            }
+            let bad = mac(&[main, updater, "a:b"]);
+            assert_eq!(reason(mac_package_names(&bad)), NOT_ALLOWED);
+        }
+
+        #[test]
+        fn mac_total_size_saturates_instead_of_overflowing() {
+            let mut items = mac(&[
+                "lib/app/Contents/MacOS/remnifold",
+                "lib/app/Contents/MacOS/UpdateMac",
+            ]);
+            items[0].1 = u64::MAX;
+            items[1].1 = u64::MAX;
+            assert_eq!(mac_package_names(&items).unwrap(), u64::MAX);
+        }
+
+        #[test]
+        fn pe_entries_report_the_reason_and_keep_the_positions_of_exe_and_dll_files() {
+            let required = ["lib/app/remnifold.exe", "lib/app/Squirrel.exe"];
+            for items in [vec![], vec![required[0]], vec![required[1]]] {
+                assert_eq!(
+                    reason(package_pe_entries(&names(&items))),
+                    ONE_EXE_AND_UPDATER
+                );
+            }
+            let bad = names(&[required[0], required[1], "lib/app/a/../b.exe"]);
+            assert_eq!(reason(package_pe_entries(&bad)), NOT_ALLOWED);
+            let items = names(&[
+                "x.txt",
+                required[0],
+                "lib/app/sub/N.DLL",
+                required[1],
+                "..exe.md",
+            ]);
+            assert_eq!(package_pe_entries(&items).unwrap(), vec![1, 2, 3]);
+        }
+    }
+
     #[test]
     fn ambiguous_entry_names_reject_the_whole_package() {
         for bad in [

@@ -1,11 +1,7 @@
 // Pages follow the evidence associations themselves; unrelated memories are never scanned.
+import { memberStale, nextSourceCursor, pageSize, parseSourceCursor, sourceEntry } from './organization-source-rules.ts';
+import type { Kind, Member, Position, Row, Source } from './organization-source-rules.ts';
 type Root = { id: string; revision: string | number; status: string; forgotten: number };
-type Kind = 'summary' | 'checkpoint';
-type Phase = 'direct' | 'group' | 'checkpoint';
-type Position = { phase: Phase; group: string; after: string };
-type Member = { id: string; source_revision: string; part?: number; read_offset?: number; total?: number | null };
-type Row = { id: string; containerTag: string; createdAt: string; updatedAt: string; revision: string; forgotten: number; generated: number; checkpoint: number; filepath: string | null; filepathTruncated: number };
-type Source = { id: string; containerTag: string; createdAt: string; updatedAt: string; sourceKind: 'document' | 'checkpoint' | 'capturePart'; groupId?: string; part?: number; filepath?: string; filepathTruncated?: true };
 const restart = () => Response.json({ error: "Organization sources changed; retrieve the summary again." }, { status: 409 });
 const invalid = () => Response.json({ error: "Invalid organization source cursor." }, { status: 400 });
 const summarySql = `SELECT s.id,s.revision,s.status,m.is_forgotten AS forgotten FROM memory_organization_summaries s JOIN memories m ON m.id=s.memory_id WHERE s.memory_id=?`;
@@ -24,19 +20,11 @@ export async function organizationSourcePage(db: D1Database, documentId: string,
   const revision = kind === 'summary' ? String(root.revision) : `checkpoint:${root.id}:${root.revision}`;
   let position: Position = { phase: kind === 'summary' ? 'direct' : 'checkpoint', group: '', after: '' };
   if (cursor !== undefined) {
-    if (cursor.length > 2048) return invalid();
-    try {
-      const value: unknown = JSON.parse(decodeURIComponent(cursor));
-      if (!Array.isArray(value) || value.length !== 8 || value[0] !== 2 || value.slice(1).some(item => typeof item !== 'string')) return invalid();
-      if (value[1] !== documentId || value[2] !== kind || value[3] !== root.id || value[4] !== revision) return restart();
-      const [, , , , , phase, group, after] = value as [number,string,string,string,string,string,string,string];
-      if (!['direct','group','checkpoint'].includes(phase) || group.length > 64 || after.length > 64) return invalid();
-      if (kind === 'checkpoint' ? phase !== 'checkpoint' || group !== '' : phase === 'checkpoint') return invalid();
-      if (phase === 'group' ? !group || !/^\d{1,5}$/.test(after) || Number(after) > 10000 : group !== '' || !after) return invalid();
-      position = { phase: phase as Phase, group, after };
-    } catch { return invalid(); }
+    const parsed = parseSourceCursor(cursor, documentId, kind, root.id, revision);
+    if ('rejection' in parsed) return parsed.rejection === 'restart' ? restart() : invalid();
+    position = parsed.position;
   }
-  const count = Number.isFinite(limit) ? Math.max(1, Math.min(50, Math.floor(limit))) : 50;
+  const count = pageSize(limit);
   const sources: Source[] = [];
   const encoder = new TextEncoder();
   let bytes = 0;
@@ -82,12 +70,8 @@ export async function organizationSourcePage(db: D1Database, documentId: string,
         const row = rows.get(member.id);
         if (!row || row.forgotten) return restart();
         if (!row.generated) {
-          if (row.revision !== member.source_revision || position.phase === 'group' && (member.total === null || member.total === undefined || member.read_offset! < member.total)) return restart();
-          const source: Source = { id: row.id, containerTag: row.containerTag, createdAt: row.createdAt, updatedAt: row.updatedAt,
-            sourceKind: position.phase === 'group' ? 'capturePart' : row.checkpoint ? 'checkpoint' : 'document' };
-          if (position.phase === 'group') { source.groupId = position.group; source.part = member.part!; }
-          if (row.filepathTruncated || typeof row.filepath === 'string' && row.filepath.length > 4096) source.filepathTruncated = true;
-          else if (typeof row.filepath === 'string' && row.filepath.trim()) source.filepath = row.filepath;
+          if (memberStale(row, member, position.phase)) return restart();
+          const source = sourceEntry(row, member, position);
           const size = encoder.encode(JSON.stringify(source)).length + 1;
           if (bytes + size > 60 * 1024) { stopped = true; break; }
           sources.push(source); bytes += size;
@@ -108,6 +92,6 @@ export async function organizationSourcePage(db: D1Database, documentId: string,
   const current = await db.prepare(kind === 'summary' ? summarySql : checkpointSql).bind(documentId).first<Root>();
   if (!current || current.id !== root.id || current.revision !== root.revision || current.status !== 'active' || current.forgotten) return restart();
   const hasMore = !done;
-  const nextCursor = hasMore ? encodeURIComponent(JSON.stringify([2, documentId, kind, root.id, revision, position.phase, position.group, position.after])) : null;
+  const nextCursor = hasMore ? nextSourceCursor(documentId, kind, root.id, revision, position) : null;
   return Response.json({ protocol: 1, documentId, revision, sources, hasMore, nextCursor });
 }

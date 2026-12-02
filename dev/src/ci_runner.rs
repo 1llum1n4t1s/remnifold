@@ -2,31 +2,36 @@
 use std::{
     env,
     error::Error,
+    ffi::OsString,
     fs,
     path::{Component, Path, PathBuf},
     process::ExitCode,
 };
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+fn print_reports(path: &Path) -> Result<()> {
+    for report in validation_reports(path)? {
+        println!("{}", report.display());
+    }
+    Ok(())
+}
+fn run(args: &[OsString]) -> Result<()> {
+    if args.len() != 2 {
+        return Err("Expected ensure-directory|reports <absolute path>".into());
+    }
+    let path = Path::new(&args[1]);
+    if args[0] == "ensure-directory" {
+        safe_directory(path)?;
+        fs::create_dir_all(path)?;
+    } else if args[0] == "reports" {
+        print_reports(path)?;
+    } else {
+        return Err("Unknown CI path operation".into());
+    }
+    Ok(())
+}
 fn main() -> ExitCode {
-    let result = (|| -> Result<()> {
-        let args = env::args_os().skip(1).collect::<Vec<_>>();
-        if args.len() != 2 {
-            return Err("Expected ensure-directory|reports <absolute path>".into());
-        }
-        let path = Path::new(&args[1]);
-        if args[0] == "ensure-directory" {
-            safe_directory(path)?;
-            fs::create_dir_all(path)?;
-        } else if args[0] == "reports" {
-            for report in validation_reports(path)? {
-                println!("{}", report.display());
-            }
-        } else {
-            return Err("Unknown CI path operation".into());
-        }
-        Ok(())
-    })();
-    match result {
+    let args = env::args_os().skip(1).collect::<Vec<_>>();
+    match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");
@@ -66,7 +71,48 @@ fn safe_directory(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+const MAX_VISITED_ENTRIES: usize = 100_000;
+fn classify_entry(
+    entry: &fs::DirEntry,
+    pending: &mut Vec<PathBuf>,
+    result: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let metadata = fs::symlink_metadata(entry.path())?;
+    if linked(&metadata) {
+        return Ok(());
+    }
+    if metadata.is_dir() {
+        pending.push(entry.path());
+    } else if metadata.is_file()
+        && entry
+            .file_name()
+            .to_string_lossy()
+            .ends_with("validation.json")
+    {
+        result.push(entry.path());
+    }
+    Ok(())
+}
+fn scan_directory(
+    directory: PathBuf,
+    visited: &mut usize,
+    limit: usize,
+    pending: &mut Vec<PathBuf>,
+    result: &mut Vec<PathBuf>,
+) -> Result<()> {
+    for entry in fs::read_dir(directory)? {
+        *visited += 1;
+        if *visited > limit {
+            return Err("Validation report inventory exceeds bound".into());
+        }
+        classify_entry(&entry?, pending, result)?;
+    }
+    Ok(())
+}
 fn validation_reports(root: &Path) -> Result<Vec<PathBuf>> {
+    validation_reports_bounded(root, MAX_VISITED_ENTRIES)
+}
+fn validation_reports_bounded(root: &Path, limit: usize) -> Result<Vec<PathBuf>> {
     safe_directory(root)?;
     if !root.exists() {
         return Ok(vec![]);
@@ -75,27 +121,7 @@ fn validation_reports(root: &Path) -> Result<Vec<PathBuf>> {
     let mut result = Vec::new();
     let mut visited = 0;
     while let Some(directory) = pending.pop() {
-        for entry in fs::read_dir(directory)? {
-            visited += 1;
-            if visited > 100_000 {
-                return Err("Validation report inventory exceeds bound".into());
-            }
-            let entry = entry?;
-            let metadata = fs::symlink_metadata(entry.path())?;
-            if linked(&metadata) {
-                continue;
-            }
-            if metadata.is_dir() {
-                pending.push(entry.path());
-            } else if metadata.is_file()
-                && entry
-                    .file_name()
-                    .to_string_lossy()
-                    .ends_with("validation.json")
-            {
-                result.push(entry.path());
-            }
-        }
+        scan_directory(directory, &mut visited, limit, &mut pending, &mut result)?;
     }
     result.sort();
     Ok(result)
@@ -141,6 +167,21 @@ mod tests {
         assert_eq!(
             validation_reports(&reports).unwrap(),
             [reports.join("nested/one-validation.json")]
+        );
+    }
+    #[test]
+    fn report_inventory_rejects_more_entries_than_the_bound() {
+        let reports = root().join("reports");
+        fs::create_dir_all(&reports).unwrap();
+        for name in ["a-validation.json", "b-validation.json", "c.txt"] {
+            fs::write(reports.join(name), "{}").unwrap();
+        }
+        assert_eq!(validation_reports_bounded(&reports, 3).unwrap().len(), 2);
+        assert_eq!(
+            validation_reports_bounded(&reports, 2)
+                .unwrap_err()
+                .to_string(),
+            "Validation report inventory exceeds bound"
         );
     }
     #[cfg(windows)]

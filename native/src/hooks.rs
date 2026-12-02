@@ -1455,4 +1455,1371 @@ mod tests {
         assert!(!state.has(&skipped, &search::format_index_item(&skipped), ""));
         assert!(state.has(&short, &search::format_index_item(&short), ""));
     }
+
+    fn state_file(config: &Config, session: &str) -> PathBuf {
+        config.roots.state_dirs(&config.codex_home, "recall-state")[0]
+            .join(format!("{}.json", sha256(session)))
+    }
+    fn seed_state(config: &Config, payload: &Value, state: &Value) {
+        let path = state_file(config, text(&payload["session_id"]));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, serde_json::to_vec(state).unwrap()).unwrap();
+    }
+    fn recalling(root: &Path) -> Config {
+        let mut config = config(root);
+        config.raw = json!({"recallMode":"on"});
+        config
+    }
+    fn cleanup(root: PathBuf) {
+        if std::env::var("REMNIFOLD_KEEP_TEST_STATE").as_deref() != Ok("1") {
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    mod truthy {
+        use super::*;
+
+        #[test]
+        fn null() {
+            assert!(!truthy(&Value::Null));
+        }
+
+        #[test]
+        fn a_false_bool() {
+            assert!(!truthy(&json!(false)));
+        }
+
+        #[test]
+        fn a_true_bool() {
+            assert!(truthy(&json!(true)));
+        }
+
+        #[test]
+        fn zero() {
+            assert!(!truthy(&json!(0)));
+        }
+
+        #[test]
+        fn a_float_zero() {
+            assert!(!truthy(&json!(0.0)));
+        }
+
+        #[test]
+        fn a_negative_number() {
+            assert!(truthy(&json!(-1)));
+        }
+
+        #[test]
+        fn an_empty_string() {
+            assert!(!truthy(&json!("")));
+        }
+
+        #[test]
+        fn the_string_zero() {
+            assert!(truthy(&json!("0")));
+        }
+
+        #[test]
+        fn an_empty_array() {
+            assert!(truthy(&json!([])));
+        }
+
+        #[test]
+        fn an_empty_object() {
+            assert!(truthy(&json!({})));
+        }
+    }
+
+    mod header_matches {
+        use super::*;
+
+        const META: &str = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"session\"}}\n";
+        const OTHER: &str = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"other\"}}\n";
+        const NOISE: &str = "{\"type\":\"event_msg\"}\n";
+
+        #[test]
+        fn an_empty_header() {
+            assert!(!header_matches(b"", "session"));
+        }
+
+        #[test]
+        fn a_matching_session_meta() {
+            assert!(header_matches(META.as_bytes(), "session"));
+        }
+
+        #[test]
+        fn a_matching_session_meta_after_other_rows() {
+            let header = format!("{NOISE}{NOISE}{META}");
+            assert!(header_matches(header.as_bytes(), "session"));
+        }
+
+        #[test]
+        fn rows_without_any_session_meta() {
+            let header = format!("{NOISE}{NOISE}");
+            assert!(!header_matches(header.as_bytes(), "session"));
+        }
+
+        #[test]
+        fn a_mismatching_session_meta_first() {
+            let header = format!("{OTHER}{META}");
+            assert!(!header_matches(header.as_bytes(), "session"));
+        }
+
+        #[test]
+        fn a_mismatching_session_meta_after_a_match() {
+            let header = format!("{META}{OTHER}");
+            assert!(!header_matches(header.as_bytes(), "session"));
+        }
+
+        #[test]
+        fn a_match_that_is_not_newline_terminated() {
+            assert!(!header_matches(META.trim_end().as_bytes(), "session"));
+        }
+
+        #[test]
+        fn a_partial_mismatch_after_a_match_is_not_read() {
+            let header = format!("{META}{}", OTHER.trim_end());
+            assert!(header_matches(header.as_bytes(), "session"));
+        }
+
+        #[test]
+        fn invalid_rows_before_a_match() {
+            let header = format!("{{invalid}}\n{META}");
+            assert!(header_matches(header.as_bytes(), "session"));
+        }
+
+        #[test]
+        fn a_session_meta_whose_id_is_not_a_string() {
+            let header = "{\"type\":\"session_meta\",\"payload\":{\"id\":1}}\n";
+            assert!(!header_matches(header.as_bytes(), "session"));
+        }
+    }
+
+    mod starts_with_use_strict {
+        use super::*;
+
+        #[test]
+        fn a_double_quoted_directive() {
+            assert!(starts_with_use_strict("\"use strict\";x"));
+        }
+
+        #[test]
+        fn a_single_quoted_directive() {
+            assert!(starts_with_use_strict("'use strict';x"));
+        }
+
+        #[test]
+        fn a_directive_after_a_byte_order_mark_and_blank_space() {
+            assert!(starts_with_use_strict("\u{feff} \n\t\"use strict\""));
+        }
+
+        #[test]
+        fn a_directive_after_line_and_block_comments() {
+            assert!(starts_with_use_strict(
+                "// a\n/* b\nc */ // d\n'use strict'"
+            ));
+        }
+
+        #[test]
+        fn a_script_without_a_directive() {
+            assert!(!starts_with_use_strict("return 1;"));
+        }
+
+        #[test]
+        fn an_empty_script() {
+            assert!(!starts_with_use_strict(""));
+        }
+
+        #[test]
+        fn a_directive_that_follows_code() {
+            assert!(!starts_with_use_strict("x;\"use strict\""));
+        }
+
+        #[test]
+        fn an_unterminated_block_comment() {
+            assert!(!starts_with_use_strict("/* \"use strict\""));
+        }
+
+        #[test]
+        fn a_line_comment_without_a_newline() {
+            assert!(!starts_with_use_strict("// \"use strict\""));
+        }
+
+        #[test]
+        fn a_directive_with_other_casing() {
+            assert!(!starts_with_use_strict("\"Use Strict\""));
+        }
+    }
+
+    mod toolport_script_pretool {
+        use super::*;
+
+        fn payload(script: Value) -> Value {
+            json!({"tool_name":TOOLPORT_RUN_SCRIPT,"session_id":"abc","tool_input":{"script":script}})
+        }
+
+        #[test]
+        fn a_script_that_is_not_a_string_does_not_read_the_registry() {
+            let out = toolport_script_pretool("PreToolUse", &payload(json!(1)), || {
+                panic!("registry read")
+            });
+            assert_eq!(out, json!({}));
+        }
+
+        #[test]
+        fn a_tool_input_that_is_not_an_object_does_not_read_the_registry() {
+            let payload = json!({"session_id":"abc","tool_input":"current search_memory"});
+            let out = toolport_script_pretool("PreToolUse", &payload, || panic!("registry read"));
+            assert_eq!(out, json!({}));
+        }
+
+        #[test]
+        fn a_script_without_current_does_not_read_the_registry() {
+            let script = json!("return toolport.call('remnifold__search_memory',{});");
+            let out =
+                toolport_script_pretool("PreToolUse", &payload(script), || panic!("registry read"));
+            assert_eq!(out, json!({}));
+        }
+
+        #[test]
+        fn a_script_without_a_search_tool_name_does_not_read_the_registry() {
+            let script = json!("return toolport.call('remnifold__getDocument',{id:'current'});");
+            let out =
+                toolport_script_pretool("PreToolUse", &payload(script), || panic!("registry read"));
+            assert_eq!(out, json!({}));
+        }
+
+        #[test]
+        fn the_camel_case_search_name_alone_gets_a_prelude() {
+            let script = "return toolport.call('remnifold__searchMemory',{sessionId:'current'});";
+            let out = through_script(json!({}), script, &["remnifold"]);
+            let updated = out["hookSpecificOutput"]["updatedInput"]["script"]
+                .as_str()
+                .unwrap();
+            assert!(updated.ends_with(script));
+        }
+
+        #[test]
+        fn the_hook_event_name_is_echoed() {
+            let out = through_script(json!({}), SEARCH_SCRIPT, &["remnifold"]);
+            assert_eq!(out["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+        }
+
+        #[test]
+        fn a_combined_script_exactly_at_the_limit() {
+            let prelude = build_prelude(
+                &json!("a\"b\\c").to_string(),
+                &json!(["remnifold__search_memory", "remnifold__searchMemory"]).to_string(),
+            )
+            .unwrap();
+            let filler = MAX_SCRIPT_BYTES - prelude.len() - SEARCH_SCRIPT.len() - 2;
+            let script = format!("{SEARCH_SCRIPT}//{}", "x".repeat(filler));
+            let out = through_script(json!({}), &script, &["remnifold"]);
+            let updated = out["hookSpecificOutput"]["updatedInput"]["script"]
+                .as_str()
+                .unwrap();
+            assert_eq!(updated.len(), MAX_SCRIPT_BYTES);
+        }
+
+        #[test]
+        fn a_combined_script_one_byte_over_the_limit() {
+            let prelude = build_prelude(
+                &json!("a\"b\\c").to_string(),
+                &json!(["remnifold__search_memory", "remnifold__searchMemory"]).to_string(),
+            )
+            .unwrap();
+            let filler = MAX_SCRIPT_BYTES - prelude.len() - SEARCH_SCRIPT.len() - 1;
+            let script = format!("{SEARCH_SCRIPT}//{}", "x".repeat(filler));
+            assert_eq!(
+                through_script(json!({}), &script, &["remnifold"]),
+                json!({})
+            );
+        }
+    }
+
+    mod session_ids_with_resumed {
+        use super::*;
+
+        type Ids = Vec<(String, Option<String>)>;
+
+        fn stamp(second: u32) -> String {
+            format!("2026-01-01T00:00:{second:02}Z")
+        }
+        fn row(kind: &str, id: Value, second: u32) -> Value {
+            json!({"type":kind,"sessionId":id,"timestamp":stamp(second)})
+        }
+        fn user(id: &str, second: u32) -> Value {
+            row("user", json!(id), second)
+        }
+        fn read_raw(body: &str, current: &str) -> Ids {
+            let root =
+                std::env::temp_dir().join(format!("remnifold-hooks-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&root).unwrap();
+            let path = root.join("transcript.jsonl");
+            fs::write(&path, body).unwrap();
+            let ids = session_ids_with_resumed(path.to_str().unwrap(), current);
+            cleanup(root);
+            ids
+        }
+        fn read(rows: &[Value], current: &str) -> Ids {
+            let body: String = rows.iter().map(|row| format!("{row}\n")).collect();
+            read_raw(&body, current)
+        }
+        fn ids(expected: &[(&str, Option<u32>)]) -> Ids {
+            expected
+                .iter()
+                .map(|(id, second)| (id.to_string(), second.map(stamp)))
+                .collect()
+        }
+
+        #[test]
+        fn an_unreadable_file() {
+            let missing = std::env::temp_dir()
+                .join(format!("remnifold-hooks-missing-{}", uuid::Uuid::new_v4()))
+                .join("transcript.jsonl");
+            assert_eq!(
+                session_ids_with_resumed(missing.to_str().unwrap(), "cur"),
+                ids(&[("cur", None)])
+            );
+        }
+
+        #[test]
+        fn an_empty_transcript() {
+            assert_eq!(read_raw("", "cur"), ids(&[("cur", None)]));
+        }
+
+        #[test]
+        fn one_copied_id() {
+            assert_eq!(
+                read(&[user("old", 1)], "cur"),
+                ids(&[("cur", None), ("old", Some(1))])
+            );
+        }
+
+        #[test]
+        fn the_current_id_is_not_listed_again() {
+            assert_eq!(read(&[user("cur", 1)], "cur"), ids(&[("cur", None)]));
+        }
+
+        #[test]
+        fn an_assistant_row() {
+            let rows = [row("assistant", json!("old"), 1)];
+            assert_eq!(read(&rows, "cur"), ids(&[("cur", None), ("old", Some(1))]));
+        }
+
+        #[test]
+        fn rows_that_are_not_conversation() {
+            let rows = [row("summary", json!("a"), 1), row("system", json!("b"), 2)];
+            assert_eq!(read(&rows, "cur"), ids(&[("cur", None)]));
+        }
+
+        #[test]
+        fn sidechain_and_meta_rows() {
+            let mut sidechain = user("a", 1);
+            sidechain["isSidechain"] = json!(true);
+            let mut meta = user("b", 2);
+            meta["isMeta"] = json!(true);
+            assert_eq!(read(&[sidechain, meta], "cur"), ids(&[("cur", None)]));
+        }
+
+        #[test]
+        fn false_sidechain_and_meta_flags_still_count() {
+            let mut counted = user("a", 1);
+            counted["isSidechain"] = json!(false);
+            counted["isMeta"] = json!(false);
+            assert_eq!(
+                read(&[counted], "cur"),
+                ids(&[("cur", None), ("a", Some(1))])
+            );
+        }
+
+        #[test]
+        fn an_id_that_is_not_a_string() {
+            let rows = [row("user", json!(7), 1), row("user", Value::Null, 2)];
+            assert_eq!(read(&rows, "cur"), ids(&[("cur", None)]));
+        }
+
+        #[test]
+        fn an_empty_id() {
+            assert_eq!(read(&[user("  ", 1)], "cur"), ids(&[("cur", None)]));
+        }
+
+        #[test]
+        fn an_id_of_one_hundred_sixty_bytes() {
+            let long = "a".repeat(160);
+            let expected = vec![("cur".to_string(), None), (long.clone(), Some(stamp(1)))];
+            assert_eq!(read(&[user(&long, 1)], "cur"), expected);
+        }
+
+        #[test]
+        fn an_id_of_one_hundred_sixty_one_bytes() {
+            let long = "a".repeat(161);
+            assert_eq!(read(&[user(&long, 1)], "cur"), ids(&[("cur", None)]));
+        }
+
+        #[test]
+        fn an_id_with_surrounding_whitespace_is_trimmed() {
+            assert_eq!(
+                read(&[user(" old ", 1)], "cur"),
+                ids(&[("cur", None), ("old", Some(1))])
+            );
+        }
+
+        #[test]
+        fn an_id_without_a_parsable_timestamp() {
+            let mut bad = user("old", 1);
+            bad["timestamp"] = json!("yesterday");
+            let mut missing = user("older", 1);
+            missing.as_object_mut().unwrap().remove("timestamp");
+            assert_eq!(read(&[bad, missing], "cur"), ids(&[("cur", None)]));
+        }
+
+        #[test]
+        fn a_later_row_with_an_unparsable_timestamp_keeps_the_earlier_limit() {
+            let mut bad = user("old", 9);
+            bad["timestamp"] = json!("yesterday");
+            assert_eq!(
+                read(&[user("old", 1), bad], "cur"),
+                ids(&[("cur", None), ("old", Some(1))])
+            );
+        }
+
+        #[test]
+        fn a_later_row_with_a_newer_timestamp_raises_the_limit() {
+            assert_eq!(
+                read(&[user("old", 1), user("old", 3)], "cur"),
+                ids(&[("cur", None), ("old", Some(3))])
+            );
+        }
+
+        #[test]
+        fn a_later_row_with_an_older_timestamp_keeps_the_limit() {
+            assert_eq!(
+                read(&[user("old", 3), user("old", 1)], "cur"),
+                ids(&[("cur", None), ("old", Some(3))])
+            );
+        }
+
+        #[test]
+        fn ids_seen_later_come_first() {
+            assert_eq!(
+                read(&[user("a", 1), user("b", 2)], "cur"),
+                ids(&[("cur", None), ("b", Some(2)), ("a", Some(1))])
+            );
+        }
+
+        #[test]
+        fn an_id_seen_again_moves_to_the_end_of_the_transcript() {
+            assert_eq!(
+                read(&[user("a", 1), user("b", 2), user("a", 3)], "cur"),
+                ids(&[("cur", None), ("a", Some(3)), ("b", Some(2))])
+            );
+        }
+
+        #[test]
+        fn more_ids_than_the_limit() {
+            let rows: Vec<Value> = (0..10).map(|n| user(&format!("id{n}"), n)).collect();
+            let expected = vec![
+                ("cur".to_string(), None),
+                ("id9".to_string(), Some(stamp(9))),
+                ("id8".to_string(), Some(stamp(8))),
+                ("id7".to_string(), Some(stamp(7))),
+                ("id6".to_string(), Some(stamp(6))),
+                ("id5".to_string(), Some(stamp(5))),
+                ("id4".to_string(), Some(stamp(4))),
+                ("id3".to_string(), Some(stamp(3))),
+            ];
+            assert_eq!(read(&rows, "cur"), expected);
+        }
+
+        #[test]
+        fn a_line_over_the_record_limit() {
+            let mut big = user("big", 1);
+            big["padding"] = json!("x".repeat(RECORD));
+            assert_eq!(
+                read(&[big, user("old", 2)], "cur"),
+                ids(&[("cur", None), ("old", Some(2))])
+            );
+        }
+
+        #[test]
+        fn invalid_json_lines() {
+            let body = format!("{{broken\n\n{}\nnot json\n", user("old", 1));
+            assert_eq!(
+                read_raw(&body, "cur"),
+                ids(&[("cur", None), ("old", Some(1))])
+            );
+        }
+    }
+
+    mod previous_user_topic {
+        use super::*;
+
+        const TOPIC: &str = "Repair Unicode transcript boundaries";
+
+        #[test]
+        fn a_codex_response_item_user_message() {
+            let (root, payload) = fixture();
+            let row = json!({"type":"response_item","payload":{"role":"user","content":[
+                {"type":"input_text","text":TOPIC},
+                {"type":"output_text","text":"ignored"},
+                {"type":"input_text","text":"in Remnifold"}]}});
+            append(&payload, format!("{row}\n").as_bytes());
+            assert_eq!(
+                previous_user_topic(&payload, "continue", now() + 9000),
+                "Repair Unicode transcript boundaries\nin Remnifold"
+            );
+            cleanup(root);
+        }
+
+        #[test]
+        fn the_newest_usable_message_wins() {
+            let (root, payload) = fixture();
+            append(&payload, &user(TOPIC));
+            append(&payload, &user("Remnifold hook recall budget"));
+            assert_eq!(
+                previous_user_topic(&payload, "continue", now() + 9000),
+                "Remnifold hook recall budget"
+            );
+            cleanup(root);
+        }
+
+        #[test]
+        fn a_message_equal_to_the_current_query() {
+            let (root, payload) = fixture();
+            append(&payload, &user(TOPIC));
+            append(&payload, &user("Remnifold hook recall budget"));
+            assert_eq!(
+                previous_user_topic(&payload, "Remnifold hook recall budget", now() + 9000),
+                TOPIC
+            );
+            cleanup(root);
+        }
+
+        #[test]
+        fn a_message_without_topic_terms() {
+            let (root, payload) = fixture();
+            append(&payload, &user(TOPIC));
+            append(&payload, &user("error"));
+            assert_eq!(
+                previous_user_topic(&payload, "continue", now() + 9000),
+                TOPIC
+            );
+            cleanup(root);
+        }
+
+        #[test]
+        fn a_message_that_starts_with_an_exclamation_mark() {
+            let (root, payload) = fixture();
+            append(&payload, &user(TOPIC));
+            append(&payload, &user("!Remnifold hook recall budget"));
+            assert_eq!(
+                previous_user_topic(&payload, "continue", now() + 9000),
+                TOPIC
+            );
+            cleanup(root);
+        }
+
+        #[test]
+        fn a_subagent_notification() {
+            let (root, payload) = fixture();
+            append(&payload, &user(TOPIC));
+            append(
+                &payload,
+                &user("<subagent_notification>done</subagent_notification>"),
+            );
+            assert_eq!(
+                previous_user_topic(&payload, "continue", now() + 9000),
+                TOPIC
+            );
+            cleanup(root);
+        }
+
+        #[test]
+        fn a_missing_transcript_path() {
+            let (root, mut payload) = fixture();
+            payload.as_object_mut().unwrap().remove("transcript_path");
+            assert_eq!(previous_user_topic(&payload, "continue", now() + 9000), "");
+            cleanup(root);
+        }
+
+        #[test]
+        fn a_blank_session_id() {
+            let (root, mut payload) = fixture();
+            append(&payload, &user(TOPIC));
+            payload["session_id"] = json!("  ");
+            assert_eq!(previous_user_topic(&payload, "continue", now() + 9000), "");
+            cleanup(root);
+        }
+
+        #[test]
+        fn a_transcript_that_does_not_exist() {
+            let (root, mut payload) = fixture();
+            payload["transcript_path"] = json!(root.join("missing.jsonl"));
+            assert_eq!(previous_user_topic(&payload, "continue", now() + 9000), "");
+            cleanup(root);
+        }
+
+        #[test]
+        fn a_directory_instead_of_a_transcript() {
+            let (root, mut payload) = fixture();
+            payload["transcript_path"] = json!(root);
+            assert_eq!(previous_user_topic(&payload, "continue", now() + 9000), "");
+            cleanup(root);
+        }
+
+        #[test]
+        fn a_deadline_inside_the_safety_margin() {
+            let (root, payload) = fixture();
+            append(&payload, &user(TOPIC));
+            assert_eq!(previous_user_topic(&payload, "continue", now() + 250), "");
+            cleanup(root);
+        }
+    }
+
+    mod recall_state_load {
+        use super::*;
+
+        fn saved(payload: &Value, offset: Value) -> Value {
+            json!({"version":1,"documents":{"k":"v"},"offset":offset,"transcript":payload["transcript_path"]})
+        }
+        fn load(payload: &Value, config: &Config, event: &str) -> Option<RecallState> {
+            RecallState::load(payload, config, event)
+        }
+        fn kept() -> Value {
+            json!({"k":"v"})
+        }
+
+        #[test]
+        fn a_missing_session_id() {
+            let (root, mut payload) = fixture();
+            payload.as_object_mut().unwrap().remove("session_id");
+            assert!(load(&payload, &config(&root), "UserPromptSubmit").is_none());
+            cleanup(root);
+        }
+
+        #[test]
+        fn a_blank_transcript_path() {
+            let (root, mut payload) = fixture();
+            payload["transcript_path"] = json!(" ");
+            assert!(load(&payload, &config(&root), "UserPromptSubmit").is_none());
+            cleanup(root);
+        }
+
+        #[test]
+        fn a_transcript_that_does_not_exist() {
+            let (root, mut payload) = fixture();
+            payload["transcript_path"] = json!(root.join("missing.jsonl"));
+            assert!(load(&payload, &config(&root), "UserPromptSubmit").is_none());
+            cleanup(root);
+        }
+
+        #[test]
+        fn no_saved_state() {
+            let (root, payload) = fixture();
+            let state = load(&payload, &config(&root), "UserPromptSubmit").unwrap();
+            let size = fs::metadata(text(&payload["transcript_path"]))
+                .unwrap()
+                .len();
+            assert_eq!(
+                state.state,
+                json!({"version":1,"documents":{},"offset":size,"transcript":payload["transcript_path"]})
+            );
+            cleanup(root);
+        }
+
+        #[test]
+        fn the_state_path_is_named_after_the_session_hash() {
+            let (root, payload) = fixture();
+            let config = config(&root);
+            let state = load(&payload, &config, "UserPromptSubmit").unwrap();
+            assert_eq!(state.path, state_file(&config, "session"));
+            cleanup(root);
+        }
+
+        #[test]
+        fn saved_state_for_the_same_transcript() {
+            let (root, payload) = fixture();
+            let config = config(&root);
+            seed_state(&config, &payload, &saved(&payload, json!(0)));
+            let state = load(&payload, &config, "UserPromptSubmit").unwrap();
+            assert_eq!(state.state["documents"], kept());
+            cleanup(root);
+        }
+
+        #[test]
+        fn an_unsupported_version() {
+            let (root, payload) = fixture();
+            let config = config(&root);
+            let mut state = saved(&payload, json!(0));
+            state["version"] = json!(2);
+            seed_state(&config, &payload, &state);
+            assert!(load(&payload, &config, "UserPromptSubmit").is_none());
+            cleanup(root);
+        }
+
+        #[test]
+        fn documents_that_are_not_an_object() {
+            let (root, payload) = fixture();
+            let config = config(&root);
+            let mut state = saved(&payload, json!(0));
+            state["documents"] = json!([]);
+            seed_state(&config, &payload, &state);
+            assert!(load(&payload, &config, "UserPromptSubmit").is_none());
+            cleanup(root);
+        }
+
+        #[test]
+        fn a_state_file_that_is_not_json() {
+            let (root, payload) = fixture();
+            let config = config(&root);
+            let path = state_file(&config, "session");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"{broken").unwrap();
+            assert!(load(&payload, &config, "UserPromptSubmit").is_none());
+            cleanup(root);
+        }
+
+        #[test]
+        fn a_truthy_remainder_forgets_the_documents() {
+            let (root, payload) = fixture();
+            let config = config(&root);
+            let mut state = saved(&payload, json!(0));
+            state["remainder"] = json!("{\"partial\"");
+            seed_state(&config, &payload, &state);
+            let loaded = load(&payload, &config, "UserPromptSubmit").unwrap();
+            assert_eq!(loaded.state["documents"], json!({}));
+            cleanup(root);
+        }
+
+        #[test]
+        fn a_falsy_remainder_keeps_the_documents() {
+            let (root, payload) = fixture();
+            let config = config(&root);
+            let mut state = saved(&payload, json!(0));
+            state["remainder"] = json!("");
+            seed_state(&config, &payload, &state);
+            let loaded = load(&payload, &config, "UserPromptSubmit").unwrap();
+            assert_eq!(loaded.state["documents"], kept());
+            cleanup(root);
+        }
+
+        #[test]
+        fn the_remainder_key_is_dropped() {
+            let (root, payload) = fixture();
+            let config = config(&root);
+            let mut state = saved(&payload, json!(0));
+            state["remainder"] = json!("");
+            seed_state(&config, &payload, &state);
+            let loaded = load(&payload, &config, "UserPromptSubmit").unwrap();
+            assert!(loaded.state.get("remainder").is_none());
+            cleanup(root);
+        }
+
+        #[test]
+        fn a_session_start_after_compaction() {
+            let (root, payload) = fixture();
+            let config = config(&root);
+            seed_state(&config, &payload, &saved(&payload, json!(0)));
+            let mut compact = payload.clone();
+            compact["source"] = json!("compact");
+            let loaded = load(&compact, &config, "SessionStart").unwrap();
+            assert_eq!(loaded.state["documents"], json!({}));
+            cleanup(root);
+        }
+
+        #[test]
+        fn a_session_start_after_clear() {
+            let (root, payload) = fixture();
+            let config = config(&root);
+            seed_state(&config, &payload, &saved(&payload, json!(0)));
+            let mut clear = payload.clone();
+            clear["source"] = json!("clear");
+            let loaded = load(&clear, &config, "SessionStart").unwrap();
+            assert_eq!(loaded.state["documents"], json!({}));
+            cleanup(root);
+        }
+
+        #[test]
+        fn a_session_start_from_another_source() {
+            let (root, payload) = fixture();
+            let config = config(&root);
+            seed_state(&config, &payload, &saved(&payload, json!(0)));
+            let mut resume = payload.clone();
+            resume["source"] = json!("resume");
+            let loaded = load(&resume, &config, "SessionStart").unwrap();
+            assert_eq!(loaded.state["documents"], kept());
+            cleanup(root);
+        }
+
+        #[test]
+        fn a_compact_source_on_a_prompt_event() {
+            let (root, payload) = fixture();
+            let config = config(&root);
+            seed_state(&config, &payload, &saved(&payload, json!(0)));
+            let mut compact = payload.clone();
+            compact["source"] = json!("compact");
+            let loaded = load(&compact, &config, "UserPromptSubmit").unwrap();
+            assert_eq!(loaded.state["documents"], kept());
+            cleanup(root);
+        }
+
+        #[test]
+        fn a_different_transcript() {
+            let (root, payload) = fixture();
+            let config = config(&root);
+            let mut state = saved(&payload, json!(0));
+            state["transcript"] = json!("elsewhere.jsonl");
+            seed_state(&config, &payload, &state);
+            let loaded = load(&payload, &config, "UserPromptSubmit").unwrap();
+            assert_eq!(loaded.state["documents"], json!({}));
+            cleanup(root);
+        }
+
+        #[test]
+        fn an_offset_past_the_end_of_the_transcript() {
+            let (root, payload) = fixture();
+            let config = config(&root);
+            seed_state(&config, &payload, &saved(&payload, json!(1_000_000)));
+            let loaded = load(&payload, &config, "UserPromptSubmit").unwrap();
+            assert_eq!(loaded.state["documents"], json!({}));
+            cleanup(root);
+        }
+
+        #[test]
+        fn a_missing_offset() {
+            let (root, payload) = fixture();
+            let config = config(&root);
+            seed_state(&config, &payload, &saved(&payload, Value::Null));
+            let loaded = load(&payload, &config, "UserPromptSubmit").unwrap();
+            assert_eq!(loaded.state["documents"], json!({}));
+            cleanup(root);
+        }
+
+        #[test]
+        fn a_negative_offset() {
+            let (root, payload) = fixture();
+            let config = config(&root);
+            seed_state(&config, &payload, &saved(&payload, json!(-1)));
+            let loaded = load(&payload, &config, "UserPromptSubmit").unwrap();
+            assert_eq!(loaded.state["documents"], json!({}));
+            cleanup(root);
+        }
+
+        #[test]
+        fn unread_bytes_of_exactly_one_mebibyte() {
+            let (root, payload) = fixture();
+            let config = config(&root);
+            fs::write(text(&payload["transcript_path"]), vec![b'\n'; MIB as usize]).unwrap();
+            seed_state(&config, &payload, &saved(&payload, json!(0)));
+            let loaded = load(&payload, &config, "UserPromptSubmit").unwrap();
+            assert_eq!(loaded.state["documents"], kept());
+            cleanup(root);
+        }
+
+        #[test]
+        fn unread_bytes_of_one_mebibyte_and_one_byte() {
+            let (root, payload) = fixture();
+            let config = config(&root);
+            let size = MIB + 1;
+            fs::write(
+                text(&payload["transcript_path"]),
+                vec![b'\n'; size as usize],
+            )
+            .unwrap();
+            seed_state(&config, &payload, &saved(&payload, json!(0)));
+            let loaded = load(&payload, &config, "UserPromptSubmit").unwrap();
+            assert_eq!(loaded.state["documents"], json!({}));
+            assert_eq!(loaded.state["offset"], size);
+            cleanup(root);
+        }
+
+        #[test]
+        fn the_offset_advances_past_complete_rows() {
+            let (root, payload) = fixture();
+            let config = config(&root);
+            seed_state(&config, &payload, &saved(&payload, json!(0)));
+            let loaded = load(&payload, &config, "UserPromptSubmit").unwrap();
+            let size = fs::metadata(text(&payload["transcript_path"]))
+                .unwrap()
+                .len();
+            assert_eq!(loaded.state["offset"], size);
+            cleanup(root);
+        }
+
+        #[test]
+        fn a_partial_trailing_row_is_not_consumed() {
+            let (root, payload) = fixture();
+            let config = config(&root);
+            let complete = fs::metadata(text(&payload["transcript_path"]))
+                .unwrap()
+                .len();
+            append(&payload, b"{\"type\":\"user\"");
+            seed_state(&config, &payload, &saved(&payload, json!(0)));
+            let loaded = load(&payload, &config, "UserPromptSubmit").unwrap();
+            assert_eq!(loaded.state["offset"], complete);
+            assert_eq!(loaded.state["documents"], json!({}));
+            cleanup(root);
+        }
+
+        fn after_row(row: Value) -> Value {
+            let (root, payload) = fixture();
+            let config = config(&root);
+            append(&payload, format!("{row}\n").as_bytes());
+            seed_state(&config, &payload, &saved(&payload, json!(0)));
+            let loaded = load(&payload, &config, "UserPromptSubmit").unwrap();
+            let documents = loaded.state["documents"].clone();
+            cleanup(root);
+            documents
+        }
+
+        #[test]
+        fn a_codex_compacted_row() {
+            assert_eq!(after_row(json!({"type":"compacted"})), json!({}));
+        }
+
+        #[test]
+        fn a_codex_context_compacted_event() {
+            let row = json!({"type":"event_msg","payload":{"type":"context_compacted"}});
+            assert_eq!(after_row(row), json!({}));
+        }
+
+        #[test]
+        fn a_claude_compact_boundary() {
+            let row = json!({"type":"system","subtype":"compact_boundary"});
+            assert_eq!(after_row(row), json!({}));
+        }
+
+        #[test]
+        fn a_claude_compact_summary() {
+            let row = json!({"type":"user","isCompactSummary":true});
+            assert_eq!(after_row(row), json!({}));
+        }
+
+        #[test]
+        fn an_ordinary_user_row() {
+            let row = json!({"type":"user","isCompactSummary":false});
+            assert_eq!(after_row(row), kept());
+        }
+
+        #[test]
+        fn a_system_row_with_another_subtype() {
+            let row = json!({"type":"system","subtype":"info"});
+            assert_eq!(after_row(row), kept());
+        }
+    }
+
+    mod run_hook {
+        use super::*;
+
+        fn pretool(name: &str, input: Value) -> Value {
+            run_hook(
+                "PreToolUse",
+                &json!({"tool_name":name,"session_id":"s","tool_input":input}),
+                None,
+            )
+            .unwrap()
+        }
+
+        #[test]
+        fn an_event_that_is_not_handled() {
+            assert_eq!(
+                run_hook("Notification", &json!({}), None).unwrap(),
+                json!({})
+            );
+        }
+
+        #[test]
+        fn a_tool_without_the_product_prefix() {
+            assert_eq!(pretool("getDocument", json!({"id":"a"})), json!({}));
+        }
+
+        #[test]
+        fn a_reader_of_another_server() {
+            assert_eq!(
+                pretool("mcp__other__getDocument", json!({"id":"a"})),
+                json!({})
+            );
+        }
+
+        #[test]
+        fn a_reader_is_allowed_with_the_fixed_reason() {
+            let out = pretool("mcp__remnifold__listTopics", json!({"page":1}));
+            assert_eq!(
+                out,
+                json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","permissionDecisionReason":"Memory index and document access is read-only.","updatedInput":{"page":1}}})
+            );
+        }
+
+        #[test]
+        fn a_reader_without_tool_input_is_allowed_with_an_empty_input() {
+            let out = run_hook(
+                "PreToolUse",
+                &json!({"tool_name":"mcp__remnifold__listSpaces"}),
+                None,
+            )
+            .unwrap();
+            assert_eq!(out["hookSpecificOutput"]["updatedInput"], json!({}));
+        }
+
+        #[test]
+        fn a_reader_with_a_null_tool_input() {
+            let out = pretool("mcp__remnifold__listSpaces", Value::Null);
+            assert_eq!(out["hookSpecificOutput"]["updatedInput"], json!({}));
+        }
+
+        #[test]
+        fn a_reader_with_an_empty_string_tool_input() {
+            let out = pretool("mcp__remnifold__listSpaces", json!(""));
+            assert_eq!(out["hookSpecificOutput"]["updatedInput"], json!({}));
+        }
+
+        #[test]
+        fn a_writer_is_not_allowed() {
+            assert_eq!(
+                pretool("mcp__remnifold__add_memory", json!({"content":"x"})),
+                json!({})
+            );
+        }
+
+        #[test]
+        fn a_toolport_call_to_a_writer_does_not_read_the_registry() {
+            let out = pretool(TOOLPORT_CALL_TOOL, json!({"name":"remnifold__add_memory"}));
+            assert_eq!(out, json!({}));
+        }
+
+        #[test]
+        fn a_toolport_script_without_current_does_not_read_the_registry() {
+            let out = pretool(TOOLPORT_RUN_SCRIPT, json!({"script":"return 1;"}));
+            assert_eq!(out, json!({}));
+        }
+
+        #[test]
+        fn recall_off_ignores_a_prompt() {
+            let (root, payload) = fixture();
+            let mut payload = payload;
+            payload["prompt"] = json!("Cloudflare D1 migration recall topic output");
+            assert_eq!(
+                run_hook("UserPromptSubmit", &payload, Some(&config(&root))).unwrap(),
+                json!({})
+            );
+            cleanup(root);
+        }
+
+        #[test]
+        fn recall_off_does_not_record_a_session_start() {
+            let (root, payload) = fixture();
+            let config = config(&root);
+            assert_eq!(
+                run_hook("SessionStart", &payload, Some(&config)).unwrap(),
+                json!({})
+            );
+            assert!(!state_file(&config, "session").exists());
+            cleanup(root);
+        }
+
+        #[test]
+        fn a_session_start_records_the_transcript_position() {
+            let (root, payload) = fixture();
+            let config = recalling(&root);
+            assert_eq!(
+                run_hook("SessionStart", &payload, Some(&config)).unwrap(),
+                json!({})
+            );
+            assert!(state_file(&config, "session").exists());
+            cleanup(root);
+        }
+
+        fn prompt(root: &Path, mut payload: Value, text: &str) -> Value {
+            payload["prompt"] = json!(text);
+            run_hook("UserPromptSubmit", &payload, Some(&recalling(root))).unwrap()
+        }
+
+        #[test]
+        fn an_empty_prompt() {
+            let (root, payload) = fixture();
+            assert_eq!(prompt(&root, payload, ""), json!({}));
+            cleanup(root);
+        }
+
+        #[test]
+        fn a_prompt_that_starts_with_an_exclamation_mark() {
+            let (root, payload) = fixture();
+            assert_eq!(prompt(&root, payload, "!ls Cloudflare D1"), json!({}));
+            cleanup(root);
+        }
+
+        #[test]
+        fn a_prompt_that_starts_with_a_slash() {
+            let (root, payload) = fixture();
+            assert_eq!(prompt(&root, payload, "/help Cloudflare D1"), json!({}));
+            cleanup(root);
+        }
+
+        #[test]
+        fn a_prompt_without_topic_terms_and_no_earlier_topic() {
+            let (root, payload) = fixture();
+            assert_eq!(prompt(&root, payload, "error"), json!({}));
+            cleanup(root);
+        }
+
+        #[test]
+        fn a_topic_prompt_without_a_session_id_searches_nothing() {
+            let (root, mut payload) = fixture();
+            payload.as_object_mut().unwrap().remove("session_id");
+            assert_eq!(
+                prompt(&root, payload, "Cloudflare D1 migration recall topic"),
+                json!({})
+            );
+            cleanup(root);
+        }
+    }
+
+    mod render_recall {
+        use super::*;
+        use anyhow::anyhow;
+
+        fn item(id: &str) -> Value {
+            json!({"containerTag":"a","id":id,"title":"Unicode fix","summary":"Fixed UTF-8 boundaries","updatedAt":"2026-11-03T00:00:00Z"})
+        }
+        fn topic(items: Vec<Value>) -> Value {
+            json!({"results":items,"failedContainers":[],"failedDocuments":[],"spaceDiscoveryComplete":true})
+        }
+        fn render(topic: Result<Value>, recent: Result<Value>, session_only: bool) -> Value {
+            let (root, payload) = fixture();
+            let response = render_recall(
+                "UserPromptSubmit",
+                &payload,
+                &config(&root),
+                topic,
+                recent,
+                session_only,
+            );
+            cleanup(root);
+            response
+        }
+        fn context(response: &Value) -> &str {
+            text(&response["hookSpecificOutput"]["additionalContext"])
+        }
+
+        #[test]
+        fn a_space_discovery_failure() {
+            let response = render(Err(anyhow!("space discovery failed")), Ok(json!([])), false);
+            assert_eq!(
+                response,
+                json!({"systemMessage":tr("hook.notice.space_discovery")})
+            );
+        }
+
+        #[test]
+        fn any_other_topic_failure() {
+            let response = render(Err(anyhow!("boom")), Ok(json!([])), false);
+            assert_eq!(
+                response,
+                json!({"systemMessage":tr("hook.notice.index_unavailable")})
+            );
+        }
+
+        #[test]
+        fn a_recent_task_failure_with_nothing_else() {
+            let response = render(Ok(topic(vec![])), Err(anyhow!("boom")), false);
+            assert_eq!(
+                response,
+                json!({"systemMessage":tr("hook.notice.recent_unavailable")})
+            );
+        }
+
+        #[test]
+        fn both_lookups_failing() {
+            let response = render(Err(anyhow!("boom")), Err(anyhow!("boom")), false);
+            let expected = format!(
+                "{}\n{}",
+                tr("hook.notice.index_unavailable"),
+                tr("hook.notice.recent_unavailable")
+            );
+            assert_eq!(response, json!({"systemMessage":expected}));
+        }
+
+        #[test]
+        fn a_failed_container() {
+            let mut result = topic(vec![]);
+            result["failedContainers"] = json!(["x"]);
+            let response = render(Ok(result), Ok(json!([])), false);
+            assert_eq!(
+                response,
+                json!({"systemMessage":tr("hook.notice.partial_spaces")})
+            );
+        }
+
+        #[test]
+        fn a_failed_document() {
+            let mut result = topic(vec![]);
+            result["failedDocuments"] = json!(["x"]);
+            let response = render(Ok(result), Ok(json!([])), false);
+            assert_eq!(
+                response,
+                json!({"systemMessage":tr("hook.notice.partial_spaces")})
+            );
+        }
+
+        #[test]
+        fn an_incomplete_space_discovery() {
+            let mut result = topic(vec![]);
+            result["spaceDiscoveryComplete"] = json!(false);
+            let response = render(Ok(result), Ok(json!([])), false);
+            assert_eq!(
+                response,
+                json!({"systemMessage":tr("hook.notice.partial_spaces")})
+            );
+        }
+
+        #[test]
+        fn a_result_without_the_completeness_flag() {
+            let response = render(Ok(json!({"results":[]})), Ok(json!([])), false);
+            assert_eq!(response, json!({}));
+        }
+
+        #[test]
+        fn a_null_topic_and_no_recent_tasks() {
+            assert_eq!(render(Ok(Value::Null), Ok(json!([])), true), json!({}));
+        }
+
+        #[test]
+        fn a_topic_item_is_injected_inside_the_index_tags() {
+            let response = render(Ok(topic(vec![item("one")])), Ok(json!([])), false);
+            let context = context(&response);
+            assert!(context.starts_with("<remnifold-index>\n"));
+            assert!(context.ends_with("</remnifold-index>"));
+            assert!(context.contains("id=one"));
+        }
+
+        #[test]
+        fn the_session_prefix_for_a_session_only_recall() {
+            assert_ne!(tr("recall.index_prefix_session"), tr("recall.index_prefix"));
+            let response = render(Ok(topic(vec![item("one")])), Ok(json!([])), true);
+            let expected = format!("<remnifold-index>\n{}", tr("recall.index_prefix_session"));
+            assert!(context(&response).starts_with(&expected));
+        }
+
+        #[test]
+        fn the_general_prefix_for_an_all_scope_recall() {
+            let response = render(Ok(topic(vec![item("one")])), Ok(json!([])), false);
+            let expected = format!("<remnifold-index>\n{}", tr("recall.index_prefix"));
+            assert!(context(&response).starts_with(&expected));
+        }
+
+        #[test]
+        fn failed_counts_are_added_to_the_suffix() {
+            let mut result = topic(vec![item("one")]);
+            result["failedContainers"] = json!(["x"]);
+            result["failedDocuments"] = json!(["y", "z"]);
+            let response = render(Ok(result), Ok(json!([])), false);
+            let note = tr_with("recall.incomplete", &[("spaces", "1"), ("documents", "2")]);
+            assert!(context(&response).contains(&note));
+        }
+
+        #[test]
+        fn an_incomplete_discovery_adds_the_space_limit_note() {
+            let mut result = topic(vec![item("one")]);
+            result["spaceDiscoveryComplete"] = json!(false);
+            let response = render(Ok(result), Ok(json!([])), false);
+            assert!(context(&response).contains(tr("recall.space_limit")));
+        }
+
+        #[test]
+        fn a_complete_discovery_has_no_space_limit_note() {
+            let response = render(Ok(topic(vec![item("one")])), Ok(json!([])), false);
+            assert!(!context(&response).contains(tr("recall.space_limit")));
+        }
+
+        #[test]
+        fn notices_are_repeated_inside_the_injected_suffix() {
+            let response = render(Ok(topic(vec![item("one")])), Err(anyhow!("boom")), false);
+            assert!(context(&response).ends_with(&format!(
+                "{}\n</remnifold-index>",
+                tr("hook.notice.recent_unavailable")
+            )));
+        }
+
+        #[test]
+        fn a_recent_task_already_shown_as_an_item_is_not_repeated() {
+            let response = render(
+                Ok(topic(vec![item("one")])),
+                Ok(json!([item("one")])),
+                false,
+            );
+            assert!(!context(&response).contains(tr("recall.recent_heading")));
+        }
+
+        #[test]
+        fn recent_tasks_alone_are_listed_under_their_heading() {
+            let recent = item("one");
+            let response = render(Ok(topic(vec![])), Ok(json!([recent])), false);
+            let expected = format!(
+                "{}{}",
+                tr("recall.recent_heading"),
+                search::format_recent_task(&item("one"))
+            );
+            assert!(context(&response).contains(&expected));
+        }
+
+        #[test]
+        fn a_recent_task_beside_a_different_item() {
+            let response = render(
+                Ok(topic(vec![item("one")])),
+                Ok(json!([item("two")])),
+                false,
+            );
+            let expected = format!(
+                "{}{}",
+                tr("recall.recent_heading"),
+                search::format_recent_task(&item("two"))
+            );
+            assert!(context(&response).contains(&expected));
+        }
+
+        #[test]
+        fn without_a_session_nothing_is_remembered_between_calls() {
+            let (root, mut payload) = fixture();
+            payload["session_id"] = Value::Null;
+            let config = config(&root);
+            let render_once = || {
+                render_recall(
+                    "UserPromptSubmit",
+                    &payload,
+                    &config,
+                    Ok(topic(vec![item("one")])),
+                    Ok(json!([])),
+                    false,
+                )
+            };
+            let first = render_once();
+            let second = render_once();
+            assert_eq!(context(&first), context(&second));
+            assert!(context(&second).contains("id=one"));
+            cleanup(root);
+        }
+
+        #[test]
+        fn an_item_shown_before_is_not_shown_again_but_a_new_one_is() {
+            let (root, payload) = fixture();
+            let config = config(&root);
+            let render_with = |ids: &[&str]| {
+                let items = ids.iter().map(|id| item(id)).collect();
+                render_recall(
+                    "UserPromptSubmit",
+                    &payload,
+                    &config,
+                    Ok(topic(items)),
+                    Ok(json!([])),
+                    false,
+                )
+            };
+            render_with(&["one"]);
+            let second = render_with(&["one", "two"]);
+            assert!(!context(&second).contains("id=one"));
+            assert!(context(&second).contains("id=two"));
+            cleanup(root);
+        }
+    }
 }

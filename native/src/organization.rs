@@ -513,4 +513,151 @@ mod tests {
                 .starts_with("The server does not support memory organization.")
         );
     }
+
+    mod run {
+        use super::*;
+
+        const USAGE: &str = "Use memory-organize prepare [--days N [--range-cursor TOKEN]], commit, lookup, or sources. commit/lookup accept optional --line and --private-stdin.";
+        const SOURCES_USAGE: &str = "Use memory-organize sources <summary-document-id> [cursor].";
+
+        fn failure(args: &[&str]) -> String {
+            let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+            run(&args).unwrap_err().to_string()
+        }
+
+        #[test]
+        fn no_arguments() {
+            assert_eq!(failure(&[]), USAGE);
+        }
+
+        #[test]
+        fn help_flags_succeed_without_a_connection() {
+            for flag in ["--help", "-h"] {
+                assert!(run(&[flag.to_string()]).is_ok(), "{flag}");
+            }
+        }
+
+        #[test]
+        fn help_after_an_action_is_an_unknown_option() {
+            assert_eq!(failure(&["prepare", "--help"]), USAGE);
+        }
+
+        #[test]
+        fn an_unknown_action() {
+            assert_eq!(failure(&["reset"]), "Unknown organization action.");
+        }
+
+        #[test]
+        fn an_unknown_option() {
+            assert_eq!(failure(&["commit", "--bogus"]), USAGE);
+        }
+
+        #[test]
+        fn sources_without_a_document_id() {
+            assert_eq!(failure(&["sources"]), SOURCES_USAGE);
+        }
+
+        #[test]
+        fn sources_with_an_empty_document_id() {
+            assert_eq!(failure(&["sources", ""]), SOURCES_USAGE);
+        }
+
+        #[test]
+        fn sources_with_a_document_id_of_sixty_five_bytes() {
+            let id = "d".repeat(65);
+            assert_eq!(failure(&["sources", &id]), SOURCES_USAGE);
+        }
+
+        #[test]
+        fn sources_with_an_empty_cursor() {
+            assert_eq!(failure(&["sources", "doc", ""]), SOURCES_USAGE);
+        }
+
+        #[test]
+        fn sources_with_a_cursor_of_2049_bytes() {
+            let cursor = "c".repeat(2049);
+            assert_eq!(failure(&["sources", "doc", &cursor]), SOURCES_USAGE);
+        }
+
+        #[test]
+        fn sources_with_a_third_argument_too_many() {
+            assert_eq!(
+                failure(&["sources", "doc", "cursor", "extra"]),
+                SOURCES_USAGE
+            );
+        }
+
+        #[test]
+        fn prepare_rejects_line_input() {
+            assert_eq!(
+                failure(&["prepare", "--line"]),
+                "prepare does not accept --line or --private-stdin."
+            );
+        }
+
+        #[test]
+        fn prepare_rejects_private_stdin() {
+            assert_eq!(
+                failure(&["prepare", "--private-stdin"]),
+                "prepare does not accept --line or --private-stdin."
+            );
+        }
+
+        #[test]
+        fn a_range_cursor_with_url_safe_characters_waits_for_days() {
+            assert_eq!(
+                failure(&["prepare", "--range-cursor", "Ab0-_"]),
+                "--range-cursor requires prepare --days."
+            );
+        }
+
+        #[test]
+        fn a_range_cursor_of_one_thousand_and_twenty_five_bytes() {
+            let cursor = "c".repeat(1025);
+            assert_eq!(
+                failure(&["prepare", "--days", "7", "--range-cursor", &cursor]),
+                "--range-cursor requires the token returned by a ranged prepare."
+            );
+        }
+
+        #[test]
+        fn an_empty_range_cursor() {
+            assert_eq!(
+                failure(&["prepare", "--days", "7", "--range-cursor", ""]),
+                "--range-cursor requires the token returned by a ranged prepare."
+            );
+        }
+
+        #[test]
+        fn a_range_cursor_given_twice() {
+            assert_eq!(
+                failure(&[
+                    "prepare",
+                    "--days",
+                    "7",
+                    "--range-cursor",
+                    "a",
+                    "--range-cursor",
+                    "b"
+                ]),
+                USAGE
+            );
+        }
+
+        #[test]
+        fn a_range_cursor_on_a_commit_still_needs_days() {
+            assert_eq!(
+                failure(&["commit", "--range-cursor", "abc"]),
+                "--range-cursor requires prepare --days."
+            );
+        }
+
+        #[test]
+        fn private_stdin_given_twice() {
+            assert_eq!(
+                failure(&["lookup", "--line", "--private-stdin", "--private-stdin"]),
+                USAGE
+            );
+        }
+    }
 }

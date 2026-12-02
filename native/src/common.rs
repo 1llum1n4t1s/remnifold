@@ -123,6 +123,17 @@ pub fn load_config(home: Option<&Path>) -> Result<Config> {
         "SUPERMEMORY_CODEX_API_KEY",
         "CLOUDFLARE_MEMORY_API_KEY",
     ]);
+    load_config_with(home, roots, &codex_home(), env_url, env_key)
+}
+
+// 環境（既定の Codex home・環境変数の接続値）を呼び出し側が決める形の load_config。
+fn load_config_with(
+    home: PathBuf,
+    roots: crate::paths::Roots,
+    default_codex_home: &Path,
+    env_url: String,
+    env_key: String,
+) -> Result<Config> {
     let mut raw = json!({});
     // 移行元は既定の Codex home だけにする（--codex-home で明示した会話記録の場所からは移さない）。
     // 新旧どちらにも無い場合だけ、明示した場所の旧設定を（コピーせずに）読む。
@@ -132,7 +143,7 @@ pub fn load_config(home: Option<&Path>) -> Result<Config> {
             .map(|name| home.join(name))
             .find(|path| path.exists())
     };
-    if let Some(path) = crate::paths::config_file(&roots, &codex_home())?.or_else(explicit) {
+    if let Some(path) = crate::paths::config_file(&roots, default_codex_home)?.or_else(explicit) {
         match fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -304,6 +315,11 @@ pub fn get_project_context(cwd: &Path) -> Result<Value> {
 // 読み取り文脈でも同じ最上位を使うため、git の子プロセスを重ねて起動しないよう分けている。
 fn project_context_at(root: &Path) -> Value {
     let remote = normalize_remote(&git(&["remote", "get-url", "origin"], root));
+    project_context_for(root, remote)
+}
+
+// `remote` は normalize_remote 済みの origin（無ければ空）。git を起動しない判断だけの部分。
+fn project_context_for(root: &Path, remote: String) -> Value {
     let name_source = if remote.is_empty() {
         root.to_string_lossy().into_owned()
     } else {
@@ -690,6 +706,742 @@ mod tests {
         assert_eq!(settings["recallMode"], "off");
         if std::env::var("REMNIFOLD_KEEP_TEST_STATE").as_deref() != Ok("1") {
             fs::remove_dir_all(home).unwrap();
+        }
+    }
+
+    fn message<T>(result: Result<T>) -> String {
+        match result {
+            Ok(_) => panic!("expected an error"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    mod ascii_word_boundaries {
+        use super::*;
+        #[test]
+        fn a_boundary_next_to_japanese_prose() {
+            assert!(compile_regex(r"\bfoo\b").is_match("日本語foo日本語"));
+        }
+        #[test]
+        fn a_boundary_still_separates_ascii_words() {
+            assert!(!compile_regex(r"\bfoo\b").is_match("foobar"));
+        }
+        #[test]
+        fn a_boundary_at_the_ends_of_the_text() {
+            assert!(compile_regex(r"\bfoo\b").is_match("foo"));
+        }
+        #[test]
+        fn a_pattern_without_boundaries_is_unchanged() {
+            assert!(compile_regex("a+b").is_match("xaab"));
+        }
+    }
+
+    mod remote_identity {
+        use super::*;
+        #[test]
+        fn nothing_to_normalize() {
+            assert_eq!(normalize_remote(""), "");
+            assert_eq!(normalize_remote(" \t "), "");
+        }
+        #[test]
+        fn a_url_loses_credentials_keeps_the_port_and_lowercases() {
+            assert_eq!(
+                normalize_remote("https://user:pw@Example.COM:8443/Org/Repo.git"),
+                "example.com:8443/org/repo"
+            );
+        }
+        #[test]
+        fn a_url_with_a_trailing_slash_and_no_suffix() {
+            assert_eq!(
+                normalize_remote("https://github.com/Org/Repo/"),
+                "github.com/org/repo"
+            );
+        }
+        #[test]
+        fn an_ssh_url() {
+            assert_eq!(
+                normalize_remote("ssh://git@github.com/org/repo.git"),
+                "github.com/org/repo"
+            );
+        }
+        #[test]
+        fn repeated_slashes_in_a_url_path() {
+            assert_eq!(
+                normalize_remote("https://github.com//org///repo"),
+                "github.com/org/repo"
+            );
+        }
+        #[test]
+        fn an_uppercase_git_suffix() {
+            assert_eq!(
+                normalize_remote("https://h.example/a/B.GIT"),
+                "h.example/a/b"
+            );
+        }
+        #[test]
+        fn a_scp_style_address_without_a_user() {
+            assert_eq!(
+                normalize_remote("Host.Example:Org/Repo"),
+                "host.example/org/repo"
+            );
+        }
+        #[test]
+        fn a_scp_style_address_with_a_query() {
+            assert_eq!(
+                normalize_remote("git@host.example:org/repo.git?x=1"),
+                "host.example/org/repo"
+            );
+        }
+        #[test]
+        fn a_scp_style_address_with_a_fragment() {
+            assert_eq!(
+                normalize_remote("git@host.example:org/repo#main"),
+                "host.example/org/repo"
+            );
+        }
+        #[test]
+        fn a_relative_local_path_becomes_an_absolute_file_identity() {
+            let identity = normalize_remote("sub/Repo.git").replace('\\', "/");
+            assert_eq!(
+                (
+                    identity.starts_with("file:"),
+                    identity.ends_with("/sub/repo")
+                ),
+                (true, true)
+            );
+        }
+        #[test]
+        fn an_unparsable_url_keeps_its_text_with_slashes_collapsed() {
+            assert_eq!(normalize_remote("http://[::1"), "http:/[::1");
+        }
+    }
+
+    mod project_identity {
+        use super::*;
+        fn tag(provenance: &str, identity: &str) -> String {
+            format!("repo_{provenance}__{}", &sha256(identity)[..16])
+        }
+        fn context(remote: &str) -> Value {
+            project_context_for(Path::new("/work/proj"), remote.to_owned())
+        }
+        #[test]
+        fn an_ordinary_remote() {
+            assert_eq!(
+                context("github.com/acme/widget"),
+                json!({
+                    "projectName":"widget",
+                    "containerTag":tag("widget", "github.com/acme/widget")
+                })
+            );
+        }
+        #[test]
+        fn the_renamed_repository_keeps_the_legacy_identity_and_display_name() {
+            assert_eq!(
+                context("github.com/1llum1n4t1s/remnifold"),
+                json!({
+                    "projectName":"kagayoi_memory",
+                    "containerTag":tag(
+                        "cloudflare_supermemory",
+                        "github.com/1llum1n4t1s/cloudflare-supermemory"
+                    )
+                })
+            );
+        }
+        #[test]
+        fn the_previous_name_keeps_the_legacy_identity_but_its_own_display_name() {
+            assert_eq!(
+                context("github.com/1llum1n4t1s/kagayoi-memory"),
+                json!({
+                    "projectName":"kagayoi_memory",
+                    "containerTag":tag(
+                        "cloudflare_supermemory",
+                        "github.com/1llum1n4t1s/cloudflare-supermemory"
+                    )
+                })
+            );
+        }
+        #[test]
+        fn no_remote_uses_the_folder_name_and_path_identity() {
+            let root = std::env::temp_dir().join("My Project!");
+            let context = project_context_for(&root, String::new());
+            assert_eq!(
+                context,
+                json!({
+                    "projectName":"my_project",
+                    "containerTag":tag("my_project", &format!("path:{}", root.display()))
+                })
+            );
+        }
+        #[test]
+        fn runs_of_other_characters_become_one_underscore() {
+            assert_eq!(
+                context("github.com/acme/my--proj.name")["projectName"],
+                "my_proj_name"
+            );
+        }
+        #[test]
+        fn names_are_cut_at_72_characters() {
+            let remote = format!("github.com/acme/{}", "a".repeat(100));
+            assert_eq!(context(&remote)["projectName"], "a".repeat(72));
+        }
+        #[test]
+        fn a_name_with_nothing_usable_is_unknown() {
+            for name in ["!!!", "日本語"] {
+                assert_eq!(
+                    context(&format!("github.com/acme/{name}"))["projectName"],
+                    "unknown",
+                    "{name}"
+                );
+            }
+        }
+        #[test]
+        fn a_dot_git_folder_without_a_remote_is_named_git() {
+            let root = std::env::temp_dir().join(".git");
+            assert_eq!(
+                project_context_for(&root, String::new())["projectName"],
+                "git"
+            );
+        }
+    }
+
+    mod config_loading {
+        use super::*;
+        struct Env {
+            roots: crate::paths::Roots,
+            home: PathBuf,
+            codex: PathBuf,
+        }
+        fn env() -> Env {
+            let base = std::env::temp_dir().join(format!("remnifold-common-{}", uuid::Uuid::new_v4()));
+            let env = Env {
+                roots: crate::paths::Roots {
+                    config: base.join("config"),
+                    state: base.join("state"),
+                },
+                home: base.join("explicit"),
+                codex: base.join("codex"),
+            };
+            for dir in [&env.roots.config, &env.home, &env.codex] {
+                fs::create_dir_all(dir).unwrap();
+            }
+            env
+        }
+        fn load(env: &Env, url: &str, key: &str) -> Result<Config> {
+            load_config_with(
+                env.home.clone(),
+                env.roots.clone(),
+                &env.codex,
+                url.to_owned(),
+                key.to_owned(),
+            )
+        }
+        fn write(dir: &Path, value: &str) {
+            fs::write(dir.join("remnifold.json"), value).unwrap();
+        }
+        const REQUIRED: &str = "Remnifold configuration requires baseUrl and apiKey (file values may be overridden by REMNIFOLD_API_URL and REMNIFOLD_API_KEY). Values are never printed.";
+        const INVALID: &str =
+            "Remnifold configuration must contain valid JSON. Values are never printed.";
+        fn loaded(config: Config) -> (String, String, Value) {
+            (config.base_url, config.api_key, config.raw)
+        }
+        #[test]
+        fn a_file_with_padded_values_is_trimmed_and_keeps_other_fields() {
+            let env = env();
+            write(
+                &env.roots.config,
+                r#"{"baseUrl":" https://m.example/api/ ","apiKey":" k ","recallMode":"all"}"#,
+            );
+            assert_eq!(
+                loaded(load(&env, "", "").unwrap()),
+                (
+                    "https://m.example/api".to_owned(),
+                    "k".to_owned(),
+                    json!({"baseUrl":"https://m.example/api","apiKey":"k","recallMode":"all"})
+                )
+            );
+        }
+        #[test]
+        fn the_environment_overrides_both_file_values() {
+            let env = env();
+            write(
+                &env.roots.config,
+                r#"{"baseUrl":"https://file.example","apiKey":"file"}"#,
+            );
+            let (url, key, _) = loaded(load(&env, "https://env.example", "env").unwrap());
+            assert_eq!((url.as_str(), key.as_str()), ("https://env.example", "env"));
+        }
+        #[test]
+        fn the_environment_url_alone_keeps_the_file_key() {
+            let env = env();
+            write(
+                &env.roots.config,
+                r#"{"baseUrl":"https://file.example","apiKey":"file"}"#,
+            );
+            let (url, key, _) = loaded(load(&env, "https://env.example", "").unwrap());
+            assert_eq!(
+                (url.as_str(), key.as_str()),
+                ("https://env.example", "file")
+            );
+        }
+        #[test]
+        fn the_environment_without_any_file() {
+            let env = env();
+            assert_eq!(
+                loaded(load(&env, "https://env.example", "env").unwrap()),
+                (
+                    "https://env.example".to_owned(),
+                    "env".to_owned(),
+                    json!({"baseUrl":"https://env.example","apiKey":"env"})
+                )
+            );
+        }
+        #[test]
+        fn neither_a_file_nor_the_environment() {
+            assert_eq!(message(load(&env(), "", "")), REQUIRED);
+        }
+        #[test]
+        fn a_file_without_an_api_key() {
+            let env = env();
+            write(&env.roots.config, r#"{"baseUrl":"https://file.example"}"#);
+            assert_eq!(message(load(&env, "", "")), REQUIRED);
+        }
+        #[test]
+        fn a_file_with_blank_values() {
+            let env = env();
+            write(&env.roots.config, r#"{"baseUrl":"  ","apiKey":"  "}"#);
+            assert_eq!(message(load(&env, "", "")), REQUIRED);
+        }
+        #[test]
+        fn a_broken_file_is_ignored_when_the_environment_has_both_values() {
+            let env = env();
+            write(&env.roots.config, "unfinished");
+            let (url, key, raw) = loaded(load(&env, "https://env.example", "env").unwrap());
+            assert_eq!(
+                (url.as_str(), key.as_str(), raw),
+                (
+                    "https://env.example",
+                    "env",
+                    json!({"baseUrl":"https://env.example","apiKey":"env"})
+                )
+            );
+        }
+        #[test]
+        fn a_broken_file_with_only_one_environment_value() {
+            for (url, key) in [("https://env.example", ""), ("", "env")] {
+                let env = env();
+                write(&env.roots.config, "unfinished");
+                assert_eq!(message(load(&env, url, key)), INVALID, "{url:?} {key:?}");
+            }
+        }
+        #[test]
+        fn a_file_that_is_not_an_object() {
+            let env = env();
+            write(&env.roots.config, "[1,2]");
+            assert_eq!(message(load(&env, "", "")), INVALID);
+        }
+        #[test]
+        fn an_endpoint_that_is_refused() {
+            let env = env();
+            write(
+                &env.roots.config,
+                r#"{"baseUrl":"http://example.com","apiKey":"k"}"#,
+            );
+            assert_eq!(
+                message(load(&env, "", "")),
+                "Refusing an unsupported Remnifold endpoint."
+            );
+        }
+        #[test]
+        fn a_legacy_connection_is_copied_to_the_new_folder() {
+            let env = env();
+            write(
+                &env.codex,
+                r#"{"baseUrl":"https://legacy.example","apiKey":"legacy"}"#,
+            );
+            let (url, key, _) = loaded(load(&env, "", "").unwrap());
+            assert_eq!(
+                (
+                    url.as_str(),
+                    key.as_str(),
+                    env.roots.config.join("remnifold.json").is_file()
+                ),
+                ("https://legacy.example", "legacy", true)
+            );
+        }
+        #[test]
+        fn an_explicit_folder_is_read_without_copying() {
+            let env = env();
+            write(
+                &env.home,
+                r#"{"baseUrl":"https://explicit.example","apiKey":"explicit"}"#,
+            );
+            let (url, key, _) = loaded(load(&env, "", "").unwrap());
+            assert_eq!(
+                (
+                    url.as_str(),
+                    key.as_str(),
+                    env.roots.config.join("remnifold.json").exists()
+                ),
+                ("https://explicit.example", "explicit", false)
+            );
+        }
+        #[test]
+        fn the_default_legacy_connection_wins_over_the_explicit_folder() {
+            let env = env();
+            write(
+                &env.codex,
+                r#"{"baseUrl":"https://legacy.example","apiKey":"legacy"}"#,
+            );
+            write(
+                &env.home,
+                r#"{"baseUrl":"https://explicit.example","apiKey":"explicit"}"#,
+            );
+            let (url, _, _) = loaded(load(&env, "", "").unwrap());
+            assert_eq!(url, "https://legacy.example");
+        }
+        #[test]
+        fn the_new_folder_wins_over_the_legacy_one() {
+            let env = env();
+            write(
+                &env.roots.config,
+                r#"{"baseUrl":"https://new.example","apiKey":"new"}"#,
+            );
+            write(
+                &env.codex,
+                r#"{"baseUrl":"https://legacy.example","apiKey":"legacy"}"#,
+            );
+            let (url, _, _) = loaded(load(&env, "", "").unwrap());
+            assert_eq!(url, "https://new.example");
+        }
+        #[test]
+        fn the_explicit_folder_becomes_the_codex_home() {
+            let env = env();
+            let config = load(&env, "https://env.example", "env").unwrap();
+            assert_eq!(config.codex_home, env.home);
+        }
+    }
+
+    mod memory_api {
+        use super::*;
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            thread::JoinHandle,
+        };
+        type Reply = (
+            &'static str,
+            Vec<(&'static str, &'static str)>,
+            &'static str,
+        );
+        fn reply(status: &'static str, body: &'static str) -> Reply {
+            (status, vec![], body)
+        }
+        fn serve(replies: Vec<Reply>) -> (Config, JoinHandle<Vec<String>>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let config = config_for(format!("http://{}", listener.local_addr().unwrap()));
+            let handle = std::thread::spawn(move || {
+                let mut requests = Vec::new();
+                for (status, headers, body) in replies {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let count = stream.read(&mut chunk).unwrap();
+                        if count == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&chunk[..count]);
+                        if let Some(end) = raw.windows(4).position(|b| b == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+                            let length = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            if raw.len() >= end + 4 + length {
+                                break;
+                            }
+                        }
+                    }
+                    requests.push(String::from_utf8(raw).unwrap());
+                    let extra: String = headers
+                        .iter()
+                        .map(|(k, v)| format!("{k}: {v}\r\n"))
+                        .collect();
+                    write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                }
+                requests
+            });
+            (config, handle)
+        }
+        fn config_for(base_url: String) -> Config {
+            Config {
+                base_url,
+                api_key: "fixture-key".into(),
+                raw: json!({}),
+                codex_home: PathBuf::new(),
+                roots: crate::paths::Roots {
+                    config: PathBuf::new(),
+                    state: PathBuf::new(),
+                },
+            }
+        }
+        fn api_error(error: anyhow::Error) -> (Option<u16>, bool, Option<u64>) {
+            let error = error.downcast_ref::<ApiError>().expect("an ApiError");
+            (
+                error.status,
+                error.unsupported_global_search,
+                error.retry_after_ms,
+            )
+        }
+        fn failure(
+            status: &'static str,
+            headers: Vec<(&'static str, &'static str)>,
+            body: &'static str,
+        ) -> anyhow::Error {
+            let (config, server) = serve(vec![(status, headers, body)]);
+            let error = api(&config, "/x", "GET", None, 2_000).expect_err("an error");
+            server.join().unwrap();
+            error
+        }
+        #[test]
+        fn a_path_without_a_leading_slash() {
+            let config = config_for("http://127.0.0.1:9".into());
+            assert_eq!(
+                message(api(&config, "x", "GET", None, 100)),
+                "Invalid memory API path."
+            );
+        }
+        #[test]
+        fn a_method_that_is_not_a_token() {
+            let config = config_for("http://127.0.0.1:9".into());
+            assert_eq!(
+                message(api(&config, "/x", "GE T", None, 100)),
+                "Invalid memory API method"
+            );
+        }
+        #[test]
+        fn a_get_sends_the_owner_key_and_default_source() {
+            let (config, server) = serve(vec![reply("200 OK", r#"{"ok":true}"#)]);
+            let value = api(&config, "/v3/x", "GET", None, 2_000).unwrap();
+            let request = server.join().unwrap().remove(0).to_ascii_lowercase();
+            assert_eq!(
+                (
+                    value,
+                    request.starts_with("get /v3/x http/1.1\r\n"),
+                    request.contains("authorization: bearer fixture-key\r\n"),
+                    request.contains("content-type: application/json\r\n"),
+                    request.contains("x-sm-source: codex-kagayoi-memory\r\n"),
+                ),
+                (json!({"ok":true}), true, true, true, true)
+            );
+        }
+        #[test]
+        fn a_post_carries_its_json_body_and_a_custom_source() {
+            let (config, server) = serve(vec![reply("200 OK", "{}")]);
+            api_with_source(
+                &config,
+                "/p",
+                "POST",
+                Some(&json!({"a":1})),
+                2_000,
+                "my-source",
+            )
+            .unwrap();
+            let request = server.join().unwrap().remove(0);
+            assert_eq!(
+                (
+                    request
+                        .to_ascii_lowercase()
+                        .contains("x-sm-source: my-source\r\n"),
+                    request.split("\r\n\r\n").nth(1).unwrap().to_owned(),
+                ),
+                (true, r#"{"a":1}"#.to_owned())
+            );
+        }
+        #[test]
+        fn a_204_reply_is_null() {
+            let (config, server) = serve(vec![reply("204 No Content", "")]);
+            assert_eq!(
+                api(&config, "/x", "DELETE", None, 2_000).unwrap(),
+                Value::Null
+            );
+            server.join().unwrap();
+        }
+        #[test]
+        fn a_success_body_that_is_not_json() {
+            let (config, server) = serve(vec![reply("200 OK", "not json")]);
+            assert_eq!(
+                message(api(&config, "/x", "GET", None, 2_000)),
+                "Memory API returned invalid JSON."
+            );
+            server.join().unwrap();
+        }
+        #[test]
+        fn an_error_status_without_detail() {
+            assert_eq!(
+                api_error(failure("500 Internal Server Error", vec![], "")),
+                (Some(500), false, None)
+            );
+        }
+        #[test]
+        fn the_error_text_names_the_status_only() {
+            assert_eq!(
+                failure(
+                    "503 Service Unavailable",
+                    vec![],
+                    r#"{"error":"secret detail"}"#
+                )
+                .to_string(),
+                "Remnifold API request failed (HTTP 503)"
+            );
+        }
+        #[test]
+        fn a_retry_after_in_seconds_becomes_milliseconds() {
+            assert_eq!(
+                api_error(failure(
+                    "429 Too Many Requests",
+                    vec![("Retry-After", " 7 ")],
+                    ""
+                ))
+                .2,
+                Some(7_000)
+            );
+        }
+        #[test]
+        fn a_retry_after_is_capped_at_one_hour() {
+            assert_eq!(
+                api_error(failure(
+                    "429 Too Many Requests",
+                    vec![("Retry-After", "99999")],
+                    ""
+                ))
+                .2,
+                Some(3_600_000)
+            );
+        }
+        #[test]
+        fn a_retry_after_that_is_a_date_is_ignored() {
+            assert_eq!(
+                api_error(failure(
+                    "429 Too Many Requests",
+                    vec![("Retry-After", "Wed, 21 Oct 2026 07:28:00 GMT")],
+                    ""
+                ))
+                .2,
+                None
+            );
+        }
+        #[test]
+        fn a_400_naming_the_missing_container_tag_is_an_unsupported_global_search() {
+            for body in [
+                r#"{"error":{"message":"Container tag is required"}}"#,
+                r#"{"error":"all containers unsupported"}"#,
+                r#"{"message":"unsupported for ALL-CONTAINERS"}"#,
+            ] {
+                assert_eq!(
+                    api_error(failure("400 Bad Request", vec![], body)),
+                    (Some(400), true, None),
+                    "{body}"
+                );
+            }
+        }
+        #[test]
+        fn a_400_with_other_detail_is_an_ordinary_error() {
+            for body in [r#"{"error":"something else"}"#, "not json", ""] {
+                assert_eq!(
+                    api_error(failure("400 Bad Request", vec![], body)),
+                    (Some(400), false, None),
+                    "{body:?}"
+                );
+            }
+        }
+        #[test]
+        fn matching_detail_on_another_status_is_an_ordinary_error() {
+            assert_eq!(
+                api_error(failure(
+                    "422 Unprocessable Entity",
+                    vec![],
+                    r#"{"error":"container tag required"}"#
+                )),
+                (Some(422), false, None)
+            );
+        }
+        #[test]
+        fn redirects_are_not_followed() {
+            let (config, server) = serve(vec![(
+                "302 Found",
+                vec![("Location", "http://127.0.0.1:9/elsewhere")],
+                "",
+            )]);
+            let error = api(&config, "/x", "GET", None, 2_000).err().unwrap();
+            assert_eq!(
+                (api_error(error), server.join().unwrap().len()),
+                ((Some(302), false, None), 1)
+            );
+        }
+        #[test]
+        fn a_refused_connection_has_no_status() {
+            let address = TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap();
+            let config = config_for(format!("http://{address}"));
+            let error = api(&config, "/x", "GET", None, 2_000).err().unwrap();
+            assert_eq!(
+                (error.to_string(), api_error(error)),
+                (
+                    "Remnifold API request failed".to_owned(),
+                    (None, false, None)
+                )
+            );
+        }
+        #[test]
+        fn a_bounded_call_posts_and_returns_json_within_the_limit() {
+            let (config, server) = serve(vec![reply("200 OK", r#"{"a":1}"#)]);
+            let value = api_bounded(&config, "/p", &json!({"q":1}), 7).unwrap();
+            let request = server.join().unwrap().remove(0);
+            assert_eq!(
+                (value, request.starts_with("POST /p HTTP/1.1\r\n")),
+                (json!({"a":1}), true)
+            );
+        }
+        #[test]
+        fn a_bounded_body_one_byte_over_the_limit() {
+            let (config, server) = serve(vec![reply("200 OK", r#"{"a":1}"#)]);
+            assert_eq!(
+                message(api_bounded(&config, "/p", &json!({}), 6)),
+                "Memory API response exceeds the size limit."
+            );
+            server.join().unwrap();
+        }
+        #[test]
+        fn a_bounded_body_that_is_not_json() {
+            let (config, server) = serve(vec![reply("200 OK", "not json")]);
+            assert_eq!(
+                message(api_bounded(&config, "/p", &json!({}), 100)),
+                "Memory API returned invalid JSON."
+            );
+            server.join().unwrap();
+        }
+        #[test]
+        fn a_bounded_error_status_ignores_the_body_but_keeps_retry_after() {
+            let (config, server) = serve(vec![(
+                "400 Bad Request",
+                vec![("Retry-After", "2")],
+                r#"{"error":"container tag required"}"#,
+            )]);
+            let error = api_bounded(&config, "/p", &json!({}), 1_000).err().unwrap();
+            server.join().unwrap();
+            assert_eq!(api_error(error), (Some(400), false, Some(2_000)));
         }
     }
 }

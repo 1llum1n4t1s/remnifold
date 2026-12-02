@@ -4,6 +4,7 @@ import { DatabaseSync } from "./support/sqlite.mjs";
 import test from "./support/test.mjs";
 import { authorizeMcp, oauthChallenge, routeOAuth } from "../src/mcp-oauth.ts";
 import worker from "../src/index.ts";
+// entry.mjs は読み取り専用のため、規則の単体テストはここから登録する。
 
 function fixture() {
   const db = new DatabaseSync(":memory:");
@@ -299,4 +300,611 @@ test("registration and consent reject untrusted redirects, invalid origins, and 
   assert.equal((await completionTarget(denied.consent)).searchParams.get("error"), "access_denied");
   assert.equal(f.db.prepare("SELECT count(*) AS n FROM mcp_oauth_codes").get().n, 0);
   f.db.close();
+});
+
+// ---- 以降: 1 リクエスト 1 結果のルートテスト ----
+
+const TOKEN_SHAPE = /^[A-Za-z0-9_-]{43}$/;
+const CALLBACK = "https://client.example/callback";
+const jsonPost = (f, path, body, extra = {}) => f.request(path, { method: "POST", headers: { "content-type": "application/json", ...extra }, body: typeof body === "string" ? body : JSON.stringify(body) });
+const authorizeQuery = (client, overrides = {}) => new URLSearchParams({ client_id: client.client_id, redirect_uri: client.redirect_uris[0], response_type: "code", code_challenge_method: "S256", code_challenge: "c".repeat(43), ...overrides });
+async function consentPage(f, client) {
+  const response = await f.request(`/oauth/authorize?${authorizeQuery(client, { resource: "https://memory.example/mcp" })}`);
+  assert.equal(response.status, 200);
+  return { session: /name="session" value="([^"]+)"/.exec(await response.text())[1], cookie: response.headers.get("set-cookie").split(";")[0] };
+}
+async function issued(f) {
+  const client = await register(f);
+  const { consent, verifier } = await authorization(f, client);
+  const code = (await completionTarget(consent)).searchParams.get("code");
+  const response = await exchange(f, client, code, verifier);
+  assert.equal(response.status, 200);
+  return { client, code, verifier, tokens: await response.json() };
+}
+const mcpRequest = (token, url = "https://memory.example/mcp") => new Request(url, { headers: { authorization: `Bearer ${token}` } });
+
+test("POST /oauth/register 201: minimal client metadata", async () => {
+  const f = fixture();
+  try {
+    const response = await jsonPost(f, "/oauth/register", { redirect_uris: [CALLBACK] });
+    const body = await response.json();
+    assert.equal(response.status, 201);
+    assert.deepEqual({ ...body, client_id: "<id>", client_id_issued_at: 0 }, {
+      client_id: "<id>", client_id_issued_at: 0, client_name: "OAuth client", redirect_uris: [CALLBACK],
+      token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"], response_types: ["code"],
+    });
+    assert.match(body.client_id, TOKEN_SHAPE);
+    assert.equal(Number.isInteger(body.client_id_issued_at), true);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.equal(f.db.prepare("SELECT count(*) AS n FROM mcp_oauth_clients WHERE id = ? AND authorized_at IS NULL").get(body.client_id).n, 1);
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/register 400: a content type that is not JSON", async () => {
+  const f = fixture();
+  try {
+    const response = await f.request("/oauth/register", { method: "POST", headers: { "content-type": "text/plain" }, body: JSON.stringify({ redirect_uris: [CALLBACK] }) });
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "invalid_client_metadata" });
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/register 400: a body that is not JSON", async () => {
+  const f = fixture();
+  try {
+    const response = await jsonPost(f, "/oauth/register", "{");
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "invalid_client_metadata" });
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/register 400: metadata with an untrusted redirect", async () => {
+  const f = fixture();
+  try {
+    const response = await jsonPost(f, "/oauth/register", { redirect_uris: ["http://example.com/cb"] });
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "invalid_client_metadata" });
+    assert.equal(f.db.prepare("SELECT count(*) AS n FROM mcp_oauth_clients").get().n, 0);
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/register 400: a body one byte over the size limit", async () => {
+  const f = fixture();
+  try {
+    const head = JSON.stringify({ redirect_uris: [CALLBACK], pad: "" });
+    const response = await jsonPost(f, "/oauth/register", JSON.stringify({ redirect_uris: [CALLBACK], pad: "x".repeat(16385 - head.length) }));
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "invalid_client_metadata" });
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/register 201: a body of exactly the size limit", async () => {
+  const f = fixture();
+  try {
+    const head = JSON.stringify({ redirect_uris: [CALLBACK], pad: "" });
+    const response = await jsonPost(f, "/oauth/register", JSON.stringify({ redirect_uris: [CALLBACK], pad: "x".repeat(16384 - head.length) }));
+    assert.equal(response.status, 201);
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/register 429: the eleventh registration in a window says when to retry", async () => {
+  const f = fixture();
+  try {
+    for (let n = 0; n < 10; n++) assert.equal((await jsonPost(f, "/oauth/register", { redirect_uris: [CALLBACK] }, { "cf-connecting-ip": "192.0.2.9" })).status, 201);
+    const response = await jsonPost(f, "/oauth/register", { redirect_uris: [CALLBACK] }, { "cf-connecting-ip": "192.0.2.9" });
+    assert.equal(response.status, 429);
+    assert.deepEqual(await response.json(), { error: "temporarily_unavailable" });
+    assert.match(response.headers.get("retry-after"), /^(?:[1-9]\d{0,3})$/);
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/register 201: another address has its own registration allowance", async () => {
+  const f = fixture();
+  try {
+    for (let n = 0; n < 10; n++) await jsonPost(f, "/oauth/register", { redirect_uris: [CALLBACK] }, { "cf-connecting-ip": "192.0.2.9" });
+    assert.equal((await jsonPost(f, "/oauth/register", { redirect_uris: [CALLBACK] }, { "cf-connecting-ip": "192.0.2.10" })).status, 201);
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/register 503: no API key is configured", async () => {
+  const f = fixture();
+  try {
+    f.env.MEMORY_API_KEY = "";
+    const response = await jsonPost(f, "/oauth/register", { redirect_uris: [CALLBACK] });
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), { error: "temporarily_unavailable" });
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/register 400: a request over plain http", async () => {
+  const f = fixture();
+  try {
+    const response = await worker.fetch(new Request("http://memory.example/oauth/register", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ redirect_uris: [CALLBACK] }) }), f.env, { waitUntil() {} });
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "invalid_request" });
+  } finally { f.db.close(); }
+});
+
+test("GET /oauth/register 405: the wrong method", async () => {
+  const f = fixture();
+  try {
+    const response = await f.request("/oauth/register");
+    assert.equal(response.status, 405);
+    assert.deepEqual(await response.json(), { error: "invalid_request" });
+  } finally { f.db.close(); }
+});
+
+test("GET /.well-known/oauth-protected-resource 200: the resource document", async () => {
+  const f = fixture();
+  try {
+    const response = await f.request("/.well-known/oauth-protected-resource");
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { resource: "https://memory.example/mcp", authorization_servers: ["https://memory.example"], bearer_methods_supported: ["header"], scopes_supported: ["memory"] });
+  } finally { f.db.close(); }
+});
+
+test("GET /.well-known/oauth-authorization-server 200: the server document", async () => {
+  const f = fixture();
+  try {
+    const response = await f.request("/.well-known/oauth-authorization-server");
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), {
+      issuer: "https://memory.example", authorization_endpoint: "https://memory.example/oauth/authorize", token_endpoint: "https://memory.example/oauth/token",
+      registration_endpoint: "https://memory.example/oauth/register", revocation_endpoint: "https://memory.example/oauth/revoke",
+      response_types_supported: ["code"], grant_types_supported: ["authorization_code", "refresh_token"], token_endpoint_auth_methods_supported: ["none"],
+      revocation_endpoint_auth_methods_supported: ["none"], code_challenge_methods_supported: ["S256"], scopes_supported: ["memory"],
+    });
+  } finally { f.db.close(); }
+});
+
+test("OPTIONS /oauth/token 204: a preflight lists the POST method", async () => {
+  const f = fixture();
+  try {
+    const response = await f.request("/oauth/token", { method: "OPTIONS" });
+    assert.equal(response.status, 204);
+    assert.equal(response.headers.get("access-control-allow-methods"), "POST, OPTIONS");
+    assert.equal(response.headers.get("access-control-allow-headers"), "content-type, authorization");
+  } finally { f.db.close(); }
+});
+
+test("OPTIONS /.well-known/oauth-authorization-server 204: a preflight lists the GET method", async () => {
+  const f = fixture();
+  try {
+    const response = await f.request("/.well-known/oauth-authorization-server", { method: "OPTIONS" });
+    assert.equal(response.status, 204);
+    assert.equal(response.headers.get("access-control-allow-methods"), "GET, OPTIONS");
+  } finally { f.db.close(); }
+});
+
+test("GET /oauth/authorize 200: a valid request with the memory scope", async () => {
+  const f = fixture();
+  try {
+    const client = await register(f);
+    const response = await f.request(`/oauth/authorize?${authorizeQuery(client, { scope: "memory", resource: "https://memory.example/mcp" })}`);
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get("set-cookie"), /^mcp_oauth_csrf=[A-Za-z0-9_-]{43}; Path=\/oauth\/authorize; Max-Age=300; HttpOnly; Secure; SameSite=Lax$/);
+  } finally { f.db.close(); }
+});
+
+test("GET /oauth/authorize 400: an unknown client", async () => {
+  const f = fixture();
+  try {
+    const client = await register(f);
+    const response = await f.request(`/oauth/authorize?${authorizeQuery(client, { client_id: "unknown" })}`);
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "invalid_request" });
+  } finally { f.db.close(); }
+});
+
+test("GET /oauth/authorize 400: a redirect that was not registered", async () => {
+  const f = fixture();
+  try {
+    const client = await register(f);
+    const response = await f.request(`/oauth/authorize?${authorizeQuery(client, { redirect_uri: "https://client.example/other" })}`);
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "invalid_request" });
+  } finally { f.db.close(); }
+});
+
+test("GET /oauth/authorize 400: a response type other than code", async () => {
+  const f = fixture();
+  try {
+    const client = await register(f);
+    assert.equal((await f.request(`/oauth/authorize?${authorizeQuery(client, { response_type: "token" })}`)).status, 400);
+  } finally { f.db.close(); }
+});
+
+test("GET /oauth/authorize 400: a challenge method other than S256", async () => {
+  const f = fixture();
+  try {
+    const client = await register(f);
+    assert.equal((await f.request(`/oauth/authorize?${authorizeQuery(client, { code_challenge_method: "plain" })}`)).status, 400);
+  } finally { f.db.close(); }
+});
+
+test("GET /oauth/authorize 400: a challenge of the wrong length", async () => {
+  const f = fixture();
+  try {
+    const client = await register(f);
+    assert.equal((await f.request(`/oauth/authorize?${authorizeQuery(client, { code_challenge: "c".repeat(42) })}`)).status, 400);
+  } finally { f.db.close(); }
+});
+
+test("GET /oauth/authorize 400: a resource of another origin", async () => {
+  const f = fixture();
+  try {
+    const client = await register(f);
+    assert.equal((await f.request(`/oauth/authorize?${authorizeQuery(client, { resource: "https://other.example/mcp" })}`)).status, 400);
+  } finally { f.db.close(); }
+});
+
+test("GET /oauth/authorize 400: a scope other than memory", async () => {
+  const f = fixture();
+  try {
+    const client = await register(f);
+    assert.equal((await f.request(`/oauth/authorize?${authorizeQuery(client, { scope: "admin" })}`)).status, 400);
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/authorize 400: a consent without an Origin header", async () => {
+  const f = fixture();
+  try {
+    const page = await consentPage(f, await register(f));
+    const response = await f.post("/oauth/authorize", { session: page.session, key: "owner-secret", decision: "allow" }, { cookie: page.cookie });
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "invalid_request" });
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/authorize 400: a session whose signature was altered", async () => {
+  const f = fixture();
+  try {
+    const page = await consentPage(f, await register(f));
+    const response = await f.post("/oauth/authorize", { session: `${page.session}x`, key: "owner-secret", decision: "allow" }, { origin: "https://memory.example", cookie: page.cookie });
+    assert.equal(response.status, 400);
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/authorize 400: a consent without the CSRF cookie", async () => {
+  const f = fixture();
+  try {
+    const page = await consentPage(f, await register(f));
+    const response = await f.post("/oauth/authorize", { session: page.session, key: "owner-secret", decision: "allow" }, { origin: "https://memory.example" });
+    assert.equal(response.status, 400);
+    assert.equal(f.db.prepare("SELECT count(*) AS n FROM mcp_oauth_codes").get().n, 0);
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/authorize 400: a consent with another CSRF cookie", async () => {
+  const f = fixture();
+  try {
+    const page = await consentPage(f, await register(f));
+    const response = await f.post("/oauth/authorize", { session: page.session, key: "owner-secret", decision: "allow" }, { origin: "https://memory.example", cookie: `mcp_oauth_csrf=${"z".repeat(43)}` });
+    assert.equal(response.status, 400);
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/authorize 400: a consent that is not a form", async () => {
+  const f = fixture();
+  try {
+    const response = await f.request("/oauth/authorize", { method: "POST", headers: { "content-type": "application/json", origin: "https://memory.example" }, body: "{}" });
+    assert.equal(response.status, 400);
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/authorize 403: a wrong key writes no code", async () => {
+  const f = fixture();
+  try {
+    const page = await consentPage(f, await register(f));
+    const response = await f.post("/oauth/authorize", { session: page.session, key: "wrong", decision: "allow" }, { origin: "https://memory.example", cookie: page.cookie });
+    assert.equal(response.status, 403);
+    assert.equal(f.db.prepare("SELECT count(*) AS n FROM mcp_oauth_codes").get().n, 0);
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/authorize 403: an unknown decision writes no code", async () => {
+  const f = fixture();
+  try {
+    const page = await consentPage(f, await register(f));
+    const response = await f.post("/oauth/authorize", { session: page.session, key: "owner-secret", decision: "maybe" }, { origin: "https://memory.example", cookie: page.cookie });
+    assert.equal(response.status, 403);
+    assert.equal(f.db.prepare("SELECT count(*) AS n FROM mcp_oauth_codes").get().n, 0);
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/authorize 200: an allowed consent stores one hashed code and approves the client", async () => {
+  const f = fixture();
+  try {
+    const client = await register(f);
+    const page = await consentPage(f, client);
+    const response = await f.post("/oauth/authorize", { session: page.session, key: "owner-secret", decision: "allow" }, { origin: "https://memory.example", cookie: page.cookie });
+    const code = (await completionTarget(response)).searchParams.get("code");
+    assert.match(code, TOKEN_SHAPE);
+    assert.equal(f.db.prepare("SELECT count(*) AS n FROM mcp_oauth_codes WHERE hash = ?").get(code).n, 0);
+    assert.equal(f.db.prepare("SELECT count(*) AS n FROM mcp_oauth_codes").get().n, 1);
+    assert.ok(f.db.prepare("SELECT authorized_at FROM mcp_oauth_clients WHERE id = ?").get(client.client_id).authorized_at);
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/token 200: a code exchange returns an access and a refresh token", async () => {
+  const f = fixture();
+  try {
+    const { tokens } = await issued(f);
+    assert.deepEqual({ ...tokens, access_token: "<a>", refresh_token: "<r>" }, { access_token: "<a>", token_type: "Bearer", expires_in: 3600, refresh_token: "<r>", scope: "memory" });
+    assert.match(tokens.access_token, TOKEN_SHAPE);
+    assert.match(tokens.refresh_token, TOKEN_SHAPE);
+    assert.notEqual(tokens.access_token, tokens.refresh_token);
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/token 200: a refresh exchange rotates both tokens", async () => {
+  const f = fixture();
+  try {
+    const { client, tokens } = await issued(f);
+    const response = await f.post("/oauth/token", { grant_type: "refresh_token", client_id: client.client_id, refresh_token: tokens.refresh_token });
+    const rotated = await response.json();
+    assert.equal(response.status, 200);
+    assert.deepEqual({ ...rotated, access_token: "<a>", refresh_token: "<r>" }, { access_token: "<a>", token_type: "Bearer", expires_in: 3600, refresh_token: "<r>", scope: "memory" });
+    assert.notEqual(rotated.refresh_token, tokens.refresh_token);
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/token 401: an unknown client", async () => {
+  const f = fixture();
+  try {
+    const response = await f.post("/oauth/token", { grant_type: "authorization_code", client_id: "unknown" });
+    assert.equal(response.status, 401);
+    assert.deepEqual(await response.json(), { error: "invalid_client" });
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/token 400: a request that is not a form", async () => {
+  const f = fixture();
+  try {
+    const response = await jsonPost(f, "/oauth/token", {});
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "invalid_request" });
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/token 400: a grant type that is not supported", async () => {
+  const f = fixture();
+  try {
+    const client = await register(f);
+    const response = await f.post("/oauth/token", { grant_type: "password", client_id: client.client_id });
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "unsupported_grant_type" });
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/token 400: a resource of another origin", async () => {
+  const f = fixture();
+  try {
+    const client = await register(f);
+    const response = await f.post("/oauth/token", { grant_type: "refresh_token", client_id: client.client_id, resource: "https://other.example/mcp" });
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "invalid_target" });
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/token 400: a code of the wrong shape", async () => {
+  const f = fixture();
+  try {
+    const client = await register(f);
+    const response = await exchange(f, client, "short", "v".repeat(43));
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "invalid_grant" });
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/token 400: a verifier of 42 characters", async () => {
+  const f = fixture();
+  try {
+    const { client, code } = await issued(f);
+    const response = await exchange(f, client, code, "v".repeat(42));
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "invalid_grant" });
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/token 400: a code that was already used", async () => {
+  const f = fixture();
+  try {
+    const { client, code, verifier } = await issued(f);
+    const response = await exchange(f, client, code, verifier);
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "invalid_grant" });
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/token 400: a code with another redirect URI", async () => {
+  const f = fixture();
+  try {
+    const client = await register(f);
+    const { consent, verifier } = await authorization(f, client);
+    const code = (await completionTarget(consent)).searchParams.get("code");
+    const response = await exchange(f, client, code, verifier, { redirect_uri: "https://client.example/other" });
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "invalid_grant" });
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/token 400: a code issued to another client", async () => {
+  const f = fixture();
+  try {
+    const client = await register(f), other = await register(f);
+    const { consent, verifier } = await authorization(f, client);
+    const code = (await completionTarget(consent)).searchParams.get("code");
+    const response = await exchange(f, other, code, verifier);
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "invalid_grant" });
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/token 400: an expired code", async () => {
+  const f = fixture();
+  try {
+    const client = await register(f);
+    const { consent, verifier } = await authorization(f, client);
+    const code = (await completionTarget(consent)).searchParams.get("code");
+    f.db.exec("UPDATE mcp_oauth_codes SET expires_at = 1");
+    const response = await exchange(f, client, code, verifier);
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "invalid_grant" });
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/token 400: a refresh token of the wrong shape", async () => {
+  const f = fixture();
+  try {
+    const client = await register(f);
+    const response = await f.post("/oauth/token", { grant_type: "refresh_token", client_id: client.client_id, refresh_token: "short" });
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "invalid_grant" });
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/token 400: a refresh token that was never issued", async () => {
+  const f = fixture();
+  try {
+    const client = await register(f);
+    const response = await f.post("/oauth/token", { grant_type: "refresh_token", client_id: client.client_id, refresh_token: "n".repeat(43) });
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "invalid_grant" });
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/token 400: a refresh token presented by another client", async () => {
+  const f = fixture();
+  try {
+    const { tokens } = await issued(f);
+    const other = await register(f);
+    const response = await f.post("/oauth/token", { grant_type: "refresh_token", client_id: other.client_id, refresh_token: tokens.refresh_token });
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "invalid_grant" });
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/token 400: an expired refresh token", async () => {
+  const f = fixture();
+  try {
+    const { client, tokens } = await issued(f);
+    f.db.exec("UPDATE mcp_oauth_tokens SET expires_at = 1 WHERE kind = 'refresh'");
+    const response = await f.post("/oauth/token", { grant_type: "refresh_token", client_id: client.client_id, refresh_token: tokens.refresh_token });
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "invalid_grant" });
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/revoke 200: a refresh token revokes its access token", async () => {
+  const f = fixture();
+  try {
+    const { client, tokens } = await issued(f);
+    const response = await f.post("/oauth/revoke", { client_id: client.client_id, token: tokens.refresh_token });
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), "");
+    assert.equal(await authorizeMcp(mcpRequest(tokens.access_token), f.env), false);
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/revoke 200: an unknown token changes nothing", async () => {
+  const f = fixture();
+  try {
+    const { client, tokens } = await issued(f);
+    const response = await f.post("/oauth/revoke", { client_id: client.client_id, token: "n".repeat(43) });
+    assert.equal(response.status, 200);
+    assert.equal(await authorizeMcp(mcpRequest(tokens.access_token), f.env), true);
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/revoke 200: a malformed token changes nothing", async () => {
+  const f = fixture();
+  try {
+    const { client, tokens } = await issued(f);
+    const response = await f.post("/oauth/revoke", { client_id: client.client_id, token: "short" });
+    assert.equal(response.status, 200);
+    assert.equal(await authorizeMcp(mcpRequest(tokens.access_token), f.env), true);
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/revoke 401: an unknown client", async () => {
+  const f = fixture();
+  try {
+    const response = await f.post("/oauth/revoke", { client_id: "unknown", token: "n".repeat(43) });
+    assert.equal(response.status, 401);
+    assert.deepEqual(await response.json(), { error: "invalid_client" });
+  } finally { f.db.close(); }
+});
+
+test("POST /oauth/revoke 400: a request that is not a form", async () => {
+  const f = fixture();
+  try {
+    const response = await jsonPost(f, "/oauth/revoke", {});
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "invalid_request" });
+  } finally { f.db.close(); }
+});
+
+test("authorizeMcp: a live access token for the MCP path", async () => {
+  const f = fixture();
+  try {
+    const { tokens } = await issued(f);
+    assert.equal(await authorizeMcp(mcpRequest(tokens.access_token), f.env), true);
+  } finally { f.db.close(); }
+});
+
+test("authorizeMcp: no authorization header", async () => {
+  const f = fixture();
+  try {
+    assert.equal(await authorizeMcp(new Request("https://memory.example/mcp"), f.env), false);
+  } finally { f.db.close(); }
+});
+
+test("authorizeMcp: a token that was never issued", async () => {
+  const f = fixture();
+  try {
+    assert.equal(await authorizeMcp(mcpRequest("n".repeat(43)), f.env), false);
+  } finally { f.db.close(); }
+});
+
+test("authorizeMcp: a refresh token is not an access token", async () => {
+  const f = fixture();
+  try {
+    const { tokens } = await issued(f);
+    assert.equal(await authorizeMcp(mcpRequest(tokens.refresh_token), f.env), false);
+  } finally { f.db.close(); }
+});
+
+test("authorizeMcp: an expired access token", async () => {
+  const f = fixture();
+  try {
+    const { tokens } = await issued(f);
+    f.db.exec("UPDATE mcp_oauth_tokens SET expires_at = 1 WHERE kind = 'access'");
+    assert.equal(await authorizeMcp(mcpRequest(tokens.access_token), f.env), false);
+  } finally { f.db.close(); }
+});
+
+test("authorizeMcp: a server with no API key configured", async () => {
+  const f = fixture();
+  try {
+    const { tokens } = await issued(f);
+    f.env.MEMORY_API_KEY = " ";
+    assert.equal(await authorizeMcp(mcpRequest(tokens.access_token), f.env), false);
+  } finally { f.db.close(); }
+});
+
+test("authorizeMcp: a path other than /mcp", async () => {
+  const f = fixture();
+  try {
+    const { tokens } = await issued(f);
+    assert.equal(await authorizeMcp(mcpRequest(tokens.access_token, "https://memory.example/mcp/other"), f.env), false);
+  } finally { f.db.close(); }
+});
+
+test("oauthChallenge 401: points at the protected-resource metadata", async () => {
+  const response = oauthChallenge(new Request("https://memory.example/mcp"));
+  assert.equal(response.status, 401);
+  assert.equal(response.headers.get("www-authenticate"), 'Bearer resource_metadata="https://memory.example/.well-known/oauth-protected-resource/mcp"');
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.equal(await response.text(), "Unauthorized");
 });

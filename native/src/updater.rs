@@ -467,6 +467,365 @@ mod tests {
             assert!(!safe_name(name), "{name}");
         }
     }
+
+    mod absolute {
+        use super::*;
+
+        fn filesystem_root() -> PathBuf {
+            std::env::temp_dir()
+                .ancestors()
+                .last()
+                .unwrap()
+                .to_path_buf()
+        }
+
+        #[test]
+        fn a_tilde_prefix_expands_to_the_home_folder() {
+            assert_eq!(
+                absolute("~/a/b").unwrap(),
+                home().unwrap().join("a").join("b")
+            );
+        }
+
+        #[test]
+        fn a_relative_path_is_joined_to_the_current_directory() {
+            let expected = std::env::current_dir().unwrap().join("x").join("y");
+            assert_eq!(absolute("x/y").unwrap(), expected);
+        }
+
+        #[test]
+        fn dot_and_parent_components_are_normalised() {
+            let base = filesystem_root().join("one");
+            let value = format!("{}/./two/../three", base.display());
+            assert_eq!(absolute(&value).unwrap(), base.join("three"));
+        }
+
+        #[test]
+        fn a_parent_component_above_the_root_is_rejected() {
+            let value = format!("{}/..", filesystem_root().display());
+            assert_eq!(absolute(&value).unwrap_err().to_string(), "INVALID_PATH");
+        }
+    }
+
+    mod source_names {
+        use super::*;
+
+        const NATIVE: [&str; 11] = [
+            ".codex-plugin/plugin.json",
+            "README.md",
+            "LICENSE",
+            "scripts/setup-server.ps1",
+            "client/unicode-text.mjs",
+            "server/package.json",
+            "skills/memory/SKILL.md",
+            "skills/memory/agents/openai.yaml",
+            "server/src/index.ts",
+            "server/src/deep/part.ts",
+            "server/migrations/0001_init.sql",
+        ];
+        const LEGACY_ONLY: [&str; 8] = [
+            ".mcp.json",
+            "hooks/hooks.json",
+            "scripts/hook-launcher.mjs",
+            "scripts/setup-client.ps1",
+            "scripts/setup-extra.mjs",
+            "scripts/setup-extra.ps1",
+            "client/capture.mjs",
+            "client/helper.js",
+        ];
+        const NEITHER: [&str; 9] = [
+            "server/src/index.test.ts",
+            "server/tests/a.ts",
+            "server/node_modules/x.ts",
+            "skills/test/SKILL.md",
+            "skills/memory/image.png",
+            "server/migrations/0001.txt",
+            "scripts/other.mjs",
+            "client/notes.txt",
+            "bin/remnifold",
+        ];
+
+        #[test]
+        fn native_source_accepts_only_the_native_file_set() {
+            for name in NATIVE {
+                assert!(native_source(name), "{name}");
+            }
+            for name in LEGACY_ONLY.into_iter().chain(NEITHER) {
+                assert!(!native_source(name), "{name}");
+            }
+        }
+
+        #[test]
+        fn legacy_source_adds_the_legacy_client_files() {
+            for name in NATIVE.into_iter().chain(LEGACY_ONLY) {
+                assert!(legacy_source(name), "{name}");
+            }
+            for name in NEITHER {
+                assert!(!legacy_source(name), "{name}");
+            }
+        }
+
+        #[test]
+        fn the_packaged_file_set_also_allows_the_build_manifest_and_executables() {
+            for name in ["native-build.json", "bin/remnifold", "bin/remnifold.exe"] {
+                assert!(allowed(name), "{name}");
+            }
+            assert!(allowed("hooks/hooks.json"));
+            assert!(!allowed("bin/other"));
+        }
+    }
+
+    mod verify_sources {
+        use super::*;
+
+        const PLUGIN: &str = ".codex-plugin/plugin.json";
+
+        fn entry(path: &str, mode: &str, bytes: &[u8]) -> Value {
+            json!({"path": path, "type": "blob", "mode": mode, "sha": blob(bytes)})
+        }
+
+        fn tree(entries: Vec<Value>) -> Value {
+            json!({"truncated": false, "tree": entries})
+        }
+
+        fn files(items: &[(&str, &[u8])]) -> Files {
+            items
+                .iter()
+                .map(|(name, bytes)| (name.to_string(), bytes.to_vec()))
+                .collect()
+        }
+
+        fn code(files: &Files, tree: &Value, native: bool) -> String {
+            verify_sources(files, tree, native).unwrap_err().to_string()
+        }
+
+        #[test]
+        fn a_matching_tree_and_file_set_is_accepted() {
+            let tree = tree(vec![
+                entry(PLUGIN, "100644", b"p"),
+                entry("README.md", "100755", b"r"),
+            ]);
+            let files = files(&[(PLUGIN, b"p"), ("README.md", b"r")]);
+            assert!(verify_sources(&files, &tree, true).is_ok());
+            assert!(verify_sources(&files, &tree, false).is_ok());
+        }
+
+        #[test]
+        fn a_truncated_or_malformed_tree_is_incomplete() {
+            let files = files(&[(PLUGIN, b"p")]);
+            let truncated = json!({"truncated": true, "tree": []});
+            assert_eq!(code(&files, &truncated, true), "INCOMPLETE_RELEASE_TREE");
+            let missing = json!({"truncated": false});
+            assert_eq!(code(&files, &missing, true), "INCOMPLETE_RELEASE_TREE");
+        }
+
+        #[test]
+        fn entries_that_are_not_source_blobs_are_ignored() {
+            let tree = tree(vec![
+                entry(PLUGIN, "100644", b"p"),
+                json!({"type": "blob"}),
+                json!({"path": "server/src", "type": "tree", "mode": "040000"}),
+                entry("docs/ignored.md", "100644", b"x"),
+            ]);
+            let files = files(&[(PLUGIN, b"p"), ("docs/ignored.md", b"x")]);
+            assert!(verify_sources(&files, &tree, true).is_ok());
+        }
+
+        #[test]
+        fn unsafe_entries_are_rejected() {
+            let files = files(&[(PLUGIN, b"p")]);
+            let bad_sha =
+                json!({"path": "README.md", "type": "blob", "mode": "100644", "sha": "zz"});
+            let bad_mode = entry("README.md", "120000", b"r");
+            let duplicate = vec![
+                entry("server/src/A.ts", "100644", b"r"),
+                entry("server/src/a.ts", "100644", b"r"),
+            ];
+            let device = entry("server/src/con.ts", "100644", b"r");
+            for entries in [vec![bad_sha], vec![bad_mode], vec![device], duplicate] {
+                let mut all = vec![entry(PLUGIN, "100644", b"p")];
+                all.extend(entries);
+                assert_eq!(code(&files, &tree(all), true), "UNSAFE_RELEASE_TREE");
+            }
+        }
+
+        #[test]
+        fn a_file_set_that_differs_from_the_tree_is_rejected() {
+            let tree = tree(vec![
+                entry(PLUGIN, "100644", b"p"),
+                entry("README.md", "100644", b"r"),
+            ]);
+            let extra = files(&[(PLUGIN, b"p"), ("README.md", b"r"), ("LICENSE", b"l")]);
+            let absent = files(&[(PLUGIN, b"p")]);
+            assert_eq!(code(&extra, &tree, true), "PACKAGE_FILE_SET_MISMATCH");
+            assert_eq!(code(&absent, &tree, true), "PACKAGE_FILE_SET_MISMATCH");
+            let no_plugin = self::tree(vec![entry("README.md", "100644", b"r")]);
+            let readme = files(&[("README.md", b"r")]);
+            assert_eq!(code(&readme, &no_plugin, true), "PACKAGE_FILE_SET_MISMATCH");
+        }
+
+        #[test]
+        fn only_the_legacy_check_forbids_files_outside_the_source_set() {
+            let tree = tree(vec![entry(PLUGIN, "100644", b"p")]);
+            let files = files(&[(PLUGIN, b"p"), ("bin/remnifold", b"exe")]);
+            assert!(verify_sources(&files, &tree, true).is_ok());
+            assert_eq!(code(&files, &tree, false), "PACKAGE_FILE_SET_MISMATCH");
+        }
+
+        #[test]
+        fn legacy_sources_include_files_the_native_check_skips() {
+            let tree = tree(vec![
+                entry(PLUGIN, "100644", b"p"),
+                entry(".mcp.json", "100644", b"m"),
+            ]);
+            let files = files(&[(PLUGIN, b"p"), (".mcp.json", b"m")]);
+            assert!(verify_sources(&files, &tree, false).is_ok());
+            assert!(verify_sources(&files, &tree, true).is_ok());
+            let only_native = self::tree(vec![entry(PLUGIN, "100644", b"p")]);
+            assert_eq!(
+                code(&files, &only_native, false),
+                "PACKAGE_FILE_SET_MISMATCH"
+            );
+        }
+
+        #[test]
+        fn changed_bytes_fail_the_blob_hash() {
+            let tree = tree(vec![entry(PLUGIN, "100644", b"p")]);
+            let files = files(&[(PLUGIN, b"changed")]);
+            assert_eq!(code(&files, &tree, true), "PACKAGE_HASH_MISMATCH");
+        }
+    }
+
+    mod parse_tar {
+        use super::*;
+
+        fn gzip(bytes: &[u8]) -> Vec<u8> {
+            let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            gzip.write_all(bytes).unwrap();
+            gzip.finish().unwrap()
+        }
+
+        fn header(name: &str, kind: u8, size: u64) -> tar::Header {
+            let mut header = tar::Header::new_ustar();
+            header.set_path(name).unwrap();
+            header.set_size(size);
+            header.set_mode(0o644);
+            header.set_entry_type(tar::EntryType::new(kind));
+            header.set_cksum();
+            header
+        }
+
+        fn entry(name: &str, kind: u8, data: &[u8]) -> Vec<u8> {
+            let mut bytes = header(name, kind, data.len() as u64).as_bytes().to_vec();
+            bytes.extend(data);
+            bytes.resize(bytes.len() + (512 - data.len() % 512) % 512, 0);
+            bytes
+        }
+
+        fn finished(entries: &[Vec<u8>]) -> Vec<u8> {
+            let mut bytes = entries.concat();
+            bytes.extend([0; 1024]);
+            gzip(&bytes)
+        }
+
+        fn code(archive: &[u8]) -> String {
+            parse_tar(archive).unwrap_err().to_string()
+        }
+
+        #[test]
+        fn files_directories_and_prefixed_names_are_extracted() {
+            let deep = format!("remnifold/server/src/{}/part.ts", "d".repeat(100));
+            let archive = finished(&[
+                entry("remnifold/", b'5', b""),
+                entry("remnifold/README.md", b'0', b"hello"),
+                entry("remnifold/server/", b'5', b""),
+                entry(&deep, b'0', &[7; 600]),
+                entry("remnifold/LICENSE", 0, b"nul kind"),
+            ]);
+            let files = parse_tar(&archive).unwrap();
+            let expected = Files::from([
+                ("README.md".into(), b"hello".to_vec()),
+                (deep.trim_start_matches("remnifold/").into(), vec![7; 600]),
+                ("LICENSE".into(), b"nul kind".to_vec()),
+            ]);
+            assert_eq!(files, expected);
+        }
+
+        #[test]
+        fn input_that_is_not_gzip_is_invalid() {
+            assert_eq!(code(b"not gzip"), "INVALID_ARCHIVE");
+        }
+
+        #[test]
+        fn an_archive_that_expands_beyond_the_limit_is_invalid() {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            let chunk = vec![0u8; 1024 * 1024];
+            for _ in 0..(LIMIT / chunk.len() as u64) {
+                encoder.write_all(&chunk).unwrap();
+            }
+            encoder.write_all(&[0]).unwrap();
+            assert_eq!(code(&encoder.finish().unwrap()), "INVALID_ARCHIVE");
+        }
+
+        #[test]
+        fn a_corrupt_header_is_invalid() {
+            let mut bytes = entry("remnifold/README.md", b'0', b"x");
+            bytes[0] ^= 1;
+            assert_eq!(code(&finished(&[bytes])), "INVALID_ARCHIVE");
+        }
+
+        #[test]
+        fn an_archive_without_an_end_marker_or_entries_is_rejected() {
+            let unfinished = entry("remnifold/README.md", b'0', b"x");
+            assert_eq!(code(&gzip(&unfinished)), "INVALID_ARCHIVE");
+            assert_eq!(code(&gzip(&[0; 1024])), "UNSAFE_ARCHIVE");
+            assert_eq!(code(&gzip(&[])), "INVALID_ARCHIVE");
+        }
+
+        #[test]
+        fn a_size_that_runs_past_the_data_is_unsafe() {
+            let truncated = header("remnifold/README.md", b'0', 4096)
+                .as_bytes()
+                .to_vec();
+            assert_eq!(code(&finished(&[truncated])), "UNSAFE_ARCHIVE");
+        }
+
+        #[test]
+        fn names_outside_the_package_root_or_unsafe_are_rejected() {
+            for name in ["remnifold2/README.md", "README.md", "remnifold/con.txt"] {
+                let archive = finished(&[entry(name, b'0', b"x")]);
+                assert_eq!(code(&archive), "UNSAFE_ARCHIVE", "{name}");
+            }
+        }
+
+        #[test]
+        fn names_that_differ_only_by_case_are_duplicates() {
+            let archive = finished(&[
+                entry("remnifold/README.md", b'0', b"a"),
+                entry("remnifold/readme.md", b'0', b"b"),
+            ]);
+            assert_eq!(code(&archive), "UNSAFE_ARCHIVE");
+        }
+
+        #[test]
+        fn only_files_and_directories_are_allowed_entry_kinds() {
+            for kind in *b"1236" {
+                let archive = finished(&[entry("remnifold/README.md", kind, b"")]);
+                assert_eq!(code(&archive), "UNSAFE_ARCHIVE", "{kind}");
+            }
+        }
+
+        #[test]
+        fn a_directory_with_content_and_a_file_outside_the_allowed_set_are_unsafe() {
+            let directory = finished(&[entry("remnifold/dir/", b'5', b"data")]);
+            assert_eq!(code(&directory), "UNSAFE_ARCHIVE");
+            let unknown = finished(&[entry("remnifold/unknown.bin", b'0', b"x")]);
+            assert_eq!(code(&unknown), "UNSAFE_ARCHIVE");
+            let root_file = finished(&[entry("remnifold", b'0', b"x")]);
+            assert_eq!(code(&root_file), "UNSAFE_ARCHIVE");
+        }
+    }
 }
 fn legacy_source(name: &str) -> bool {
     if name

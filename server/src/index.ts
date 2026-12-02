@@ -5,51 +5,49 @@ import { handleMcpRequest } from "./mcp.ts";
 import { organization, organizationVisible, organizationVisibleId } from "./organization.ts";
 import { organizationSourcePage } from "./organization-sources.ts";
 import { authorizeMcp, oauthChallenge, routeOAuth } from "./mcp-oauth.ts";
+import {
+  consolidationInput, consolidationInvalidLog, consolidationLimits, consolidationRecord, scheduledConsolidationTargets,
+} from "./consolidation-rules.ts";
+import {
+  enrichmentLogFacts, enrichmentLogTopics, extractionBacklogActive, extractionPending, factStage, topicStage,
+} from "./extraction-rules.ts";
+import {
+  DEFAULT_LIMIT, MAX_CONTAINER_TAG_LENGTH, MAX_LIMIT, candidateLimit, groupSourceIds, parseSearchRequest, withConsolidationSources,
+} from "./search-request-rules.ts";
+import {
+  forgottenVectorStatus, restorableEmbedding, vectorMatchesCurrent, vectorMetadataRevision, vectorMutationId,
+  vectorNeedsReupsert, vectorRevision, vectorUpsertMetadata,
+} from "./vector-rules.ts";
+import {
+  assertReusableCapture, documentListFilters, documentsResponse, enrichmentRetryPlan,
+  initialEnrichmentStatuses, pagination, parseForgetRequest, parseListDocumentsRequest, parseUpdateRequest,
+  readTotal, storedTopicStrings, topicsResponse,
+} from "./document-rules.ts";
 
-// JSON escapingを含む最大長のcontent、entityContext、metadataをまとめて収容する。
-const MAX_BODY_BYTES = 2 * 1024 * 1024;
-const MAX_CONTENT_LENGTH = 200_000;
-const MAX_CONTAINER_TAG_LENGTH = 160;
-const DEFAULT_LIMIT = 5;
-const MAX_LIMIT = 50;
-const MAX_FACTS_PER_MEMORY = 12;
-const MAX_TOPICS_PER_MEMORY = 5;
-const MAX_TOPIC_LENGTH = 80;
-const UNCLASSIFIED_TOPIC = "__unclassified__";
+import {
+  HttpError, type JsonObject, type MemoryRow, assertOptionalBoolean,
+  automaticEnrichmentAllowed, hashesEqual, isD1Overload, isDocumentIndexRow, isMemoryRow, isObject,
+  metadataJson, optionalString, positiveInteger, queryInteger, readJson, stringValue,
+} from "./http-rules.ts";
+import {
+  type ConsolidationPayload, type ExtractedEnrichment, type ExtractedFact, MAX_CONTENT_LENGTH,
+  MAX_FACTS_PER_MEMORY, MAX_TOPICS_PER_MEMORY, MAX_TOPIC_LENGTH,
+  explicitTopicsFromMetadata,
+  normalizedFactPart, parseConsolidationPayload, parseEmbedding, parseEnrichmentPayload,
+  renderConsolidation, topicKey,
+} from "./enrichment-rules.ts";
+import {
+  type RankedMemoryRow, type SessionFilter, buildFtsQuery,
+  indexLexicalPrioritySql, indexPatternList, indexRowMatchesTerms, indexWeightSql,
+  manualOnlyMetadata, memoryIndexV1, mergeRankedMemories, mergeSemanticMatches,
+  projectionSearchConditions, provenance, scopeFilter, scoreEmbeddedRows, searchConditions,
+  searchQueryTerms, semanticVectorStatusClause,
+} from "./search-rules.ts";
+
 const MAX_EMBEDDING_CONTENT_LENGTH = 60_000;
 const MAX_VECTOR_GET_IDS = 20;
 const EMBEDDING_MODEL = "@cf/baai/bge-m3" as const;
 const FACT_MODEL = "@cf/zai-org/glm-4.7-flash" as const;
-
-type JsonObject = Record<string, unknown>;
-
-type MemoryRow = {
-  id: string;
-  custom_id: string;
-  container_tag: string;
-  content: string;
-  metadata_json: string;
-  entity_context: string | null;
-  status: string;
-  is_forgotten: number;
-  embedding_status: string;
-  fact_status: string;
-  embedding_model: string | null;
-  fact_model: string | null;
-  embedded_at: string | null;
-  facts_extracted_at: string | null;
-  enrichment_error: string | null;
-  topic_status: string;
-  topic_model: string | null;
-  topics_extracted_at: string | null;
-  topic_revision: string | null;
-  embedding_json: string | null;
-  vector_status: string;
-  vector_mutation_id: string | null;
-  vector_attempted_at: string | null;
-  created_at: string;
-  updated_at: string;
-};
 
 type DocumentUpdateRow = Pick<MemoryRow, "container_tag" | "content" | "metadata_json" | "updated_at" | "topic_revision">;
 
@@ -60,50 +58,6 @@ const DOCUMENT_DISPLAY_COLUMNS = `m.id, m.custom_id, m.container_tag, m.content,
   m.topic_status, m.topic_model, m.topics_extracted_at, m.topic_revision,
   NULL AS embedding_json, m.vector_status, m.vector_mutation_id, m.vector_attempted_at,
   m.created_at, m.updated_at`;
-
-type RankedMemoryRow = Pick<
-  MemoryRow,
-  "id" | "container_tag" | "content" | "metadata_json" | "created_at" | "updated_at"
-> & Partial<Pick<MemoryRow, "embedding_json" | "topic_revision">> & {
-  rank?: number;
-  lexicalMatch?: boolean;
-  semanticScore?: number;
-  searchExcerpt?: string;
-  organization_attempt?: string | null;
-};
-
-type DocumentProjection = "full" | "index" | "ids" | "capture";
-
-type DocumentIndexRow = Pick<
-  MemoryRow,
-  "id" | "container_tag" | "metadata_json" | "status" | "created_at" | "updated_at"
-> & { content_preview: string };
-
-type FactRow = {
-  id: string;
-  container_tag: string;
-  source_memory_id: string;
-  subject: string;
-  predicate: string;
-  object: string;
-  subject_key: string;
-  predicate_key: string;
-  object_key: string;
-  is_exclusive: number;
-  confidence: number;
-  status: "active" | "superseded";
-  created_at: string;
-  updated_at: string;
-};
-
-type ExtractedFact = Pick<FactRow, "subject" | "predicate" | "object" | "confidence"> & {
-  exclusive: boolean;
-};
-
-type ExtractedEnrichment = {
-  facts: ExtractedFact[];
-  topics: string[];
-};
 
 type EnrichmentMemory = {
   id: string;
@@ -136,27 +90,6 @@ type ConsolidationSource = {
   sourceRevision: string;
 };
 
-type ConsolidationPayload = {
-  title: string;
-  overview: string;
-  verified: string[];
-  unverified: string[];
-  unresolved: string[];
-  nextActions: string[];
-};
-
-class HttpError extends Error {
-  readonly status: number;
-
-  constructor(
-    status: number,
-    message: string,
-  ) {
-    super(message);
-    this.status = status;
-  }
-}
-
 function json(data: unknown, status = 200): Response {
   return Response.json(data, {
     status,
@@ -167,151 +100,8 @@ function json(data: unknown, status = 200): Response {
   });
 }
 
-function isObject(value: unknown): value is JsonObject {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isMemoryRow(value: unknown): value is MemoryRow {
-  if (!isObject(value)) {
-    return false;
-  }
-
-  return (
-    typeof value.id === "string" &&
-    typeof value.custom_id === "string" &&
-    typeof value.container_tag === "string" &&
-    typeof value.content === "string" &&
-    typeof value.metadata_json === "string" &&
-    (typeof value.entity_context === "string" || value.entity_context === null) &&
-    typeof value.status === "string" &&
-    typeof value.is_forgotten === "number" &&
-    typeof value.embedding_status === "string" &&
-    typeof value.fact_status === "string" &&
-    (typeof value.embedding_model === "string" || value.embedding_model === null) &&
-    (typeof value.fact_model === "string" || value.fact_model === null) &&
-    (typeof value.embedded_at === "string" || value.embedded_at === null) &&
-    (typeof value.facts_extracted_at === "string" || value.facts_extracted_at === null) &&
-    (typeof value.enrichment_error === "string" || value.enrichment_error === null) &&
-    typeof value.topic_status === "string" &&
-    (typeof value.topic_model === "string" || value.topic_model === null) &&
-    (typeof value.topics_extracted_at === "string" || value.topics_extracted_at === null) &&
-    (typeof value.topic_revision === "string" || value.topic_revision === null) &&
-    (typeof value.embedding_json === "string" || value.embedding_json === null) &&
-    typeof value.vector_status === "string" &&
-    (typeof value.vector_mutation_id === "string" || value.vector_mutation_id === null) &&
-    (typeof value.vector_attempted_at === "string" || value.vector_attempted_at === null) &&
-    typeof value.created_at === "string" &&
-    typeof value.updated_at === "string"
-  );
-}
-
-function isDocumentIndexRow(value: unknown): value is DocumentIndexRow {
-  return isObject(value) &&
-    typeof value.id === "string" &&
-    typeof value.container_tag === "string" &&
-    typeof value.metadata_json === "string" &&
-    typeof value.status === "string" &&
-    typeof value.created_at === "string" &&
-    typeof value.updated_at === "string" &&
-    typeof value.content_preview === "string";
-}
-
-// 省略可能な真偽値オプションの検証。undefined（省略）だけを許し、null を含む他の値は 400 にする。
-// 値の利用側は従来どおり `=== true` で判定する。
-function assertOptionalBoolean(body: JsonObject, name: string): void {
-  if (body[name] !== undefined && typeof body[name] !== "boolean") throw new HttpError(400, `${name} must be a boolean`);
-}
-
-function stringValue(value: unknown, name: string, maxLength: number): string {
-  if (typeof value !== "string" || value.trim().length === 0) {
-    throw new HttpError(400, `${name} is required`);
-  }
-  if (value.length > maxLength) {
-    throw new HttpError(413, `${name} exceeds the maximum length`);
-  }
-  return value;
-}
-
-function optionalString(value: unknown, name: string, maxLength: number): string | undefined {
-  if (value === undefined || value === null || value === "") return undefined;
-  if (typeof value !== "string") throw new HttpError(400, `${name} must be a string`);
-  if (value.length > maxLength) throw new HttpError(413, `${name} exceeds the maximum length`);
-  return value;
-}
-
-function positiveInteger(value: unknown, fallback: number, max: number): number {
-  if (value === undefined) return fallback;
-  if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
-    throw new HttpError(400, "limit and page must be positive integers");
-  }
-  return Math.min(value, max);
-}
-
-async function readJson(request: Request): Promise<JsonObject> {
-  const contentLength = Number(request.headers.get("content-length") ?? "0");
-  if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
-    throw new HttpError(413, "Request body is too large");
-  }
-  const parts: string[] = [];
-  if (request.body) {
-    const reader = request.body.getReader();
-    const decoder = new TextDecoder();
-    const encoder = new TextEncoder();
-    let decodedBytes = 0;
-    let pending = "";
-    const append = (part: string) => {
-      decodedBytes += encoder.encode(part).byteLength;
-      if (decodedBytes > MAX_BODY_BYTES) throw new HttpError(413, "Request body is too large");
-      pending += part;
-      if (pending.length >= 16_384) {
-        parts.push(pending);
-        pending = "";
-      }
-    };
-    try {
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        // Request.text()と同じBOM除去・置換後の長さを、巨大chunkでも小分けに数える。
-        for (let offset = 0; offset < value.byteLength; offset += 16_384) {
-          append(decoder.decode(value.subarray(offset, offset + 16_384), { stream: true }));
-        }
-      }
-      append(decoder.decode());
-      if (pending) parts.push(pending);
-    } catch (error) {
-      // 上流のcancel完了が遅くても、既に確定した413応答を待たせない。
-      void reader.cancel().catch(() => undefined);
-      throw error;
-    } finally {
-      reader.releaseLock();
-    }
-  }
-  const body = parts.join("");
-  try {
-    const parsed: unknown = JSON.parse(body || "{}");
-    if (!isObject(parsed)) throw new HttpError(400, "JSON body must be an object");
-    return parsed;
-  } catch (error) {
-    if (error instanceof HttpError) throw error;
-    throw new HttpError(400, "Invalid JSON body");
-  }
-}
-
 async function digest(value: string): Promise<ArrayBuffer> {
   return crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
-}
-
-function hashesEqual(left: ArrayBuffer, right: ArrayBuffer): boolean {
-  const leftBytes = new Uint8Array(left);
-  const rightBytes = new Uint8Array(right);
-  if (leftBytes.byteLength !== rightBytes.byteLength) return false;
-
-  let difference = 0;
-  for (let index = 0; index < leftBytes.byteLength; index += 1) {
-    difference |= leftBytes[index]! ^ rightBytes[index]!;
-  }
-  return difference === 0;
 }
 
 async function isAuthorized(request: Request, env: Env): Promise<boolean> {
@@ -325,97 +115,8 @@ async function isAuthorized(request: Request, env: Env): Promise<boolean> {
   return hashesEqual(providedHash, expectedHash);
 }
 
-function metadataJson(value: unknown): string {
-  if (value === undefined) return "{}";
-  if (!isObject(value)) throw new HttpError(400, "metadata must be an object");
-  const serialized = JSON.stringify(value);
-  if (serialized.length > 64 * 1024) throw new HttpError(413, "metadata is too large");
-  return serialized;
-}
-
-function parseMetadata(value: string): JsonObject {
-  try {
-    const parsed: unknown = JSON.parse(value);
-    return isObject(parsed) ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-
-function automaticEnrichmentAllowed(metadata: JsonObject): boolean {
-  const memoryIndex = metadata.memoryIndex;
-  return !isObject(memoryIndex) || memoryIndex.recallable !== false;
-}
-
 function enrichmentEnabled(env: Env): boolean {
   return env.AI_ENRICHMENT_MODE === "on";
-}
-
-function normalizedFactPart(value: string): string {
-  return value.normalize("NFKC").trim().replace(/\s+/gu, " ").toLocaleLowerCase();
-}
-
-function clampConfidence(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value)
-    ? Math.min(1, Math.max(0, value))
-    : 0.5;
-}
-
-function cleanFactPart(value: unknown, maxLength: number): string | null {
-  if (typeof value !== "string") return null;
-  const clean = value.normalize("NFKC").trim().replace(/\s+/gu, " ");
-  return clean.length > 0 ? truncateUtf16(clean, maxLength) : null;
-}
-
-function normalizeTopic(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  const topic = value.normalize("NFKC").trim().replace(/\s+/gu, " ");
-  if (topic.length === 0 || topic.length > MAX_TOPIC_LENGTH) return null;
-  if (topic.toLowerCase() === UNCLASSIFIED_TOPIC) return null;
-  if (/[\u0000-\u001f\u007f]/u.test(topic)) return null;
-  if (/^(?:[0-9a-f]{12,}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/iu.test(topic)) return null;
-  if (/__[a-z0-9_-]*[0-9a-f]{8,}$/iu.test(topic)) return null;
-  if (
-    /^(?:session|thread|conversation|container|folder|repo|project)[\s:_-]*(?:[0-9a-f-]{8,}|[a-z0-9_-]{16,})$/iu.test(
-      topic,
-    )
-  ) return null;
-  return topic;
-}
-
-function topicKey(topic: string): string {
-  return topic.normalize("NFKC").toLowerCase();
-}
-
-function validatedTopics(value: unknown, fieldName = "metadata.topics"): string[] {
-  if (!Array.isArray(value) || value.length < 1 || value.length > MAX_TOPICS_PER_MEMORY) {
-    throw new HttpError(400, `${fieldName} must contain 1 to ${MAX_TOPICS_PER_MEMORY} topic labels`);
-  }
-  const topics = new Map<string, string>();
-  for (const candidate of value) {
-    const topic = normalizeTopic(candidate);
-    if (!topic) {
-      throw new HttpError(
-        400,
-        `${fieldName} labels must be content topics up to ${MAX_TOPIC_LENGTH} characters`,
-      );
-    }
-    const key = topicKey(topic);
-    if (!topics.has(key)) topics.set(key, topic);
-  }
-  return [...topics.values()];
-}
-
-function explicitTopicsFromMetadata(metadata: JsonObject): string[] | undefined {
-  return metadata.topics === undefined ? undefined : validatedTopics(metadata.topics);
-}
-
-function existingExplicitTopics(metadataJsonValue: string): string[] | undefined {
-  try {
-    return explicitTopicsFromMetadata(parseMetadata(metadataJsonValue));
-  } catch {
-    return undefined;
-  }
 }
 
 async function vectorNamespace(containerTag: string): Promise<string> {
@@ -423,128 +124,8 @@ async function vectorNamespace(containerTag: string): Promise<string> {
   return `ct_${[...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("").slice(0, 48)}`;
 }
 
-function vectorMutationId(value: unknown): string | null {
-  return isObject(value) && typeof value.mutationId === "string" ? value.mutationId : null;
-}
-
-function vectorRevision(topicRevision: string | null): string {
-  return topicRevision ?? "";
-}
-
-function vectorMetadataRevision(value: { metadata?: VectorizeVector["metadata"] }): string | null {
-  return isObject(value.metadata) && typeof value.metadata.topic_revision === "string"
-    ? value.metadata.topic_revision
-    : null;
-}
 function organizationAttemptSql(alias = "memories"): string {
   return `(SELECT token FROM memory_organization_embedding_attempts WHERE memory_id=${alias}.id)`;
-}
-function vectorMatchesCurrent(value: {metadata?: VectorizeVector["metadata"]},topicRevision: string | null,attempt?: string | null): boolean {
-  return vectorMetadataRevision(value)===vectorRevision(topicRevision) && (!attempt || value.metadata?.organization_attempt===attempt);
-}
-
-function parseEmbedding(value: string | null): number[] | null {
-  if (!value) return null;
-  try {
-    const parsed: unknown = JSON.parse(value);
-    if (
-      !Array.isArray(parsed) ||
-      parsed.length !== 1_024 ||
-      !parsed.every((item) => typeof item === "number" && Number.isFinite(item))
-    ) {
-      return null;
-    }
-    return parsed;
-  } catch {
-    return null;
-  }
-}
-
-function cosineSimilarity(left: number[], right: number[]): number {
-  let dot = 0;
-  let leftNorm = 0;
-  let rightNorm = 0;
-  for (let index = 0; index < left.length; index += 1) {
-    const leftValue = left[index] ?? 0;
-    const rightValue = right[index] ?? 0;
-    dot += leftValue * rightValue;
-    leftNorm += leftValue * leftValue;
-    rightNorm += rightValue * rightValue;
-  }
-  if (leftNorm === 0 || rightNorm === 0) return 0;
-  return dot / Math.sqrt(leftNorm * rightNorm);
-}
-
-function scopeFilter(body: JsonObject): string | undefined {
-  const filters = body.filters;
-  if (!isObject(filters) || !Array.isArray(filters.AND)) return undefined;
-  for (const candidate of filters.AND) {
-    if (
-      isObject(candidate) &&
-      candidate.key === "sm_scope" &&
-      candidate.filterType === "metadata" &&
-      typeof candidate.value === "string"
-    ) {
-      return candidate.value;
-    }
-  }
-  return undefined;
-}
-
-function buildFtsQuery(input: string): string | null {
-  const normalized = input.normalize("NFKC").toLocaleLowerCase();
-  const sequences = normalized.match(/[\p{L}\p{N}_-]+/gu) ?? [];
-  const terms: string[] = [];
-  for (const sequence of sequences) {
-    const characters = [...sequence];
-    if (characters.length < 3) continue;
-    if (characters.length <= 24 || /^[\p{Script=Latin}\p{N}_-]+$/u.test(sequence)) {
-      terms.push(sequence);
-      continue;
-    }
-    const step = Math.max(1, Math.floor((characters.length - 2) / 12));
-    for (let index = 0; index <= characters.length - 3; index += step) {
-      terms.push(characters.slice(index, index + 3).join(""));
-      if (terms.length >= 24) break;
-    }
-    if (terms.length >= 24) break;
-  }
-  const unique = [...new Set(terms)].slice(0, 24);
-  if (unique.length === 0) return null;
-  return unique.map((term) => `"${term.replaceAll('"', '""')}"`).join(" OR ");
-}
-
-const SEARCH_STOP_WORDS = new Set([
-  "memory", "memories", "codex", "情報", "こと", "もの", "これ", "それ", "この", "その", "あの", "どの", "ここ", "そこ", "this", "that", "ため", "よう", "です", "ます",
-  "ください", "する", "した", "して", "れる", "ある", "いる", "確認", "対応", "作業", "実装", "調査",
-]);
-
-function searchQueryTerms(query: string): string[] {
-  const segmenter = new Intl.Segmenter("ja", { granularity: "word" });
-  const words = [...segmenter.segment(query)].filter((segment) => segment.isWordLike)
-    .map((segment) => ({
-      value: segment.segment.toLowerCase(),
-      index: segment.index,
-      end: segment.index + segment.segment.length,
-    }));
-  const useful = words.filter(({ value }) => value.length >= 2 && !SEARCH_STOP_WORDS.has(value));
-  const japanese = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}ー]+$/u;
-  const compounds: string[] = [];
-  const compounded = new Set<string>();
-  for (let index = 0; index < useful.length - 1; index += 1) {
-    const current = useful[index];
-    const next = useful[index + 1];
-    if (!current || !next || current.end !== next.index || !japanese.test(current.value) || !japanese.test(next.value)) {
-      continue;
-    }
-    compounds.push(`${current.value}${next.value}`);
-    compounded.add(current.value);
-    compounded.add(next.value);
-  }
-  return [...new Set([
-    ...useful.filter(({ value }) => !compounded.has(value)).map(({ value }) => value),
-    ...compounds,
-  ])].slice(0, 30);
 }
 
 function searchContentColumn(indexOnly: boolean, alias = ""): string {
@@ -557,10 +138,6 @@ function searchContentColumn(indexOnly: boolean, alias = ""): string {
 function memoryIndexV1Sql(metadataColumn: string): string {
   return `(json_type(${metadataColumn}, '$.memoryIndex.version') = 'integer' AND
            json_extract(${metadataColumn}, '$.memoryIndex.version') = 1)`;
-}
-
-function memoryIndexV1(metadata: JsonObject): JsonObject | null {
-  return isObject(metadata.memoryIndex) && metadata.memoryIndex.version === 1 ? metadata.memoryIndex : null;
 }
 
 // 索引を持つ行だけ分類を読み、検索語に一致しない索引行を除く。
@@ -576,46 +153,8 @@ async function filterIndexLexicalRows(
   return { topics, rows: rows.filter((row) => {
     const index = memoryIndexV1(parseMetadata(row.metadata_json));
     if (!index) return true;
-    if (terms.length === 0) return false;
-    const text = [
-      typeof index.title === "string" ? index.title : "",
-      typeof index.description === "string" ? index.description : "",
-      ...(Array.isArray(index.sections) ? index.sections.filter((value): value is string => typeof value === "string") : []),
-      ...(topics.get(row.id) ?? []),
-    ].join(" ").toLowerCase();
-    return terms.some((term) => text.includes(term));
+    return indexRowMatchesTerms(index, topics.get(row.id) ?? [], terms);
   }) };
-}
-
-function excerpt(content: string, query: string, maxLength: number): string {
-  if (content.length <= maxLength) return content;
-  const firstTerm = (query.match(/[\p{L}\p{N}_-]{3,}/u) ?? [""])[0]?.toLocaleLowerCase() ?? "";
-  const lower = firstTerm ? content.toLocaleLowerCase() : "";
-  let matchAt = firstTerm ? lower.indexOf(firstTerm) : -1;
-  if (matchAt >= 0 && lower.length !== content.length) {
-    // locale依存の結合文字の除去も保ち、変換済みprefix長から原文位置を探す。
-    let low = 0;
-    let high = content.length;
-    while (low < high) {
-      const middle = Math.ceil((low + high) / 2);
-      if (content.slice(0, middle).toLocaleLowerCase().length <= matchAt) low = middle;
-      else high = middle - 1;
-    }
-    matchAt = low;
-  }
-  let start = Math.max(0, (matchAt >= 0 ? matchAt : 0) - Math.floor(maxLength / 3));
-  if (start > 0 && /[\uD800-\uDBFF]/u.test(content[start - 1]!) && /[\uDC00-\uDFFF]/u.test(content[start]!)) start += 1;
-  const prefix = start > 0 ? "…" : "";
-  const suffix = start + maxLength < content.length ? "…" : "";
-  return `${prefix}${truncateUtf16(content.slice(start), maxLength)}${suffix}`;
-}
-
-function provenance(row: Pick<MemoryRow, "container_tag">, metadata: JsonObject): JsonObject {
-  return {
-    containerTag: row.container_tag,
-    projectId: typeof metadata.sm_project_id === "string" ? metadata.sm_project_id : undefined,
-    filepath: typeof metadata.filepath === "string" ? metadata.filepath : undefined,
-  };
 }
 
 // known には同じ段階で既に読んだ分類を渡せる。known にある行（分類なしの空配列も「読み取り済み」）は
@@ -647,7 +186,30 @@ async function topicsByMemory(
   return byMemory;
 }
 
-function memoryResult(
+export function excerpt(content: string, query: string, maxLength: number): string {
+  if (content.length <= maxLength) return content;
+  const firstTerm = (query.match(/[\p{L}\p{N}_-]{3,}/u) ?? [""])[0]?.toLocaleLowerCase() ?? "";
+  const lower = firstTerm ? content.toLocaleLowerCase() : "";
+  let matchAt = firstTerm ? lower.indexOf(firstTerm) : -1;
+  if (matchAt >= 0 && lower.length !== content.length) {
+    // locale依存の結合文字の除去も保ち、変換済みprefix長から原文位置を探す。
+    let low = 0;
+    let high = content.length;
+    while (low < high) {
+      const middle = Math.ceil((low + high) / 2);
+      if (content.slice(0, middle).toLocaleLowerCase().length <= matchAt) low = middle;
+      else high = middle - 1;
+    }
+    matchAt = low;
+  }
+  let start = Math.max(0, (matchAt >= 0 ? matchAt : 0) - Math.floor(maxLength / 3));
+  if (start > 0 && /[\uD800-\uDBFF]/u.test(content[start - 1]!) && /[\uDC00-\uDFFF]/u.test(content[start]!)) start += 1;
+  const prefix = start > 0 ? "…" : "";
+  const suffix = start + maxLength < content.length ? "…" : "";
+  return `${prefix}${truncateUtf16(content.slice(start), maxLength)}${suffix}`;
+}
+
+export function memoryResult(
   row: RankedMemoryRow,
   query: string,
   topics: string[] = [],
@@ -701,6 +263,128 @@ function memoryResult(
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+// Node.js 24のUnicode小文字変換で、通常のupper逆写像では戻せない単文字の対応。
+const SEARCH_LOWER_VARIANTS: Record<string, string> = {
+  "ǆ": "ǅ", "ǉ": "ǈ", "ǌ": "ǋ", "ǳ": "ǲ", "θ": "ϴ", "ß": "ẞ",
+  "ᾀ": "ᾈ", "ᾁ": "ᾉ", "ᾂ": "ᾊ", "ᾃ": "ᾋ", "ᾄ": "ᾌ", "ᾅ": "ᾍ", "ᾆ": "ᾎ", "ᾇ": "ᾏ",
+  "ᾐ": "ᾘ", "ᾑ": "ᾙ", "ᾒ": "ᾚ", "ᾓ": "ᾛ", "ᾔ": "ᾜ", "ᾕ": "ᾝ", "ᾖ": "ᾞ", "ᾗ": "ᾟ",
+  "ᾠ": "ᾨ", "ᾡ": "ᾩ", "ᾢ": "ᾪ", "ᾣ": "ᾫ", "ᾤ": "ᾬ", "ᾥ": "ᾭ", "ᾦ": "ᾮ", "ᾧ": "ᾯ",
+  "ᾳ": "ᾼ", "ῃ": "ῌ", "ῳ": "ῼ", "ω": "Ω", "k": "K", "å": "Å",
+};
+
+// D1 は LIKE/GLOB のパターンを UTF-8 で 50 バイトまでに制限し、超えると検索全体が失敗する。
+// https://developers.cloudflare.com/d1/platform/limits/
+const D1_PATTERN_MAX_BYTES = 50;
+
+// 両端の `*` を含めて上限に収める。収まらない語は末尾を落として先頭部分の一致にする。
+// 1文字分の断片（`[..]` を含む）を単位に切るので、文字クラスやコードポイントは分断しない。
+export function boundedGlobPattern(fragments: string[]): string {
+  const encoder = new TextEncoder();
+  let body = "";
+  let bytes = 2;
+  for (const fragment of fragments) {
+    bytes += encoder.encode(fragment).length;
+    if (bytes > D1_PATTERN_MAX_BYTES) break;
+    body += fragment;
+  }
+  return `*${body}*`;
+}
+
+export function indexQueryPatterns(terms: string[]): string {
+  // SQLite lowerはASCIIだけを畳む。非ASCIIの大小文字はUnicode文字クラスで候補に戻す。
+  const patterns = terms.map((term) => ({ weight: Math.min(12, term.length), pattern: boundedGlobPattern([...term].map((letter) => {
+    if (letter === "*") return "[*]";
+    if (letter === "?") return "[?]";
+    if (letter === "[") return "[[]";
+    const upper = letter.toUpperCase();
+    const variants = letter + (/[^\x00-\x7F]/u.test(letter) && upper !== letter && [...upper].length === 1 ? upper : "") + (SEARCH_LOWER_VARIANTS[letter] ?? "");
+    return [...variants].length > 1 ? `[${variants}]` : letter;
+  })) }));
+  return JSON.stringify(patterns);
+}
+
+// 回答本文の該当箇所を検索入口として返す。要約や新しい事実は生成しない。
+export function querySearchExcerpt(content: string, terms: string[]): string {
+  const lower = content.toLowerCase();
+  // 小文字化でUTF-16長が変わるときだけ、検索位置を原文へ対応付ける。
+  let sourceOffsets: Uint32Array | undefined;
+  if (lower.length !== content.length) {
+    sourceOffsets = new Uint32Array(lower.length);
+    let sourceOffset = 0;
+    let lowerOffset = 0;
+    for (const point of content) {
+      const length = point.toLowerCase().length;
+      for (let unit = 0; unit < length; unit += 1) {
+        sourceOffsets[lowerOffset++] = sourceOffset + Math.min(unit, point.length - 1);
+      }
+      sourceOffset += point.length;
+    }
+  }
+  let best = "";
+  let bestScore = 0;
+  const scoredStarts = new Set<number>();
+  for (const term of terms) {
+    const lowerAt = lower.indexOf(term);
+    if (lowerAt < 0) continue;
+    const at = sourceOffsets?.[lowerAt] ?? lowerAt;
+    let start = Math.max(0, at - 60);
+    if (start > 0 && /[\uD800-\uDBFF]/u.test(content[start - 1]!) && /[\uDC00-\uDFFF]/u.test(content[start]!)) start += 1;
+    if (scoredStarts.has(start)) continue;
+    scoredStarts.add(start);
+    const text = truncateUtf16(content.slice(start), 236);
+    const lowerText = text.toLowerCase();
+    const score = terms.reduce((sum, value) => sum + (lowerText.includes(value) ? Math.min(12, value.length) : 0), 0);
+    if (score > bestScore) {
+      bestScore = score;
+      best = `${start > 0 ? "…" : ""}${text}${start + text.length < content.length ? "…" : ""}`;
+    }
+  }
+  return best;
+}
+
+export function queryCoverage(row: RankedMemoryRow, topics: string[], terms: string[], withExcerpt = true, metadata = parseMetadata(row.metadata_json)): number {
+  const index = memoryIndexV1(metadata) ?? {};
+  const text = [index.title, index.description, ...(Array.isArray(index.sections) ? index.sections : []), ...topics,
+    ...(withExcerpt && row.searchExcerpt ? [row.searchExcerpt] : [])].join(" ").toLowerCase();
+  return terms.reduce((sum, term) => sum + (text.includes(term) ? Math.min(12, term.length) : 0), 0);
+}
+
+export function sortByQueryCoverage(
+  rows: RankedMemoryRow[], topics: Map<string, string[]>, terms: string[],
+  compareIndexCoverage = false, preferCheckpoints = false,
+): RankedMemoryRow[] {
+  // 各段階の最新rowから一度だけ算出し、同じIDを持つ別rowも個別に扱う。
+  const ranked = rows.map((row) => {
+    const metadata = parseMetadata(row.metadata_json);
+    return {
+      row,
+      coverage: queryCoverage(row, topics.get(row.id) ?? [], terms, true, metadata),
+      indexCoverage: compareIndexCoverage ? queryCoverage(row, topics.get(row.id) ?? [], terms, false, metadata) : 0,
+      checkpoint: preferCheckpoints ? Number(metadata.sm_consolidation === true) : 0,
+    };
+  });
+  ranked.sort((left, right) => right.coverage - left.coverage ||
+    right.indexCoverage - left.indexCoverage || right.checkpoint - left.checkpoint);
+  return ranked.map(({ row }) => row);
+}
+
+export function parseMetadata(value: string): JsonObject {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return isObject(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function existingExplicitTopics(metadataJsonValue: string): string[] | undefined {
+  try {
+    return explicitTopicsFromMetadata(parseMetadata(metadataJsonValue));
+  } catch {
+    return undefined;
+  }
 }
 
 async function embedText(text: string, env: Env): Promise<number[]> {
@@ -777,111 +461,17 @@ async function extractEnrichment(content: string, env: Env): Promise<ExtractedEn
   return parseEnrichmentPayload(contentJson);
 }
 
-export function parseEnrichmentPayload(contentJson: string): ExtractedEnrichment {
-  const parsed: unknown = JSON.parse(contentJson);
-  if (!isObject(parsed) || !Array.isArray(parsed.facts) || !Array.isArray(parsed.topics)) {
-    throw new Error("Workers AI returned an invalid enrichment payload");
-  }
-
-  const unique = new Map<string, ExtractedFact>();
-  for (const value of parsed.facts.slice(0, MAX_FACTS_PER_MEMORY)) {
-    if (!isObject(value)) continue;
-    const subject = cleanFactPart(value.subject, 200);
-    const predicate = cleanFactPart(value.predicate, 160);
-    const object = cleanFactPart(value.object, 1_000);
-    if (!subject || !predicate || !object) continue;
-    const key = `${normalizedFactPart(subject)}\u0000${normalizedFactPart(predicate)}\u0000${normalizedFactPart(object)}`;
-    unique.set(key, {
-      subject,
-      predicate,
-      object,
-      confidence: clampConfidence(value.confidence),
-      exclusive: value.exclusive === true,
-    });
-  }
-  const topics = new Map<string, string>();
-  for (const value of parsed.topics.slice(0, MAX_TOPICS_PER_MEMORY)) {
-    const topic = normalizeTopic(value);
-    if (topic) {
-      const key = topicKey(topic);
-      if (!topics.has(key)) topics.set(key, topic);
-    }
-  }
-  return { facts: [...unique.values()], topics: [...topics.values()] };
-}
-
-function cleanConsolidationText(value: unknown, maxLength: number): string | null {
-  if (typeof value !== "string") return null;
-  const clean = value.normalize("NFKC").trim().replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu, "");
-  return clean.length > 0 ? truncateUtf16(clean, maxLength) : null;
-}
-
-function consolidationList(value: unknown): string[] {
-  if (!Array.isArray(value) || value.length > 30) {
-    throw new Error("Workers AI returned an invalid consolidation list");
-  }
-  const result: string[] = [];
-  for (const item of value) {
-    const clean = cleanConsolidationText(item, 1_000);
-    if (!clean) throw new Error("Workers AI returned an invalid consolidation item");
-    result.push(clean);
-  }
-  return result;
-}
-
-export function parseConsolidationPayload(contentJson: string): ConsolidationPayload {
-  const parsed: unknown = JSON.parse(contentJson);
-  if (!isObject(parsed)) throw new Error("Workers AI returned an invalid consolidation payload");
-  const title = cleanConsolidationText(parsed.title, 200);
-  const overview = cleanConsolidationText(parsed.overview, 4_000);
-  if (!title || !overview) throw new Error("Workers AI returned an invalid consolidation payload");
-  return {
-    title,
-    overview,
-    verified: consolidationList(parsed.verified),
-    unverified: consolidationList(parsed.unverified),
-    unresolved: consolidationList(parsed.unresolved),
-    nextActions: consolidationList(parsed.nextActions),
-  };
-}
-
-function renderConsolidation(payload: ConsolidationPayload): string {
-  const section = (heading: string, items: string[]) =>
-    `## ${heading}\n\n${items.length > 0 ? items.map((item) => `- ${item}`).join("\n") : "- なし"}`;
-  return truncateUtf16([
-    `# ${payload.title}`,
-    payload.overview,
-    section("検証済み", payload.verified),
-    section("未検証", payload.unverified),
-    section("未解決", payload.unresolved),
-    section("次の手", payload.nextActions),
-  ].join("\n\n"), MAX_CONTENT_LENGTH);
-}
-
 async function extractConsolidation(
   previousSummary: string | null,
   sources: ConsolidationSource[],
   env: Env,
 ): Promise<ConsolidationPayload> {
-  const MAX_CONSOLIDATION_INPUT_LENGTH = 90_000;
   const CONSOLIDATION_MODEL = "@cf/zai-org/glm-4.7-flash" as const;
-  const baseline = previousSummary ? truncateUtf16(previousSummary, 20_000) : null;
-  const overhead = 250;
-  const available = Math.max(1_000, MAX_CONSOLIDATION_INPUT_LENGTH - (baseline?.length ?? 0));
-  const perSource = Math.max(500, Math.min(5_000, Math.floor(available / Math.max(1, sources.length)) - overhead));
-  const records = sources.map((source) => ({
-    id: source.id,
-    containerTag: source.containerTag,
-    createdAt: source.createdAt,
-    content: truncateUtf16(source.content, perSource),
-  }));
+  const { baseline, records } = consolidationInput(previousSummary, sources);
   // 通常の出力も予算内に抑え、切断・不正JSON時だけ同じ入力で短い出力を一度再生成する。
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const compact = attempt === 1;
-    const titleLength = compact ? 80 : 120;
-    const overviewLength = compact ? 400 : 800;
-    const maxItems = compact ? 3 : 6;
-    const itemLength = compact ? 120 : 200;
+    const { titleLength, overviewLength, maxItems, itemLength } = consolidationLimits(compact);
     const output = await env.AI.run(CONSOLIDATION_MODEL, {
       messages: [
         {
@@ -928,16 +518,8 @@ async function extractConsolidation(
       if (choice?.finish_reason === "length") throw new Error("Consolidation output reached the token limit");
       return parseConsolidationPayload(contentJson);
     } catch {
-      const diagnostic = {
-        event: "memory_consolidation_output_invalid",
-        attempt: attempt + 1,
-        finishReason: choice?.finish_reason ?? null,
-        outputCharacters: contentJson.length,
-        sourceCount: sources.length,
-        retrying: !compact,
-      };
       // JSON例外に含まれる本文やAI出力はログに残さない。
-      console.warn(JSON.stringify(diagnostic));
+      console.warn(JSON.stringify(consolidationInvalidLog(attempt, choice?.finish_reason, contentJson.length, sources.length)));
       if (compact) throw new Error("Workers AI returned invalid consolidation JSON after compact retry");
     }
   }
@@ -1172,8 +754,6 @@ async function persistConsolidation(
   env: Env,
   ctx: ExecutionContext,
 ): Promise<ConsolidationOutcome> {
-  const MAX_STORED_CONSOLIDATION_SOURCE_CONTAINERS = 50;
-  const MAX_STORED_CONSOLIDATION_SOURCE_IDS = 1_000;
   const state = await env.DB.prepare(
     "SELECT revision FROM memory_consolidation_projects WHERE project_key = ? AND lease_token = ?",
   ).bind(target.projectKey, leaseToken).first<{ revision: number }>();
@@ -1184,53 +764,17 @@ async function persistConsolidation(
   const topicRevision = crypto.randomUUID();
   const now = new Date().toISOString();
   const priorSourceIds = previous ? await activeConsolidationSourceIds(previous.id, env) : [];
-  const sourceMemoryIds = [...new Set([...priorSourceIds, ...sources.map((source) => source.id)])];
-  const storedSourceMemoryIds = sourceMemoryIds.slice(-MAX_STORED_CONSOLIDATION_SOURCE_IDS);
-  const previousMetadata = previous ? parseMetadata(previous.metadataJson) : {};
-  const sourceContainers = new Set<string>();
-  if (Array.isArray(previousMetadata.sourceContainerTags)) {
-    for (const value of previousMetadata.sourceContainerTags) {
-      if (typeof value === "string" && value.length > 0) sourceContainers.add(value);
-    }
-  }
-  for (const source of sources) sourceContainers.add(source.containerTag);
-  const scopes = new Set(
-    sources.flatMap((source) => {
-      const scope = parseMetadata(source.metadataJson).sm_scope;
-      return typeof scope === "string" && scope.length > 0 ? [scope] : [];
-    }),
-  );
-  if (typeof previousMetadata.sm_scope === "string") scopes.add(previousMetadata.sm_scope);
-  const sections = [
-    ...payload.verified.map((item) => `検証済み: ${item}`),
-    ...payload.unverified.map((item) => `未検証: ${item}`),
-    ...payload.unresolved.map((item) => `未解決: ${item}`),
-    ...payload.nextActions.map((item) => `次の手: ${item}`),
-  ].slice(0, 4).map((item) => truncateUtf16(item, 60));
-  const allSourceContainerTags = [...sourceContainers];
-  const storedSourceContainerTags = allSourceContainerTags.slice(-MAX_STORED_CONSOLIDATION_SOURCE_CONTAINERS);
-  const metadata: JsonObject = {
-    title: payload.title,
-    sm_consolidation: true,
-    sourceMemoryIds: storedSourceMemoryIds,
-    sourceCount: sourceMemoryIds.length,
-    sourceMemoryIdsTruncated: storedSourceMemoryIds.length < sourceMemoryIds.length,
-    consolidationNewSourceMemoryIds: sources.map((source) => source.id),
-    consolidationCreatedAt: now,
-    consolidationRevision: revision,
-    sourceContainerTags: storedSourceContainerTags,
-    sourceContainerTagsTruncated: previousMetadata.sourceContainerTagsTruncated === true ||
-      storedSourceContainerTags.length < allSourceContainerTags.length,
-    ...(target.projectId ? { sm_project_id: target.projectId } : {}),
-    ...(scopes.size === 1 ? { sm_scope: [...scopes][0] } : {}),
-    memoryIndex: {
-      version: 1,
-      title: payload.title,
-      description: truncateUtf16(payload.overview, 1_000),
-      sections,
-      recallable: true,
-    },
-  };
+  const { metadata, sourceMemoryIds, storedSourceMemoryIds } = consolidationRecord({
+    payload,
+    previousMetadata: previous ? parseMetadata(previous.metadataJson) : {},
+    priorSourceIds,
+    sources: sources.map((source) => ({
+      id: source.id, containerTag: source.containerTag, scope: parseMetadata(source.metadataJson).sm_scope,
+    })),
+    projectId: target.projectId,
+    revision,
+    now,
+  });
   const serializedMetadata = metadataJson(metadata);
   const content = renderConsolidation(payload);
   const initialStatus = enrichmentEnabled(env) ? "pending" : "disabled";
@@ -1438,10 +982,7 @@ async function consolidateMemoryProject(
 async function runScheduledConsolidations(env: Env, ctx: ExecutionContext): Promise<void> {
   if (!enrichmentEnabled(env)) return;
   const due = await consolidationTargets(env, new Date());
-  const initialTargets = due.filter((target) => target.initialBackfillCompleted !== 1);
-  const recurringTargets = due.filter((target) => target.initialBackfillCompleted === 1).slice(0, 25);
-  const targets = [...initialTargets, ...recurringTargets];
-  for (const target of targets) {
+  for (const target of scheduledConsolidationTargets(due)) {
     try {
       const initialBackfill = target.initialBackfillCompleted !== 1;
       let current: ConsolidationTarget | null = target;
@@ -2061,12 +1602,12 @@ async function runMemoryEnrichment(memory: EnrichmentMemory, env: Env): Promise<
 
   const errors = embedded.errors;
 
-  if (memory.skipFacts) {
-    // Consolidated checkpoints derive from source memories, so publishing their
-    // extracted facts would duplicate and potentially supersede source facts.
-  } else if (enrichmentResult.status === "fulfilled") {
+  // Consolidated checkpoints derive from source memories, so publishing their
+  // extracted facts would duplicate and potentially supersede source facts.
+  const facts = factStage(memory.skipFacts, enrichmentResult);
+  if (facts.action === "replace") {
     try {
-      await replaceFacts(memory, enrichmentResult.value.facts, env);
+      await replaceFacts(memory, facts.facts, env);
       await env.DB.prepare(
         `UPDATE memories
          SET fact_status = 'done', fact_model = ?, facts_extracted_at = ?
@@ -2082,8 +1623,8 @@ async function runMemoryEnrichment(memory: EnrichmentMemory, env: Env): Promise<
         .bind(memory.id, memory.updatedAt, memory.topicRevision)
         .run();
     }
-  } else {
-    errors.push(`fact extraction: ${String(enrichmentResult.reason)}`);
+  } else if (facts.action === "fail") {
+    errors.push(facts.error);
     await env.DB.prepare(
       "UPDATE memories SET fact_status = 'failed' WHERE id = ? AND updated_at = ? AND topic_revision = ?",
     )
@@ -2091,23 +1632,17 @@ async function runMemoryEnrichment(memory: EnrichmentMemory, env: Env): Promise<
       .run();
   }
 
-  if (!memory.explicitTopics) {
-    if (enrichmentResult.status === "fulfilled") {
-      if (enrichmentResult.value.topics.length === 0) {
-        errors.push("topic classification: Workers AI returned no valid content topics");
-        await failTopics(memory, env);
-      } else {
-        try {
-          await replaceTopics(memory, enrichmentResult.value.topics, FACT_MODEL, env);
-        } catch (error) {
-          errors.push(`topic classification: ${String(error)}`);
-          await failTopics(memory, env);
-        }
-      }
-    } else {
-      errors.push(`topic classification: ${String(enrichmentResult.reason)}`);
+  const topics = topicStage(memory.explicitTopics, enrichmentResult);
+  if (topics.action === "replace") {
+    try {
+      await replaceTopics(memory, topics.topics, FACT_MODEL, env);
+    } catch (error) {
+      errors.push(`topic classification: ${String(error)}`);
       await failTopics(memory, env);
     }
+  } else if (topics.action === "fail") {
+    errors.push(topics.error);
+    await failTopics(memory, env);
   }
 
   await env.DB.prepare(
@@ -2126,15 +1661,8 @@ async function runMemoryEnrichment(memory: EnrichmentMemory, env: Env): Promise<
       event: "memory_enriched",
       memoryId: memory.id,
       embedding: embeddingResult.status,
-      facts: memory.skipFacts
-        ? "disabled"
-        : errors.some((error) => error.startsWith("fact"))
-          ? "failed"
-          : enrichmentResult.status === "fulfilled" ? enrichmentResult.value.facts.length : "failed",
-      topics: memory.explicitTopics ??
-        (errors.some((error) => error.startsWith("topic classification:"))
-          ? "failed"
-          : enrichmentResult.status === "fulfilled" ? enrichmentResult.value.topics.length : "failed"),
+      facts: enrichmentLogFacts(memory.skipFacts, errors, enrichmentResult),
+      topics: enrichmentLogTopics(memory.explicitTopics, errors, enrichmentResult),
       ok: errors.length === 0,
       ...(errors.length > 0 ? { errors: errors.map((error) => diagnosticError(error, env)) } : {}),
     }),
@@ -2163,168 +1691,12 @@ async function recentMemories(
   return result.results;
 }
 
-// 検索の絞り込み。id は metadata.sessionId、source は metadata.sm_source（codex / claude-code）の完全一致。
-// until は ID ごとの時刻の上限（sessionUntil）。その ID の記録は、元ターンの時刻（射影の source_date）が上限以下のものだけが一致する。
-type SessionFilter = { ids: string[]; source?: string; until?: Record<string, string> };
-// sessionIds（再開で ID が変わった同じ会話の ID 群）を含め、一度に指定できる ID の上限。
-const MAX_SESSION_IDS = 8;
-// 射影の列（prefix は "" か "p."）で書いた絞り込み。上限なしの ID は IN、上限ありの ID は「ID 一致 かつ source_date <= julianday(上限)」の OR。
-// 上限の時刻が解釈できない（julianday が NULL）場合は比較が偽になり、その ID の記録は一致しない（fail closed）。
-function sessionClause(session: SessionFilter, prefix: string): { clause: string; parameters: string[] } {
-  const free = session.ids.filter((id) => session.until?.[id] === undefined);
-  const parts: string[] = [];
-  const parameters: string[] = [];
-  if (free.length) {
-    parts.push(`${prefix}task_session IN (${free.map(() => "?").join(", ")})`);
-    parameters.push(...free);
-  }
-  for (const id of session.ids) {
-    const until = session.until?.[id];
-    if (until === undefined) continue;
-    parts.push(`(${prefix}task_session = ? AND ${prefix}source_date <= julianday(?))`);
-    parameters.push(id, until);
-  }
-  return { clause: `(${parts.join(" OR ")})`, parameters };
-}
-
-function searchConditions(containerTag: string | undefined, scope: string | undefined, indexOnly: boolean, alias = "", manualContext = false, semanticEnabled = true, session?: SessionFilter) {
-  const prefix = alias ? `${alias}.` : "";
-  const conditions = [`${prefix}is_forgotten = 0`, organizationVisible(alias || "memories", semanticEnabled)];
-  const parameters: (string | number)[] = [];
-  if (containerTag !== undefined) {
-    conditions.push(`${prefix}container_tag = ?`);
-    parameters.push(containerTag);
-  }
-  if (scope) {
-    conditions.push(`json_extract(${prefix}metadata_json, '$.sm_scope') = ?`);
-    parameters.push(scope);
-  }
-  if (session !== undefined) {
-    // 記録のメタデータ sessionId の完全一致。値は射影テーブルの task_session（migration 0014）と同じ式で、型の違う値は一致しない。
-    const match = sessionClause(session, "");
-    conditions.push(`${prefix}id IN (SELECT memory_id FROM memory_search_projection WHERE ${match.clause})`);
-    parameters.push(...match.parameters);
-    if (session.source !== undefined) {
-      // クライアント種別（metadata.sm_source）の完全一致。sm_source の無い旧記録は種別不明として一致しない。
-      conditions.push(`json_extract(${prefix}metadata_json, '$.sm_source') = ?`);
-      parameters.push(session.source);
-    }
-  }
-  if (indexOnly) conditions.push(`json_extract(${prefix}metadata_json, '$.memoryIndex.recallable') IS NOT 0`);
-  if (indexOnly && !manualContext) conditions.push(`NOT (json_extract(${prefix}metadata_json, '$.sm_organization_manual_only') IS 1 AND EXISTS(SELECT 1 FROM memory_organization_versions WHERE memory_id=${prefix}id))`);
-  return { clause: conditions.join(" AND "), parameters };
-}
-
-// searchConditions と同じ絞り込みを、射影テーブル memory_search_projection（別名 p）の列で書いたもの。
-// 射影は migration 0014 のトリガーで書込みのたびに保守され、忘却済みの行を含まないため is_forgotten の条件は不要。
-// 列の値は旧来の json_extract 式と同じ値（ビュー memory_search_projection_source が唯一の定義）なので、絞り込み結果も同じになる。
-// 束縛値の順序は searchConditions と同じ（コンテナ、スコープ）。
-// 非表示判定（organizationVisibleId）は他テーブルに依存するため含めない。呼び出し元が、判定回数が最も少なくなる段で加える。
-// containerColumn は、memories を外側で読む文（本文の部分一致）で memories 側の列を指定し、
-// idx_memories_container_updated による絞り込みを使うためのもの（射影の container_tag は memories と常に同じ値）。
-function projectionSearchConditions(containerTag: string | undefined, scope: string | undefined, indexOnly: boolean, manualContext = false, containerColumn = "p.container_tag", session?: SessionFilter) {
-  const conditions: string[] = [];
-  const parameters: (string | number)[] = [];
-  if (containerTag !== undefined) {
-    // セッション絞り込みでは、コンテナの索引ではなく task_session の索引（migration 0015）で絞らせる。
-    // 統計の無い D1 ではコンテナの索引が選ばれやすいため、射影側の列には単項プラスを付けて索引の候補から外す（値は変わらない）。
-    conditions.push(`${session !== undefined && containerColumn === "p.container_tag" ? "+" : ""}${containerColumn} = ?`);
-    parameters.push(containerTag);
-  }
-  if (scope) {
-    // sm_scope は型宣言のない列に生の値で保存しているため、旧式の json_extract(...) = ? と同じ比較になる。
-    conditions.push("p.sm_scope = ?");
-    parameters.push(scope);
-  }
-  if (session !== undefined) {
-    // 候補窓を決める前の絞り込み。sessionId の無い記録（NULL）や別の型の値は一致しない。
-    const match = sessionClause(session, "p.");
-    conditions.push(match.clause);
-    parameters.push(...match.parameters);
-    if (session.source !== undefined) {
-      // 種別は memories の metadata を rowid で引いて確かめる（セッションで絞られた候補だけが対象）。
-      conditions.push("EXISTS (SELECT 1 FROM memories AS session_source WHERE session_source.rowid = p.memory_rowid AND json_extract(session_source.metadata_json, '$.sm_source') = ?)");
-      parameters.push(session.source);
-    }
-  }
-  if (indexOnly) conditions.push("p.recallable = 1");
-  if (indexOnly && !manualContext) conditions.push("NOT (p.manual_only_marker = 1 AND EXISTS(SELECT 1 FROM memory_organization_versions WHERE memory_id=p.memory_id))");
-  return { clause: conditions.length ? conditions.join(" AND ") : "1 = 1", parameters };
-}
-
-type IndexPattern = { weight: number; pattern: string };
-
-// indexQueryPatterns の JSON を、文ごとに個別の束縛値へ展開できる形に戻す。
-// 重みは語長由来の小さな整数だけなので、SQL へ数値リテラルとして埋め込んでも注入にならない。
-function indexPatternList(json: string): IndexPattern[] {
-  const patterns = JSON.parse(json) as IndexPattern[];
-  for (const { weight, pattern } of patterns) {
-    if (!Number.isSafeInteger(weight) || weight < 0 || typeof pattern !== "string") throw new Error("invalid index pattern");
-  }
-  return patterns;
-}
-
 // 照合対象（索引タイトル・保存タイトル・説明・節・現行改訂の分類を改行などで連結し小文字化したもの）は、
 // migration 0014 のビュー memory_search_projection_source が唯一の定義で、射影テーブルの index_text 列に保存されている。
 // 以前は検索のたびに全行で JSON 抽出と分類の相関サブクエリを評価しており、本番 D1 で1入力あたり約1.2秒かかっていた。
 // 分類は改行で区切る。検索語は Intl.Segmenter の語要素から作るため改行を含まず、
 // `*語*` 形式の GLOB が区切りをまたいで一致することはない。よって「索引一致 OR いずれかの分類一致」と同値になる。
 // 式を変えるときは、ビューを作り直して全行を再度埋め戻す新しいマイグレーションが必要（server/tests/search-projection.test.mjs 参照）。
-
-// 一致した検索語の重みの合計。照合対象は外側の列を参照するだけで再計算しない。
-function indexWeightSql(haystack: string, patterns: IndexPattern[]): string {
-  if (patterns.length === 0) return "0";
-  return patterns.map(({ weight }) => `CASE WHEN ${haystack} GLOB ? THEN ${weight} ELSE 0 END`).join(" + ");
-}
-
-// 索引を持つ行は、いずれかの検索語が索引または分類に一致したときだけ優先する。
-// 本文だけの大量一致が、索引や分類に一致する入口を候補上限から押し出さない。
-// 旧実装の3値論理をそのまま保つ: 版が整数1以外と確定した行（index_v1=0）は常に優先し、
-// memoryIndex.version が無い行（index_v1=NULL）は索引版の行と同じく検索語の一致で決まる。
-function indexLexicalPrioritySql(indexV1: string, indexText: string, patterns: IndexPattern[]): string {
-  const matches = patterns.map(() => ` OR ${indexText} GLOB ?`).join("");
-  return `CASE WHEN NOT ${indexV1}${matches} THEN 0 ELSE 1 END`;
-}
-
-// Node.js 24のUnicode小文字変換で、通常のupper逆写像では戻せない単文字の対応。
-const SEARCH_LOWER_VARIANTS: Record<string, string> = {
-  "ǆ": "ǅ", "ǉ": "ǈ", "ǌ": "ǋ", "ǳ": "ǲ", "θ": "ϴ", "ß": "ẞ",
-  "ᾀ": "ᾈ", "ᾁ": "ᾉ", "ᾂ": "ᾊ", "ᾃ": "ᾋ", "ᾄ": "ᾌ", "ᾅ": "ᾍ", "ᾆ": "ᾎ", "ᾇ": "ᾏ",
-  "ᾐ": "ᾘ", "ᾑ": "ᾙ", "ᾒ": "ᾚ", "ᾓ": "ᾛ", "ᾔ": "ᾜ", "ᾕ": "ᾝ", "ᾖ": "ᾞ", "ᾗ": "ᾟ",
-  "ᾠ": "ᾨ", "ᾡ": "ᾩ", "ᾢ": "ᾪ", "ᾣ": "ᾫ", "ᾤ": "ᾬ", "ᾥ": "ᾭ", "ᾦ": "ᾮ", "ᾧ": "ᾯ",
-  "ᾳ": "ᾼ", "ῃ": "ῌ", "ῳ": "ῼ", "ω": "Ω", "k": "K", "å": "Å",
-};
-
-// D1 は LIKE/GLOB のパターンを UTF-8 で 50 バイトまでに制限し、超えると検索全体が失敗する。
-// https://developers.cloudflare.com/d1/platform/limits/
-const D1_PATTERN_MAX_BYTES = 50;
-
-// 両端の `*` を含めて上限に収める。収まらない語は末尾を落として先頭部分の一致にする。
-// 1文字分の断片（`[..]` を含む）を単位に切るので、文字クラスやコードポイントは分断しない。
-function boundedGlobPattern(fragments: string[]): string {
-  const encoder = new TextEncoder();
-  let body = "";
-  let bytes = 2;
-  for (const fragment of fragments) {
-    bytes += encoder.encode(fragment).length;
-    if (bytes > D1_PATTERN_MAX_BYTES) break;
-    body += fragment;
-  }
-  return `*${body}*`;
-}
-
-function indexQueryPatterns(terms: string[]): string {
-  // SQLite lowerはASCIIだけを畳む。非ASCIIの大小文字はUnicode文字クラスで候補に戻す。
-  const patterns = terms.map((term) => ({ weight: Math.min(12, term.length), pattern: boundedGlobPattern([...term].map((letter) => {
-    if (letter === "*") return "[*]";
-    if (letter === "?") return "[?]";
-    if (letter === "[") return "[[]";
-    const upper = letter.toUpperCase();
-    const variants = letter + (/[^\x00-\x7F]/u.test(letter) && upper !== letter && [...upper].length === 1 ? upper : "") + (SEARCH_LOWER_VARIANTS[letter] ?? "");
-    return [...variants].length > 1 ? `[${variants}]` : letter;
-  })) }));
-  return JSON.stringify(patterns);
-}
 
 async function indexedMemories(getPattern: () => string, containerTag: string | undefined, scope: string | undefined, env: Env, indexOnly: boolean, manualContext = false, session?: SessionFilter): Promise<RankedMemoryRow[]> {
   const { clause, parameters } = projectionSearchConditions(containerTag, scope, indexOnly, manualContext, "p.container_tag", session);
@@ -2366,7 +1738,7 @@ async function lexicalMemories(
   manualContext = false,
   session?: SessionFilter,
 ): Promise<RankedMemoryRow[]> {
-  const candidateLimit = Math.min(MAX_LIMIT, Math.max(limit * 3, 10));
+  const rowLimit = candidateLimit(limit);
   let normalizedFtsRows: RankedMemoryRow[] = [];
   if (ftsQuery) {
     const { clause, parameters } = indexOnly
@@ -2413,7 +1785,7 @@ async function lexicalMemories(
            WHERE memories_fts MATCH ? AND ${clause}
            ORDER BY rank LIMIT ?`,
         )
-          .bind(ftsQuery, ...parameters, ...patterns.map(({ pattern }) => pattern), candidateLimit)
+          .bind(ftsQuery, ...parameters, ...patterns.map(({ pattern }) => pattern), rowLimit)
           .all<RankedMemoryRow>();
       if (result.results.length > 0) {
         if (!indexOnly || query.normalize("NFKC") === query) return result.results;
@@ -2458,7 +1830,7 @@ async function lexicalMemories(
          WHERE ${clause} AND instr(lower(content), lower(?)) > 0
          ORDER BY updated_at DESC LIMIT ?`,
       )
-        .bind(...parameters, query, ...patterns.map(({ pattern }) => pattern), candidateLimit)
+        .bind(...parameters, query, ...patterns.map(({ pattern }) => pattern), rowLimit)
         .all<RankedMemoryRow>();
     return result.results.length > 0 ? result.results : normalizedFtsRows;
   }
@@ -2508,7 +1880,7 @@ async function semanticMemories(
     // 非表示行のベクトルが残り得るかの判定は埋め込み生成と並行して始める（scope 指定時は不要）。
     const hiddenVectorsPending = scope ? Promise.resolve(false) : hiddenVectorsMayRemain(env);
     const vector = await embedText(query, env);
-    const candidateLimit = Math.min(MAX_LIMIT, Math.max(limit * 3, 10));
+    const rowLimit = candidateLimit(limit);
     const { clause, parameters: fallbackParameters } = searchConditions(containerTag, scope, indexOnly, "", manualContext, enrichmentEnabled(env), session);
     // sessionId 指定も同じ扱いにする。Vectorize の topK は他セッションの記録で埋まり得るため、
     // 指定セッションの記録は D1 の embedding_json から直接候補に戻す（updated_at の新しい順に MAX_D1_VECTOR_SCAN 件まで）。
@@ -2516,12 +1888,12 @@ async function semanticMemories(
     // 非表示行のベクトルが削除済み・照合済みなら topK を占有しないので、未索引状態の行だけを D1 から探す。
     // CHECK 制約上 IN 句は `<> 'indexed'` と同値で、索引を直接使える。
     const hiddenPending = await hiddenVectorsPending;
-    const vectorStatusClause = scope || session !== undefined || hiddenPending ? "" : " AND vector_status IN ('pending','queued','failed','disabled')";
+    const vectorStatusClause = semanticVectorStatusClause(scope, session, hiddenPending);
     fallbackParameters.push(MAX_D1_VECTOR_SCAN);
     let vectorQueryFailed = false;
     const [vectorResult, unindexedFallbackRows] = await Promise.all([
       env.MEMORY_VECTORS.query(vector, {
-        topK: candidateLimit,
+        topK: rowLimit,
         ...(containerTag === undefined ? {} : { namespace: await vectorNamespace(containerTag) }),
         returnMetadata: "all",
         returnValues: false,
@@ -2568,14 +1940,7 @@ async function semanticMemories(
       if (!fullFallbackFailed) fallbackRows = fullFallbackRows;
     }
 
-    const byId = new Map<string, RankedMemoryRow>();
-    for (const row of fallbackRows) {
-      const embedding = parseEmbedding(row.embedding_json ?? null);
-      if (!embedding) continue;
-      byId.set(row.id, { ...row, semanticScore: cosineSimilarity(vector, embedding) });
-    }
-
-    const fallbackIds = new Set(byId.keys());
+    const byId = scoreEmbeddedRows(vector, fallbackRows);
     const missingIds = vectorResult.matches
       .map((match) => match.id)
       .filter((id) => !byId.has(id));
@@ -2605,97 +1970,13 @@ async function semanticMemories(
       }
     }
 
-    for (const match of vectorResult.matches) {
-      const row = byId.get(match.id) ?? vectorRows.get(match.id);
-      if (!row) continue;
-      let matchScore = match.score;
-      if (!vectorMatchesCurrent(match,row.topic_revision ?? null,row.organization_attempt)) {
-        const currentEmbedding = parseEmbedding(row.embedding_json ?? null);
-        if (!currentEmbedding) continue;
-        matchScore = cosineSimilarity(vector, currentEmbedding);
-      }
-      row.semanticScore = Math.max(row.semanticScore ?? -1, matchScore);
-      if (!fallbackIds.has(row.id)) byId.set(row.id, row);
-    }
-    return [...byId.values()]
-      .sort((left, right) => (right.semanticScore ?? -1) - (left.semanticScore ?? -1))
-      .slice(0, candidateLimit);
+    return mergeSemanticMatches(vector, byId, vectorResult.matches, vectorRows, rowLimit);
   } catch (error) {
     console.error(JSON.stringify({ event: "semantic_search_failed", error: diagnosticError(error, env) }));
     return [];
   }
 }
 
-function mergeRankedMemories(
-  lexical: RankedMemoryRow[],
-  semantic: RankedMemoryRow[],
-  limit: number,
-): RankedMemoryRow[] {
-  const candidates = new Map<string, { row: RankedMemoryRow; reciprocalRank: number }>();
-  const add = (row: RankedMemoryRow, index: number) => {
-    const current = candidates.get(row.id);
-    if (current) {
-      current.reciprocalRank += 1 / (60 + index + 1);
-      if (typeof row.semanticScore === "number") current.row.semanticScore = row.semanticScore;
-      return;
-    }
-    candidates.set(row.id, { row: { ...row }, reciprocalRank: 1 / (60 + index + 1) });
-  };
-  lexical.forEach((row, index) => add({ ...row, lexicalMatch: true }, index));
-  semantic.forEach(add);
-  return [...candidates.values()]
-    .sort(
-      (left, right) =>
-        right.reciprocalRank - left.reciprocalRank ||
-        right.row.updated_at.localeCompare(left.row.updated_at),
-    )
-    .slice(0, limit)
-    .map((candidate) => candidate.row);
-}
-
-// 回答本文の該当箇所を検索入口として返す。要約や新しい事実は生成しない。
-function querySearchExcerpt(content: string, terms: string[]): string {
-  const lower = content.toLowerCase();
-  // 小文字化でUTF-16長が変わるときだけ、検索位置を原文へ対応付ける。
-  let sourceOffsets: Uint32Array | undefined;
-  if (lower.length !== content.length) {
-    sourceOffsets = new Uint32Array(lower.length);
-    let sourceOffset = 0;
-    let lowerOffset = 0;
-    for (const point of content) {
-      const length = point.toLowerCase().length;
-      for (let unit = 0; unit < length; unit += 1) {
-        sourceOffsets[lowerOffset++] = sourceOffset + Math.min(unit, point.length - 1);
-      }
-      sourceOffset += point.length;
-    }
-  }
-  let best = "";
-  let bestScore = 0;
-  const scoredStarts = new Set<number>();
-  for (const term of terms) {
-    const lowerAt = lower.indexOf(term);
-    if (lowerAt < 0) continue;
-    const at = sourceOffsets?.[lowerAt] ?? lowerAt;
-    let start = Math.max(0, at - 60);
-    if (start > 0 && /[\uD800-\uDBFF]/u.test(content[start - 1]!) && /[\uDC00-\uDFFF]/u.test(content[start]!)) start += 1;
-    if (scoredStarts.has(start)) continue;
-    scoredStarts.add(start);
-    const text = truncateUtf16(content.slice(start), 236);
-    const lowerText = text.toLowerCase();
-    const score = terms.reduce((sum, value) => sum + (lowerText.includes(value) ? Math.min(12, value.length) : 0), 0);
-    if (score > bestScore) {
-      bestScore = score;
-      best = `${start > 0 ? "…" : ""}${text}${start + text.length < content.length ? "…" : ""}`;
-    }
-  }
-  return best;
-}
-
-function manualOnlyMetadata(metadata: JsonObject, registered: boolean): JsonObject {
-  if (!registered || metadata.sm_organization_manual_only !== true || !isObject(metadata.memoryIndex)) return metadata;
-  return {...metadata,memoryIndex:{...metadata.memoryIndex,recallable:false}};
-}
 async function registeredManualOnlyIds(rows: Array<{id:string;metadata_json:string}>,env:Env): Promise<Set<string>> {
   // marker自体は利用者の任意metadata。生成版の正本にあるIDだけを採用する。
   const candidates=rows.filter(row=>row.metadata_json.includes('"sm_organization_manual_only"') && parseMetadata(row.metadata_json).sm_organization_manual_only===true).map(row=>row.id);
@@ -2740,88 +2021,14 @@ async function indexSearchRows(rows: RankedMemoryRow[], getTerms: () => string[]
   return projected;
 }
 
-function queryCoverage(row: RankedMemoryRow, topics: string[], terms: string[], withExcerpt = true, metadata = parseMetadata(row.metadata_json)): number {
-  const index = memoryIndexV1(metadata) ?? {};
-  const text = [index.title, index.description, ...(Array.isArray(index.sections) ? index.sections : []), ...topics,
-    ...(withExcerpt && row.searchExcerpt ? [row.searchExcerpt] : [])].join(" ").toLowerCase();
-  return terms.reduce((sum, term) => sum + (text.includes(term) ? Math.min(12, term.length) : 0), 0);
-}
-
-function sortByQueryCoverage(
-  rows: RankedMemoryRow[], topics: Map<string, string[]>, terms: string[],
-  compareIndexCoverage = false, preferCheckpoints = false,
-): RankedMemoryRow[] {
-  // 各段階の最新rowから一度だけ算出し、同じIDを持つ別rowも個別に扱う。
-  const ranked = rows.map((row) => {
-    const metadata = parseMetadata(row.metadata_json);
-    return {
-      row,
-      coverage: queryCoverage(row, topics.get(row.id) ?? [], terms, true, metadata),
-      indexCoverage: compareIndexCoverage ? queryCoverage(row, topics.get(row.id) ?? [], terms, false, metadata) : 0,
-      checkpoint: preferCheckpoints ? Number(metadata.sm_consolidation === true) : 0,
-    };
-  });
-  ranked.sort((left, right) => right.coverage - left.coverage ||
-    right.indexCoverage - left.indexCoverage || right.checkpoint - left.checkpoint);
-  return ranked.map(({ row }) => row);
-}
-
-function parseSessionFilter(body: JsonObject): SessionFilter | undefined {
-  // 任意。記録のメタデータ sessionId が完全一致するものだけに、候補窓を決める前から絞る（検索入口・全文・意味検索の全経路）。
-  const validSessionId = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0 && value.length <= 160;
-  if (body.sessionId !== undefined && !validSessionId(body.sessionId)) {
-    throw new HttpError(400, "sessionId must be a nonempty string of at most 160 characters");
-  }
-  // sessionIds は再開で ID が変わった同じ会話の ID 群。sessionId との併用は意味が二重になるため 400 にする（クライアントはどちらか一方だけを送る）。
-  // 重複は除去する（順序は結果に影響しない）。
-  if (body.sessionIds !== undefined) {
-    if (body.sessionId !== undefined) throw new HttpError(400, "sessionIds cannot be combined with sessionId");
-    if (!Array.isArray(body.sessionIds) || body.sessionIds.length < 1 || body.sessionIds.length > MAX_SESSION_IDS ||
-        !body.sessionIds.every(validSessionId)) {
-      throw new HttpError(400, `sessionIds must be an array of 1 to ${MAX_SESSION_IDS} nonempty strings of at most 160 characters`);
-    }
-  }
-  if (body.sessionSource !== undefined && (body.sessionId === undefined && body.sessionIds === undefined || typeof body.sessionSource !== "string" ||
-      !body.sessionSource.trim() || body.sessionSource.length > 64)) {
-    throw new HttpError(400, "sessionSource requires sessionId or sessionIds and a nonempty string of at most 64 characters");
-  }
-  // sessionUntil は sessionIds の ID ごとの時刻の上限（{ID: 時刻}）。フォーク・再開で引き継いだ旧 ID の、それより後の記録（親の並行作業）を除く。
-  // 上限を知らない旧サーバーは無視するため、クライアントも同じ条件で絞る。
-  let sessionUntil: Record<string, string> | undefined;
-  if (body.sessionUntil !== undefined) {
-    const entries = isObject(body.sessionUntil) ? Object.entries(body.sessionUntil) : [];
-    if (!Array.isArray(body.sessionIds) || !isObject(body.sessionUntil) || entries.length > MAX_SESSION_IDS ||
-        !entries.every(([id, until]) => (body.sessionIds as unknown[]).includes(id) && typeof until === "string" && until.trim().length > 0 && until.length <= 64)) {
-      throw new HttpError(400, "sessionUntil requires sessionIds and an object of ID keys from it with nonempty time strings of at most 64 characters");
-    }
-    sessionUntil = Object.fromEntries(entries as [string, string][]);
-  }
-  const sessionIds = Array.isArray(body.sessionIds) ? [...new Set(body.sessionIds as string[])]
-    : typeof body.sessionId === "string" ? [body.sessionId] : undefined;
-  const session: SessionFilter | undefined = sessionIds
-    ? { ids: sessionIds, ...(typeof body.sessionSource === "string" ? { source: body.sessionSource } : {}), ...(sessionUntil ? { until: sessionUntil } : {}) } : undefined;
-  return session;
-}
-
 async function searchMemories(body: JsonObject, env: Env): Promise<JsonObject & { results: JsonObject[]; timing: number }> {
   const MAX_INDEX_LEXICAL_SCAN = 1_000;
   const startedAt = performance.now();
-  assertOptionalBoolean(body, "indexOnly");
-  const indexOnly = body.indexOnly === true;
-  assertOptionalBoolean(body, "manualContext");
-  const manualContext = indexOnly && body.manualContext === true;
-  const query = typeof body.q === "string" ? truncateUtf16(body.q.trim(), 1_000) : "";
+  const { indexOnly, manualContext, query, allContainers, containerTag, limit, scope, session } = parseSearchRequest(body);
   let terms: string[] | undefined;
   let pattern: string | undefined;
   const getTerms = () => terms ??= searchQueryTerms(query);
   const getPattern = () => pattern ??= indexQueryPatterns(getTerms());
-  assertOptionalBoolean(body, "allContainers");
-  const allContainers = body.allContainers === true;
-  if (allContainers && body.containerTag !== undefined) throw new HttpError(400, "allContainers cannot be combined with containerTag");
-  const containerTag = allContainers ? undefined : stringValue(body.containerTag, "containerTag", MAX_CONTAINER_TAG_LENGTH);
-  const limit = positiveInteger(body.limit, DEFAULT_LIMIT, MAX_LIMIT);
-  const scope = scopeFilter(body);
-  const session = parseSessionFilter(body);
 
   let rows: RankedMemoryRow[];
   let rankedTopics: Map<string, string[]> | undefined;
@@ -2877,21 +2084,8 @@ async function searchMemories(body: JsonObject, env: Env): Promise<JsonObject & 
          ORDER BY source.memory_id`,
       ).bind(...rows.map((row) => row.id), ...(allContainers ? rows.map((row) => row.id) : []))
         .all<{ summaryId: string; sourceId: string }>();
-      const sourceIdsBySummary = new Map<string, string[]>();
-      for (const membership of memberships.results) {
-        const ids = sourceIdsBySummary.get(membership.summaryId) ?? [];
-        ids.push(membership.sourceId);
-        sourceIdsBySummary.set(membership.summaryId, ids);
-      }
-      rows = rows.map((row) => {
-        const sourceIds = sourceIdsBySummary.get(row.id);
-        const metadata = parseMetadata(row.metadata_json);
-        if (!sourceIds && !(allContainers && metadata.sm_consolidation === true)) return row;
-        metadata.sourceMemoryIds = sourceIds ?? [];
-        if (!allContainers) metadata.sourceCount = sourceIds?.length ?? 0;
-        metadata.sourceMemoryIdsTruncated = allContainers;
-        return { ...row, metadata_json: JSON.stringify(metadata) };
-      });
+      const sourceIdsBySummary = groupSourceIds(memberships.results);
+      rows = rows.map((row) => withConsolidationSources(row, parseMetadata(row.metadata_json), sourceIdsBySummary.get(row.id), allContainers));
     }
   }
 
@@ -2931,21 +2125,7 @@ async function addMemory(request: Request, env: Env, ctx: ExecutionContext): Pro
   const shouldEnrich = enrichmentEnabled(env) && automaticEnrichmentAllowed(metadataObject);
   assertOptionalBoolean(body, "reuseExistingCapture");
   if (body.reuseExistingCapture === true) {
-    const captureKey = metadataObject.captureKey;
-    const projectId = metadataObject.sm_project_id;
-    if (
-      containerTag !== "memories" ||
-      !requestedCustomId ||
-      metadataObject.captureVersion !== 2 ||
-      typeof captureKey !== "string" ||
-      captureKey.length === 0 ||
-      requestedCustomId !== `codex-turn-v2:${captureKey}` ||
-      typeof projectId !== "string" ||
-      projectId.length === 0 ||
-      projectId.length > MAX_CONTAINER_TAG_LENGTH
-    ) {
-      throw new HttpError(400, "reuseExistingCapture requires an exact project-scoped Codex v2 capture");
-    }
+    const { captureKey, projectId, customId: reusedCustomId } = assertReusableCapture(containerTag, requestedCustomId, metadataObject);
     const existing = await env.DB.prepare(
       `SELECT id, status, embedding_status AS enrichmentStatus, topic_status AS topicStatus
        FROM memories
@@ -2961,7 +2141,7 @@ async function addMemory(request: Request, env: Env, ctx: ExecutionContext): Pro
        ORDER BY CASE WHEN container_tag = 'memories' THEN 1 ELSE 0 END, created_at ASC
        LIMIT 1`,
     )
-      .bind(requestedCustomId, captureKey, projectId)
+      .bind(reusedCustomId, captureKey, projectId)
       .first<{ id: string; status: string; enrichmentStatus: string; topicStatus: string }>();
     if (existing) return json({ ...existing, reusedExistingCapture: true }, 201);
   }
@@ -2985,11 +2165,9 @@ async function addMemory(request: Request, env: Env, ctx: ExecutionContext): Pro
   }
   const entityContext = optionalString(body.entityContext, "entityContext", 32_000) ?? null;
   const now = new Date().toISOString();
-  const initialEnrichmentStatus = shouldEnrich ? "pending" : "disabled";
-  const initialVectorStatus = shouldEnrich ? "pending" : "disabled";
-  const initialTopicStatus = explicitTopics
-    ? "pending"
-    : shouldEnrich ? "pending" : "disabled";
+  const {
+    enrichment: initialEnrichmentStatus, vector: initialVectorStatus, topic: initialTopicStatus,
+  } = initialEnrichmentStatuses(shouldEnrich, explicitTopics);
   const topicRevision = crypto.randomUUID();
 
   // 先頭2文の位置は固定（memoryWrite と競合テストの割込み条件が依存する）。保存行の ID と、この保存で
@@ -3226,7 +2404,8 @@ async function retryEnrichment(
     return json({id,enrichmentStatus:"pending",topicStatus:"done"},202);
   }
   const explicitTopics = existingExplicitTopics(row.metadata_json);
-  const skipFacts = parsedMetadata.sm_consolidation === true;
+  const plan = enrichmentRetryPlan(parsedMetadata, explicitTopics);
+  const { skipFacts } = plan;
   const topicRevision = crypto.randomUUID();
   const now = new Date().toISOString();
   const currentGuard = "EXISTS (SELECT 1 FROM memories WHERE id = ? AND topic_revision = ? AND is_forgotten = 0)";
@@ -3243,7 +2422,7 @@ async function retryEnrichment(
            topic_revision = ?, vector_mutation_id = NULL, enrichment_error = NULL
        WHERE id = ? AND updated_at = ? AND topic_revision IS ? AND is_forgotten = 0`,
     )
-      .bind(skipFacts ? "disabled" : "pending", topicRevision, id, row.updated_at, row.topic_revision),
+      .bind(plan.factStatus, topicRevision, id, row.updated_at, row.topic_revision),
     ...(skipFacts ? [
       restoreUnsupportedFactsStatement(env, row.container_tag, now, {
         sql: "SELECT id FROM memories WHERE id = ? AND topic_revision = ? AND is_forgotten = 0",
@@ -3305,9 +2484,7 @@ async function retryEnrichment(
     explicitTopics,
     topicRevision,
     skipFacts,
-    projectId: typeof parsedMetadata.sm_project_id === "string"
-      ? parsedMetadata.sm_project_id as string
-      : undefined,
+    projectId: plan.projectId,
   };
   if (explicitTopics) await replaceTopics(memory, explicitTopics, null, env);
   ctx.waitUntil(
@@ -3316,7 +2493,7 @@ async function retryEnrichment(
   return json({
     id,
     enrichmentStatus: "pending",
-    topicStatus: explicitTopics ? "done" : "pending",
+    topicStatus: plan.topicStatus,
   }, 202);
 }
 
@@ -3379,18 +2556,12 @@ async function reconcileForgottenVectors(env: Env): Promise<void> {
   }
 
   await env.DB.batch(ids.map((id) => {
-    const visibleStatus = deleteFailed ? "pending" : "queued";
+    const outcome = forgottenVectorStatus(visibleIds.has(id), deleteFailed, mutation);
     return env.DB.prepare(
       `UPDATE memories
        SET vector_status = ?, vector_mutation_id = ?, vector_attempted_at = ?
        WHERE id = ? AND (is_forgotten = 1 OR NOT ${organizationVisibleId("?",true)})`,
-    ).bind(
-      visibleIds.has(id) ? visibleStatus : "disabled",
-      visibleIds.has(id) && !deleteFailed ? vectorMutationId(mutation) : null,
-      attemptedAt,
-      id,
-      id,
-    );
+    ).bind(outcome.status, outcome.mutationId, attemptedAt, id, id);
   }));
 }
 
@@ -3432,7 +2603,7 @@ async function retryOrganizationEmbeddings(env: Env, selectedIds?: string[], for
   await Promise.all(rows.results.map(async row => {
     if (row.topic_revision === null || !enrichmentEnabled(env)) return;
     const metadata = parseMetadata(row.metadata_json);
-    const topics = Array.isArray(metadata.topics) ? metadata.topics.filter((topic): topic is string => typeof topic === "string") : [];
+    const topics = storedTopicStrings(metadata);
     const token=crypto.randomUUID();
     const claimed=await env.DB.batch([
       env.DB.prepare(`INSERT INTO memory_organization_embedding_attempts(memory_id,source_revision,token,expires_at)
@@ -3608,7 +2779,6 @@ const EXTRACTION_PENDING_STATUSES = "('pending','processing','failed')";
 const EXTRACTION_BACKLOG_BATCH_SIZE = 20;
 const EXTRACTION_BACKLOG_CONCURRENCY = 4;
 const EXTRACTION_BACKLOG_START_LIMIT_MS = 8 * 60_000;
-const EXTRACTION_BACKLOG_MAX_AHEAD_MS = 7 * 24 * 60 * 60_000;
 
 // scheduledTime の15分枠のうち、間隔に当たる枠（既定は毎時15分と45分）の枠番号を返す。当たらなければ null。
 // EXTRACTION_RETRY_CRON_PERIOD_MINUTES は wrangler.jsonc の cron（*/15）と合わせる前提。切り上げるので設定した間隔より頻繁にならない。
@@ -3694,8 +2864,6 @@ async function extractWithTimeout(content: string, env: Env): Promise<PromiseSet
   ]).finally(() => clearTimeout(timer));
 }
 
-const extractionPending = (status: string): boolean => status === "pending" || status === "processing" || status === "failed";
-
 // 未完了の側だけを書く。done・disabled の側は変えない。失敗した側は版条件付きで failed にし、エラー文を返す。
 async function persistExtractionRetry(
   memory: EnrichmentMemory,
@@ -3709,11 +2877,12 @@ async function persistExtractionRetry(
     return env.DB.prepare("UPDATE memories SET fact_status='failed' WHERE id=? AND updated_at=? AND topic_revision=? AND is_forgotten=0")
       .bind(memory.id, memory.updatedAt, memory.topicRevision).run();
   };
+  const facts = factStage(false, result);
   if (needs.facts) {
-    if (result.status === "rejected") await failFacts(`fact extraction: ${String(result.reason)}`);
-    else {
+    if (facts.action === "fail") await failFacts(facts.error);
+    else if (facts.action === "replace") {
       try {
-        await replaceFacts(memory, result.value.facts, env, { factUpdatedAt: memory.updatedAt });
+        await replaceFacts(memory, facts.facts, env, { factUpdatedAt: memory.updatedAt });
         await env.DB.prepare(
           `UPDATE memories SET fact_status='done', fact_model=?, facts_extracted_at=?
            WHERE id=? AND updated_at=? AND topic_revision=? AND is_forgotten=0`,
@@ -3723,14 +2892,18 @@ async function persistExtractionRetry(
       }
     }
   }
+  const topics = topicStage(undefined, result);
   if (needs.topics) {
-    try {
-      if (result.status === "rejected") throw new Error(String(result.reason));
-      if (result.value.topics.length === 0) throw new Error("Workers AI returned no valid content topics");
-      await replaceTopics(memory, result.value.topics, FACT_MODEL, env);
-    } catch (error) {
-      errors.push(`topic classification: ${error instanceof Error ? error.message : String(error)}`);
+    if (topics.action === "fail") {
+      errors.push(topics.error);
       await failTopics(memory, env);
+    } else if (topics.action === "replace") {
+      try {
+        await replaceTopics(memory, topics.topics, FACT_MODEL, env);
+      } catch (error) {
+        errors.push(`topic classification: ${error instanceof Error ? error.message : String(error)}`);
+        await failTopics(memory, env);
+      }
     }
   }
   return errors;
@@ -3796,14 +2969,6 @@ function extractionRetrySelect(limit: number): string {
      ORDER BY m.updated_at DESC LIMIT ${limit}`;
 }
 
-// 一括モードか。EXTRACTION_BACKLOG_UNTIL が ISO 8601 UTC（Z 付き）で、scheduledTime より後、かつ7日以内のときだけ true。
-function extractionBacklogActive(env: Env, scheduledTime: number): boolean {
-  const value = env.EXTRACTION_BACKLOG_UNTIL?.trim();
-  if (!value || !Number.isFinite(scheduledTime) || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?Z$/u.test(value)) return false;
-  const until = Date.parse(value);
-  return until > scheduledTime && until <= scheduledTime + EXTRACTION_BACKLOG_MAX_AHEAD_MS;
-}
-
 // 一括モード: 15分枠ごとに最大 BATCH 件を同時 CONCURRENCY 件で処理する。忙しい日の判定は飛ばし、cron の処理開始（前段を含む）から8分を過ぎたら新しい行を始めない。
 // 候補・行の確保・3回・180秒・書き込みは通常の retryMissingExtraction をそのまま使う。1件の失敗で残りを止めず、最初の例外を最後に再送出する。
 async function retryMissingExtractionsBacklog(env: Env, scheduledTime: number, startedAt: number): Promise<void> {
@@ -3830,7 +2995,7 @@ async function retryMissingExtractionsBacklog(env: Env, scheduledTime: number, s
 // 1枠に最大1件。AI有効 → 時刻枠 → 忙しい日 → 候補1件 → 枠の確保 → 行の確保 → AI 1回の順に絞る。
 // 期限付きの一括モード（EXTRACTION_BACKLOG_UNTIL）の間だけ、上を飛ばして一括で処理する。
 async function retryMissingExtractions(env: Env, scheduledTime: number, startedAt: number): Promise<void> {
-  if (enrichmentEnabled(env) && extractionBacklogActive(env, scheduledTime)) return retryMissingExtractionsBacklog(env, scheduledTime, startedAt);
+  if (enrichmentEnabled(env) && extractionBacklogActive(env.EXTRACTION_BACKLOG_UNTIL, scheduledTime)) return retryMissingExtractionsBacklog(env, scheduledTime, startedAt);
   const slot = extractionRetrySlot(scheduledTime);
   if (!enrichmentEnabled(env) || slot === null || await extractionRetryBusyDay(env, scheduledTime)) return;
   const row = await env.DB.prepare(extractionRetrySelect(1)).first<ExtractionRetryRow>();
@@ -3902,7 +3067,6 @@ async function reconcileVectors(env: Env): Promise<void> {
   const existing = await getVectorsByIds(env, ids);
   const existingById = new Map(existing.map((vector) => [vector.id, vector]));
   const now = new Date();
-  const retryBefore = now.getTime() - 10 * 60 * 1_000;
   const updates: D1PreparedStatement[] = [];
   let currentVectorCount = 0;
   for (const row of result.results) {
@@ -3920,15 +3084,7 @@ async function reconcileVectors(env: Env): Promise<void> {
     }
   }
 
-  const stale = result.results.filter((row) => {
-    const vector = existingById.get(row.id);
-    if (vector) {
-      return !vectorMatchesCurrent(vector,row.topic_revision,row.organization_attempt);
-    }
-    if (row.vector_status === 'disabled') return true;
-    const attemptedAt = row.vector_attempted_at ? Date.parse(row.vector_attempted_at) : 0;
-    return !Number.isFinite(attemptedAt) || attemptedAt <= retryBefore;
-  });
+  const stale = result.results.filter((row) => vectorNeedsReupsert(row, existingById.get(row.id), now.getTime()));
   const vectors: VectorizeVector[] = [];
   const namespaces = new Map<string, string>();
   for (const row of stale) {
@@ -3943,7 +3099,7 @@ async function reconcileVectors(env: Env): Promise<void> {
       id: row.id,
       values,
       namespace,
-      metadata: { topic_revision: vectorRevision(row.topic_revision),...(row.organization_attempt?{organization_attempt:row.organization_attempt}:{}) },
+      metadata: vectorUpsertMetadata(row),
     });
   }
 
@@ -4006,13 +3162,6 @@ async function reconcileVectors(env: Env): Promise<void> {
   if (updates.length > 0) await env.DB.batch(updates);
 }
 
-function queryInteger(url: URL, name: string, fallback: number, max: number): number {
-  const value = url.searchParams.get(name);
-  if (value === null) return fallback;
-  if (!/^\d+$/u.test(value)) throw new HttpError(400, `${name} must be a positive integer`);
-  return positiveInteger(Number(value), fallback, max);
-}
-
 async function listTopics(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   const page = queryInteger(url, "page", 1, 100_000);
@@ -4047,30 +3196,7 @@ async function listTopics(request: Request, env: Env): Promise<Response> {
   if (!countResult || !unclassifiedResult || !topicsResult) {
     throw new HttpError(500, "D1 returned an incomplete batch response");
   }
-  const totalValue = isObject(countResult.results[0]) ? countResult.results[0].total : 0;
-  const unclassifiedValue = isObject(unclassifiedResult.results[0])
-    ? unclassifiedResult.results[0].total
-    : 0;
-  const total = typeof totalValue === "number" ? totalValue : Number(totalValue ?? 0);
-  const unclassifiedCount = typeof unclassifiedValue === "number"
-    ? unclassifiedValue
-    : Number(unclassifiedValue ?? 0);
-  return json({
-    topics: topicsResult.results.map((row) => ({
-      topic: isObject(row) && typeof row.topic === "string" ? row.topic : "",
-      documentCount: isObject(row) && typeof row.documentCount === "number"
-        ? row.documentCount
-        : Number(isObject(row) ? row.documentCount ?? 0 : 0),
-    })),
-    unclassifiedCount,
-    pagination: {
-      currentPage: page,
-      limit,
-      totalItems: total,
-      totalPages: Math.ceil(total / limit),
-      hasMore: page * limit < total,
-    },
-  });
+  return json(topicsResponse(page, limit, countResult.results[0], unclassifiedResult.results[0], topicsResult.results));
 }
 
 function documentDisplay(
@@ -4098,68 +3224,14 @@ function documentDisplay(
 
 async function listDocuments(request: Request, env: Env): Promise<Response> {
   const body = await readJson(request);
-  const containerTag = optionalString(body.containerTag, "containerTag", MAX_CONTAINER_TAG_LENGTH);
-  const requestedTopic = optionalString(body.topic, "topic", MAX_TOPIC_LENGTH);
-  if (body.projection !== undefined && (
-    typeof body.projection !== "string" ||
-    !["full", "index", "ids", "capture"].includes(body.projection)
-  )) {
-    throw new HttpError(400, "projection must be full, index, ids, or capture");
-  }
-  assertOptionalBoolean(body, "enrichmentEligible");
-  const projection = (body.projection ?? "full") as DocumentProjection;
-  assertOptionalBoolean(body, "recentTasks");
-  const recentTasks = body.recentTasks === true;
-  if (recentTasks && (projection !== "index" || containerTag || requestedTopic)) {
-    throw new HttpError(400, "recentTasks requires index projection without containerTag or topic");
-  }
-  if (body.excludeSessionId !== undefined && (!recentTasks || typeof body.excludeSessionId !== "string" ||
-      !body.excludeSessionId.trim() || body.excludeSessionId.length > 160)) {
-    throw new HttpError(400, "excludeSessionId requires recentTasks and a nonempty string of at most 160 characters");
-  }
-  const page = positiveInteger(body.page, 1, 100_000);
-  const limit = positiveInteger(body.limit, 10, MAX_LIMIT);
-  const offset = (page - 1) * limit;
-  const conditions = ["m.is_forgotten = 0"];
-  if (body.enrichmentEligible === true && !recentTasks) {
-    conditions.push("json_extract(m.metadata_json, '$.memoryIndex.recallable') IS NOT 0");
-  }
-  const parameters: (string | number)[] = [];
+  const listRequest = parseListDocumentsRequest(body);
+  const { projection, recentTasks, page, limit, offset } = listRequest;
   // 直近作業は、射影テーブル p の保存済みの値で絞る（migration 0014）。
   // recent_eligible は従来の5条件（想起可能・チェックポイント以外・会話・空白以外の文字列 sessionId）をまとめた値で、
   // 忘却済みの行は射影に無い。enrichmentEligible の想起可能条件は recent_eligible に含まれるため、重ねて書かない
   // （書くと部分索引に無い列を読むことになり、索引だけで候補を作れなくなる）。
   // `p.recent_eligible = 1` は部分索引 idx_memory_search_projection_recent の条件と文字どおり同じ形にしておく。
-  const recentConditions = ["p.recent_eligible = 1"];
-  if (recentTasks && typeof body.excludeSessionId === "string") {
-    recentConditions.push("p.task_session <> ?");
-    parameters.push(body.excludeSessionId);
-  }
-  if (containerTag) {
-    conditions.push("m.container_tag = ?");
-    parameters.push(containerTag);
-  }
-  if (requestedTopic) {
-    if (topicKey(requestedTopic) === UNCLASSIFIED_TOPIC) {
-      conditions.push(
-        `NOT EXISTS (
-           SELECT 1 FROM memory_topics AS mt
-           WHERE mt.memory_id = m.id AND mt.source_revision = m.topic_revision
-         )`,
-      );
-    } else {
-      const topic = normalizeTopic(requestedTopic);
-      if (!topic) throw new HttpError(400, "topic must be a valid content topic");
-      conditions.push(
-        `EXISTS (
-           SELECT 1 FROM memory_topics AS mt
-           WHERE mt.memory_id = m.id AND mt.source_revision = m.topic_revision
-             AND mt.topic_key = ?
-         )`,
-      );
-      parameters.push(topicKey(topic));
-    }
-  }
+  const { conditions, parameters, recentConditions } = documentListFilters(listRequest);
   const where = conditions.join(" AND ");
   const columns = projection === "index"
     ? `m.id, m.container_tag, m.metadata_json, m.status, m.created_at, m.updated_at,
@@ -4200,10 +3272,6 @@ async function listDocuments(request: Request, env: Env): Promise<Response> {
     `${recentPrefix}SELECT ${columns}${recentTasks ? ", recent.recent_total" : ""} FROM ${table} AS m ${recentTasks ? "JOIN recent ON recent.id = m.id" : ""} WHERE ${selection}
        ORDER BY ${recentTasks ? "recent.source_date DESC, m.id DESC" : "m.updated_at DESC LIMIT ? OFFSET ?"}`,
   ).bind(...parameters, limit, offset);
-  const readTotal = (row: unknown, key: string): number => {
-    const value = isObject(row) ? row[key] : 0;
-    return typeof value === "number" ? value : Number(value ?? 0);
-  };
   let total: number;
   let rowsResult: D1Result<Record<string, unknown>>;
   if (recentTasks) {
@@ -4267,30 +3335,7 @@ async function listDocuments(request: Request, env: Env): Promise<Response> {
       };
     });
   }
-  return json({
-    documents,
-    ...(recentTasks ? { recentTasks: true } : {}),
-    ...(projection === "full" ? {
-      memoryEntries: documents.map((document) => ({
-        id: document.id,
-        memory: document.content,
-        content: document.content,
-        isForgotten: false,
-        isLatest: true,
-        createdAt: document.createdAt,
-        updatedAt: document.updatedAt,
-        topics: document.topics,
-        provenance: document.provenance,
-      })),
-    } : {}),
-    pagination: {
-      currentPage: page,
-      limit,
-      totalItems: total,
-      totalPages: Math.ceil(total / limit),
-      ...(recentTasks ? { hasMore: page * limit < total } : {}),
-    },
-  });
+  return json(documentsResponse(documents, projection, recentTasks, pagination(page, limit, total, recentTasks)));
 }
 
 async function getDocument(id: string, env: Env, sourceCursor?: string): Promise<Response> {
@@ -4352,12 +3397,7 @@ async function updateDocument(
   ctx: ExecutionContext,
 ): Promise<Response> {
   const body = await readJson(request);
-  const content = optionalString(body.content, "content", MAX_CONTENT_LENGTH);
-  const metadata = body.metadata === undefined ? undefined : metadataJson(body.metadata);
-  const explicitTopics = body.metadata === undefined
-    ? undefined
-    : explicitTopicsFromMetadata(body.metadata as JsonObject);
-  if (content === undefined && metadata === undefined) throw new HttpError(400, "No update supplied");
+  const { content, metadata, explicitTopics } = parseUpdateRequest(body);
   const current = await env.DB.prepare(
     "SELECT container_tag, content, metadata_json, updated_at, topic_revision FROM memories WHERE id = ? AND is_forgotten = 0",
   )
@@ -4378,7 +3418,8 @@ async function updateDocument(
   if (content !== undefined && metadata === undefined) delete nextMetadata.topics;
   const nextMetadataJson = JSON.stringify(nextMetadata);
   const shouldEnrich = enrichmentEnabled(env) && automaticEnrichmentAllowed(nextMetadata);
-  const initialEnrichmentStatus = shouldEnrich ? "pending" : "disabled";
+  const { enrichment: initialEnrichmentStatus, vector: initialVectorStatus, topic: initialTopicStatus } =
+    initialEnrichmentStatuses(shouldEnrich, explicitTopics);
   const [updateResult] = await env.DB.batch([
     env.DB.prepare(
       `UPDATE memories
@@ -4395,8 +3436,8 @@ async function updateDocument(
         updatedAt,
         initialEnrichmentStatus,
         initialEnrichmentStatus,
-        shouldEnrich ? "pending" : "disabled",
-        explicitTopics ? "pending" : shouldEnrich ? "pending" : "disabled",
+        initialVectorStatus,
+        initialTopicStatus,
         topicRevision,
         id,
         current.updated_at,
@@ -4512,9 +3553,7 @@ async function repairActiveVectorAfterDelete(
       MemoryRow,
       "container_tag" | "metadata_json" | "is_forgotten" | "embedding_json" | "topic_revision" | "embedding_status"
     > & {organizationHidden: number;organization_attempt:string|null}>();
-    const values = current?.is_forgotten === 0 && !current.organizationHidden && (!current.organization_attempt || current.embedding_status==='done') && automaticEnrichmentAllowed(parseMetadata(current.metadata_json))
-      ? parseEmbedding(current.embedding_json)
-      : null;
+    const values = restorableEmbedding(current, () => automaticEnrichmentAllowed(parseMetadata(current!.metadata_json)));
     if (!current || !values) {
       if (lastMutation === "delete") return;
       await env.MEMORY_VECTORS.deleteByIds([id]);
@@ -4566,10 +3605,7 @@ async function repairActiveVectorAfterDelete(
 
 async function forgetMemory(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const body = await readJson(request);
-  const containerTag = stringValue(body.containerTag, "containerTag", MAX_CONTAINER_TAG_LENGTH);
-  const content = body.content === undefined ? undefined : stringValue(body.content, "content", MAX_CONTENT_LENGTH);
-  const documentId = body.documentId === undefined ? undefined : stringValue(body.documentId, "documentId", 64);
-  if (!content && !documentId) throw new HttpError(400, "content or documentId is required");
+  const { containerTag, content, documentId } = parseForgetRequest(body);
   const row = documentId
     ? await env.DB.prepare(
       `SELECT id, topic_revision, updated_at FROM memories
@@ -4748,18 +3784,6 @@ async function route(request: Request, env: Env, ctx: ExecutionContext): Promise
   const tagMatch = /^\/v3\/container-tags\/([^/]+)$/.exec(url.pathname);
   if (tagMatch?.[1]) return containerTagRoute(request, decodeURIComponent(tagMatch[1]), env);
   throw new HttpError(404, "Not found");
-}
-
-// D1 の過負荷（キュー滞留・10秒窓の資源超過など）を示す公式エラー文言だけを判定する。
-// 出典: https://developers.cloudflare.com/d1/observability/debug-d1/
-// 例外の cause に包まれて届く場合もあるため、たどれる範囲の message を確認する。
-function isD1Overload(error: unknown): boolean {
-  for (let current: unknown = error, depth = 0; current && depth < 4; depth++) {
-    const message = current instanceof Error ? current.message : typeof current === "string" ? current : "";
-    if (message.includes("D1 DB is overloaded")) return true;
-    current = current instanceof Error ? current.cause : undefined;
-  }
-  return false;
 }
 
 const worker = {

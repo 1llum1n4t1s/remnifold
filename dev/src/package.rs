@@ -56,21 +56,17 @@ pub fn safe_path(path: &Path) -> Result<()> {
     Ok(())
 }
 fn allowed(name: &str) -> bool {
-    if !portable_name(name) {
-        return false;
-    }
-    if name.split('/').any(|p| {
+    portable_name(name) && !excluded_component(name) && !name.contains(".test.") && listed(name)
+}
+fn excluded_component(name: &str) -> bool {
+    name.split('/').any(|p| {
         matches!(
             p,
             "node_modules" | "test" | "tests" | "__tests__" | "." | ".."
         ) || p.starts_with('.')
     }) && name != ".codex-plugin/plugin.json"
-    {
-        return false;
-    }
-    if name.contains(".test.") {
-        return false;
-    }
+}
+fn listed(name: &str) -> bool {
     matches!(
         name,
         ".codex-plugin/plugin.json"
@@ -101,23 +97,30 @@ fn portable_name(name: &str) -> bool {
 }
 fn collect(repo: &Path, dir: &Path, files: &mut BTreeMap<String, Vec<u8>>) -> Result<()> {
     for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        safe_path(&path)?;
-        let meta = fs::symlink_metadata(&path)?;
-        if meta.is_dir() {
-            collect(repo, &path, files)?;
-        } else if meta.is_file() {
-            let name = path
-                .strip_prefix(repo)?
-                .to_str()
-                .context("non Unicode package path")?
-                .replace('\\', "/");
-            if allowed(&name) {
-                files.insert(name, fs::read(path)?);
-            }
-        } else {
-            bail!("nonregular package input");
-        }
+        collect_entry(repo, &entry?.path(), files)?;
+    }
+    Ok(())
+}
+fn collect_entry(repo: &Path, path: &Path, files: &mut BTreeMap<String, Vec<u8>>) -> Result<()> {
+    safe_path(path)?;
+    let meta = fs::symlink_metadata(path)?;
+    if meta.is_dir() {
+        collect(repo, path, files)?;
+    } else if meta.is_file() {
+        collect_file(repo, path, files)?;
+    } else {
+        bail!("nonregular package input");
+    }
+    Ok(())
+}
+fn collect_file(repo: &Path, path: &Path, files: &mut BTreeMap<String, Vec<u8>>) -> Result<()> {
+    let name = path
+        .strip_prefix(repo)?
+        .to_str()
+        .context("non Unicode package path")?
+        .replace('\\', "/");
+    if allowed(&name) {
+        files.insert(name, fs::read(path)?);
     }
     Ok(())
 }
@@ -157,30 +160,31 @@ fn valid_version(version: &str) -> bool {
 fn native_version(repo: &Path) -> Result<String> {
     let path = repo.join("native/Cargo.toml");
     safe_path(&path)?;
-    let source = fs::read_to_string(path)?;
+    package_version(&fs::read_to_string(path)?)
+}
+/// `[package]` 表の `version` を、引用符付きの値として取り出す。
+fn package_version(source: &str) -> Result<String> {
     let mut package = false;
     for raw in source.lines() {
         let line = raw.split('#').next().unwrap_or("").trim();
         if line.starts_with('[') {
             package = line == "[package]";
-            continue;
-        }
-        if !package {
-            continue;
-        }
-        if let Some((key, value)) = line.split_once('=') {
-            if key.trim() == "version" {
-                let value = value.trim();
-                let version = value
-                    .strip_prefix('"')
-                    .and_then(|v| v.strip_suffix('"'))
-                    .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
-                    .context("native package.version must be a quoted scalar")?;
-                return Ok(version.into());
-            }
+        } else if package && let Some(value) = version_value(line) {
+            return quoted_scalar(value).map(Into::into);
         }
     }
     bail!("native package.version is missing")
+}
+fn version_value(line: &str) -> Option<&str> {
+    let (key, value) = line.split_once('=')?;
+    (key.trim() == "version").then(|| value.trim())
+}
+fn quoted_scalar(value: &str) -> Result<&str> {
+    value
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+        .context("native package.version must be a quoted scalar")
 }
 pub fn hash(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
@@ -243,13 +247,43 @@ fn expected(
     safe_path(repo)?;
     safe_path(binary)?;
     ensure!(
-        commit.len() == 40
-            && commit
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        is_lowercase_sha(commit),
         "exact lowercase source SHA required"
     );
     let exe = executable(target)?;
+    let mut files = source_files(repo)?;
+    let version = verified_plugin_version(repo, &files)?;
+    let bytes = fs::read(binary)?;
+    identity(&bytes, target)?;
+    files.insert(exe.into(), bytes);
+    files.insert(".mcp.json".into(), json_bytes(&json!({"mcpServers":{"remnifold":{"command":format!("./{exe}"),"args":["mcp"],"cwd":"."}}}))?);
+    files.insert("hooks/hooks.json".into(), hooks_bytes(repo, target, exe)?);
+    let digests: BTreeMap<_, _> = files
+        .iter()
+        .map(|(name, bytes)| (name, hash(bytes)))
+        .collect();
+    files.insert("native-build.json".into(), json_bytes(&json!({"schema":1,"target":target,"sourceCommit":commit,"version":version,"capabilities":["bootstrap-v1"],"files":digests}))?);
+    Ok(files)
+}
+fn is_lowercase_sha(commit: &str) -> bool {
+    commit.len() == 40
+        && commit
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn read_root_source(repo: &Path, name: &str, files: &mut BTreeMap<String, Vec<u8>>) -> Result<()> {
+    let path = repo.join(name);
+    if path.exists() {
+        safe_path(&path)?;
+        ensure!(
+            fs::metadata(&path)?.is_file(),
+            "regular source file required"
+        );
+        files.insert(name.into(), fs::read(path)?);
+    }
+    Ok(())
+}
+fn source_files(repo: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
     let mut files = BTreeMap::new();
     for name in [
         ".codex-plugin/plugin.json",
@@ -261,15 +295,7 @@ fn expected(
         "server/tsconfig.json",
         "server/wrangler.example.jsonc",
     ] {
-        let path = repo.join(name);
-        if path.exists() {
-            safe_path(&path)?;
-            ensure!(
-                fs::metadata(&path)?.is_file(),
-                "regular source file required"
-            );
-            files.insert(name.into(), fs::read(path)?);
-        }
+        read_root_source(repo, name, &mut files)?;
     }
     for name in ["server/src", "server/migrations", "skills"] {
         collect(repo, &repo.join(name), &mut files)?;
@@ -283,6 +309,10 @@ fn expected(
     ] {
         ensure!(files.contains_key(name), "missing package source: {name}");
     }
+    Ok(files)
+}
+/// plugin.json の識別・参照と、native・root・server の版が一致することを確かめ、その版を返す。
+fn verified_plugin_version(repo: &Path, files: &BTreeMap<String, Vec<u8>>) -> Result<String> {
     let plugin: Value = serde_json::from_slice(&files[".codex-plugin/plugin.json"])?;
     let version = plugin["version"]
         .as_str()
@@ -313,41 +343,43 @@ fn expected(
         let value: Value = serde_json::from_slice(&fs::read(repo.join(name))?)?;
         ensure!(value["version"] == version, "version mismatch: {name}");
     }
-    let bytes = fs::read(binary)?;
-    identity(&bytes, target)?;
-    files.insert(exe.into(), bytes);
-    files.insert(".mcp.json".into(), json_bytes(&json!({"mcpServers":{"remnifold":{"command":format!("./{exe}"),"args":["mcp"],"cwd":"."}}}))?);
+    Ok(version.to_string())
+}
+fn hooks_bytes(repo: &Path, target: &str, exe: &str) -> Result<Vec<u8>> {
     let mut hooks: Value = serde_json::from_slice(&fs::read(repo.join("hooks/hooks.json"))?)?;
     let events = hooks["hooks"].as_object_mut().context("missing hooks")?;
     ensure!(events.len() == 4, "unexpected hook events");
     for event in ["PreToolUse", "SessionStart", "Stop", "UserPromptSubmit"] {
-        let registrations = events
-            .get_mut(event)
-            .and_then(Value::as_array_mut)
-            .context("missing hook event")?;
-        ensure!(registrations.len() == 1, "unexpected hook registrations");
-        let commands = registrations[0]["hooks"]
-            .as_array_mut()
-            .context("missing hook commands")?;
-        ensure!(
-            commands.len() == 1
-                && commands[0]["type"] == "command"
-                && commands[0]["timeout"].as_f64().unwrap_or(0.0) > 0.0,
-            "invalid hook contract"
-        );
-        commands[0]["command"] = json!(format!("\"${{PLUGIN_ROOT}}/{exe}\" hook {event}"));
-        if target.ends_with("windows-msvc") {
-            commands[0]["commandWindows"] =
-                json!(hook_command::windows_hook_command(event).context("unsupported hook event")?);
-        }
+        rewrite_hook_event(events, event, target, exe)?;
     }
-    files.insert("hooks/hooks.json".into(), json_bytes(&hooks)?);
-    let digests: BTreeMap<_, _> = files
-        .iter()
-        .map(|(name, bytes)| (name, hash(bytes)))
-        .collect();
-    files.insert("native-build.json".into(), json_bytes(&json!({"schema":1,"target":target,"sourceCommit":commit,"version":version,"capabilities":["bootstrap-v1"],"files":digests}))?);
-    Ok(files)
+    json_bytes(&hooks)
+}
+fn rewrite_hook_event(
+    events: &mut serde_json::Map<String, Value>,
+    event: &str,
+    target: &str,
+    exe: &str,
+) -> Result<()> {
+    let registrations = events
+        .get_mut(event)
+        .and_then(Value::as_array_mut)
+        .context("missing hook event")?;
+    ensure!(registrations.len() == 1, "unexpected hook registrations");
+    let commands = registrations[0]["hooks"]
+        .as_array_mut()
+        .context("missing hook commands")?;
+    ensure!(
+        commands.len() == 1
+            && commands[0]["type"] == "command"
+            && commands[0]["timeout"].as_f64().unwrap_or(0.0) > 0.0,
+        "invalid hook contract"
+    );
+    commands[0]["command"] = json!(format!("\"${{PLUGIN_ROOT}}/{exe}\" hook {event}"));
+    if target.ends_with("windows-msvc") {
+        commands[0]["commandWindows"] =
+            json!(hook_command::windows_hook_command(event).context("unsupported hook event")?);
+    }
+    Ok(())
 }
 /// 既存出力を拒否して新規アーカイブを作る。中間ディレクトリや削除は使わない。
 pub fn build(
@@ -522,29 +554,87 @@ mod tests {
             assert!(!valid_version(value), "{value}");
         }
     }
-    #[test]
-    fn targets_require_matching_binary_headers() {
-        let targets = crate::release_manifest::LEGACY_TARGETS;
+    fn pe_header() -> Vec<u8> {
         let mut pe = vec![0u8; 128];
         pe[..2].copy_from_slice(b"MZ");
         pe[60] = 64;
         pe[64..70].copy_from_slice(b"PE\0\0\x64\x86");
-        assert!(identity(&pe, TARGETS[0]).is_ok());
-        assert!(identity(&pe, targets[3]).is_err());
-        for (target, arm) in [(targets[3], false), (targets[4], true)] {
-            let mut elf = vec![0u8; 64];
-            elf[..6].copy_from_slice(&[127, b'E', b'L', b'F', 2, 1]);
-            elf[18] = if arm { 183 } else { 62 };
-            assert!(identity(&elf, target).is_ok());
-            assert!(identity(&elf, if arm { targets[3] } else { targets[4] }).is_err());
-        }
-        for (target, arm) in [(targets[1], true), (targets[2], false)] {
-            let mut mach = vec![0xcf, 0xfa, 0xed, 0xfe];
-            mach.extend_from_slice(if arm { &[12, 0, 0, 1] } else { &[7, 0, 0, 1] });
-            assert!(identity(&mach, target).is_ok());
-            assert!(identity(&mach, if arm { targets[2] } else { targets[1] }).is_err());
-        }
+        pe
+    }
+    fn elf_header(arm: bool) -> Vec<u8> {
+        let mut elf = vec![0u8; 64];
+        elf[..6].copy_from_slice(&[127, b'E', b'L', b'F', 2, 1]);
+        elf[18] = if arm { 183 } else { 62 };
+        elf
+    }
+    fn mach_header(arm: bool) -> Vec<u8> {
+        let mut mach = vec![0xcf, 0xfa, 0xed, 0xfe];
+        mach.extend_from_slice(if arm { &[12, 0, 0, 1] } else { &[7, 0, 0, 1] });
+        mach
+    }
+    // LEGACY_TARGETS の並び: [0] Windows x64、[1] macOS arm64、[2] macOS x64、[3] Linux x64、[4] Linux arm64。
+    #[test]
+    fn a_windows_header_matches_only_the_windows_target() {
+        let targets = crate::release_manifest::LEGACY_TARGETS;
+        assert!(identity(&pe_header(), TARGETS[0]).is_ok());
+        assert!(identity(&pe_header(), targets[3]).is_err());
+    }
+    #[test]
+    fn an_elf_header_matches_only_its_own_linux_architecture() {
+        let targets = crate::release_manifest::LEGACY_TARGETS;
+        assert!(identity(&elf_header(false), targets[3]).is_ok());
+        assert!(identity(&elf_header(false), targets[4]).is_err());
+        assert!(identity(&elf_header(true), targets[4]).is_ok());
+        assert!(identity(&elf_header(true), targets[3]).is_err());
+    }
+    #[test]
+    fn a_mach_o_header_matches_only_its_own_macos_architecture() {
+        let targets = crate::release_manifest::LEGACY_TARGETS;
+        assert!(identity(&mach_header(true), targets[1]).is_ok());
+        assert!(identity(&mach_header(true), targets[2]).is_err());
+        assert!(identity(&mach_header(false), targets[2]).is_ok());
+        assert!(identity(&mach_header(false), targets[1]).is_err());
+    }
+    #[test]
+    fn an_unsupported_target_has_no_executable() {
         assert!(executable("unsupported").is_err());
+    }
+    #[test]
+    fn a_quoted_native_version_is_read_from_the_package_table_only() {
+        let source = "[workspace]\nversion = \"9.9.9\"\n[package] # main\nname = \"x\"\nversion = '1.2.3' # note\n[dependencies]\nversion = \"7.7.7\"\n";
+        assert_eq!(package_version(source).unwrap(), "1.2.3");
+    }
+    #[test]
+    fn an_unquoted_native_version_is_rejected() {
+        let error = package_version("[package]\nversion = 1.2.3\n").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "native package.version must be a quoted scalar"
+        );
+    }
+    #[test]
+    fn a_missing_native_version_is_rejected() {
+        let error =
+            package_version("[package]\nname = \"x\"\n[dependencies]\nversion = \"1.0.0\"\n")
+                .unwrap_err();
+        assert_eq!(error.to_string(), "native package.version is missing");
+    }
+    #[test]
+    fn a_sha_must_be_forty_lowercase_hex_digits() {
+        assert!(is_lowercase_sha(&"0123456789abcdef".repeat(3)[..40]));
+        assert!(is_lowercase_sha(&"a".repeat(40)));
+        assert!(!is_lowercase_sha(&"a".repeat(39)));
+        assert!(!is_lowercase_sha(&"A".repeat(40)));
+        assert!(!is_lowercase_sha(&format!("{}g", "a".repeat(39))));
+    }
+    #[test]
+    fn excluded_and_unlisted_names_are_not_packaged() {
+        assert!(allowed("server/src/index.ts"));
+        assert!(!allowed("server/src/node_modules/x.ts"));
+        assert!(!allowed("skills/.hidden.md"));
+        assert!(!allowed("server/src/index.test.ts"));
+        assert!(!allowed("server/src/CON.ts"));
+        assert!(!allowed("docs/guide.md"));
     }
     #[test]
     fn source_allowlist_remains_a_subset_of_published_native_updater_contract() {
@@ -570,8 +660,23 @@ mod tests {
             assert!(!allowed(name), "{name}");
         }
     }
-    #[test]
-    fn exact_archive_source_binary_hooks_and_metadata_are_verified() -> Result<()> {
+    struct Fixture {
+        root: PathBuf,
+        repo: PathBuf,
+        binary: PathBuf,
+        archive: PathBuf,
+        commit: String,
+    }
+    impl Fixture {
+        fn verify(&self, archive: &Path) -> Result<()> {
+            verify(&self.repo, TARGETS[0], &self.binary, archive, &self.commit)
+        }
+        fn expected(&self) -> Result<BTreeMap<String, Vec<u8>>> {
+            expected(&self.repo, TARGETS[0], &self.binary, &self.commit)
+        }
+    }
+    /// 偽のソース・実行ファイルで作った梱包前の一式。梱包とアーカイブの作成は呼び出し側が行う。
+    fn fixture() -> Result<Fixture> {
         let root = std::env::var_os("REMNIFOLD_VALIDATION_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
@@ -581,7 +686,10 @@ mod tests {
                     .join("target/validation")
             });
         safe_path(&root)?;
-        let root = root.join(format!("package-test-{}", uuid::Uuid::new_v4()));
+        let root = root.join(format!(
+            "remnifold-package-test-{}",
+            uuid::Uuid::new_v4()
+        ));
         fs::create_dir_all(&root)?;
         let repo = root.join("source");
         for dir in [
@@ -624,40 +732,80 @@ mod tests {
         }
         fs::write(repo.join("hooks/hooks.json"), serde_json::to_vec(&hooks)?)?;
         let binary = root.join("remnifold.exe");
-        let mut pe = vec![0u8; 128];
-        pe[..2].copy_from_slice(b"MZ");
-        pe[60] = 64;
-        pe[64..70].copy_from_slice(b"PE\0\0\x64\x86");
-        fs::write(&binary, &pe)?;
+        fs::write(&binary, pe_header())?;
         let archive = root.join("distribution.tar.gz");
-        let commit = "a".repeat(40);
-        build(&repo, TARGETS[0], &binary, &archive, &commit)?;
-        assert!(build(&repo, TARGETS[0], &binary, &archive, &commit).is_err());
-        let files = expected(&repo, TARGETS[0], &binary, &commit)?;
+        Ok(Fixture {
+            root,
+            repo,
+            binary,
+            archive,
+            commit: "a".repeat(40),
+        })
+    }
+    fn built_fixture() -> Result<Fixture> {
+        let fixture = fixture()?;
+        build(
+            &fixture.repo,
+            TARGETS[0],
+            &fixture.binary,
+            &fixture.archive,
+            &fixture.commit,
+        )?;
+        Ok(fixture)
+    }
+    /// bin/ の実行ファイルだけ `mode` にした以外は正規と同じアーカイブを書く。
+    fn write_archive_with_binary_mode(fixture: &Fixture, mode: u32) -> Result<PathBuf> {
+        let changed = fixture.root.join(format!("mode-{mode:o}.tar.gz"));
+        let mut tar = tar::Builder::new(GzEncoder::new(
+            fs::File::create(&changed)?,
+            Compression::default(),
+        ));
+        for (name, bytes) in &fixture.expected()? {
+            let mut header = tar::Header::new_ustar();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(if name.starts_with("bin/") {
+                mode
+            } else {
+                0o644
+            });
+            header.set_mtime(0);
+            header.set_cksum();
+            tar.append_data(&mut header, format!("remnifold/{name}"), bytes.as_slice())?;
+        }
+        tar.into_inner()?.finish()?;
+        Ok(changed)
+    }
+    #[test]
+    fn a_built_archive_verifies_and_an_existing_output_is_not_overwritten() -> Result<()> {
+        let fixture = built_fixture()?;
+        fixture.verify(&fixture.archive)?;
+        assert!(
+            build(
+                &fixture.repo,
+                TARGETS[0],
+                &fixture.binary,
+                &fixture.archive,
+                &fixture.commit
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+    #[test]
+    fn a_binary_with_a_changed_mode_is_rejected() -> Result<()> {
+        let fixture = built_fixture()?;
         for mode in [0o644, 0o4755, 0o777] {
-            let changed = root.join(format!("mode-{mode:o}.tar.gz"));
-            let mut tar = tar::Builder::new(GzEncoder::new(
-                fs::File::create(&changed)?,
-                Compression::default(),
-            ));
-            for (name, bytes) in &files {
-                let mut header = tar::Header::new_ustar();
-                header.set_size(bytes.len() as u64);
-                header.set_mode(if name.starts_with("bin/") {
-                    mode
-                } else {
-                    0o644
-                });
-                header.set_mtime(0);
-                header.set_cksum();
-                tar.append_data(&mut header, format!("remnifold/{name}"), bytes.as_slice())?;
-            }
-            tar.into_inner()?.finish()?;
+            let changed = write_archive_with_binary_mode(&fixture, mode)?;
             assert!(
-                verify(&repo, TARGETS[0], &binary, &changed, &commit).is_err(),
+                fixture.verify(&changed).is_err(),
                 "mode-only tampering was accepted: {mode:o}"
             );
         }
+        Ok(())
+    }
+    #[test]
+    fn hook_registrations_keep_their_matcher_async_and_status_message() -> Result<()> {
+        let files = fixture()?.expected()?;
         let launch: Value = serde_json::from_slice(&files["hooks/hooks.json"])?;
         assert_eq!(launch["hooks"]["Stop"][0]["matcher"], "preserved");
         assert_eq!(launch["hooks"]["Stop"][0]["hooks"][0]["async"], true);
@@ -665,32 +813,69 @@ mod tests {
             launch["hooks"]["Stop"][0]["hooks"][0]["statusMessage"],
             "preserved"
         );
-        assert!(verify(&repo, TARGETS[0], &binary, &archive, &"b".repeat(40)).is_err());
+        Ok(())
+    }
+    #[test]
+    fn an_archive_for_another_commit_is_rejected() -> Result<()> {
+        let fixture = built_fixture()?;
+        assert!(
+            verify(
+                &fixture.repo,
+                TARGETS[0],
+                &fixture.binary,
+                &fixture.archive,
+                &"b".repeat(40)
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+    #[test]
+    fn a_changed_binary_is_rejected() -> Result<()> {
+        let fixture = built_fixture()?;
+        let mut pe = pe_header();
         pe.push(1);
-        fs::write(&binary, &pe)?;
-        assert!(verify(&repo, TARGETS[0], &binary, &archive, &commit).is_err());
-        pe.pop();
-        fs::write(&binary, &pe)?;
+        fs::write(&fixture.binary, &pe)?;
+        assert!(fixture.verify(&fixture.archive).is_err());
+        Ok(())
+    }
+    #[test]
+    fn a_native_version_that_differs_from_the_plugin_is_rejected() -> Result<()> {
+        let fixture = built_fixture()?;
         fs::write(
-            repo.join("native/Cargo.toml"),
+            fixture.repo.join("native/Cargo.toml"),
             "[package]\nversion = \"1.0.16\"\n",
         )?;
-        assert!(verify(&repo, TARGETS[0], &binary, &archive, &commit).is_err());
+        assert!(fixture.verify(&fixture.archive).is_err());
+        Ok(())
+    }
+    #[test]
+    fn a_modified_source_file_is_rejected() -> Result<()> {
+        let fixture = built_fixture()?;
+        fs::write(fixture.repo.join("README.md"), b"modified source")?;
+        assert!(fixture.verify(&fixture.archive).is_err());
+        Ok(())
+    }
+    #[test]
+    fn a_server_version_that_differs_from_the_plugin_is_rejected() -> Result<()> {
+        let fixture = fixture()?;
         fs::write(
-            repo.join("native/Cargo.toml"),
-            "[package]\nversion = \"1.0.15\"\n",
+            fixture.repo.join("server/package.json"),
+            b"{\"version\":\"2.0.0\"}",
         )?;
-        fs::write(repo.join("README.md"), b"modified source")?;
-        assert!(verify(&repo, TARGETS[0], &binary, &archive, &commit).is_err());
-        fs::write(repo.join("server/package.json"), b"{\"version\":\"2.0.0\"}")?;
-        assert!(expected(&repo, TARGETS[0], &binary, &commit).is_err());
+        assert!(fixture.expected().is_err());
+        Ok(())
+    }
+    #[test]
+    fn an_archive_inside_the_repository_outside_dist_is_refused() -> Result<()> {
+        let fixture = fixture()?;
         assert!(
             build(
-                &repo,
+                &fixture.repo,
                 TARGETS[0],
-                &binary,
-                &repo.join("forbidden.tar.gz"),
-                &commit
+                &fixture.binary,
+                &fixture.repo.join("forbidden.tar.gz"),
+                &fixture.commit
             )
             .is_err()
         );

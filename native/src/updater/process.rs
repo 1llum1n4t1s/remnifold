@@ -256,6 +256,65 @@ mod tests {
         unsafe { CloseHandle(descendant) };
         child.wait().unwrap();
     }
+    fn test_binary(args: &[&str]) -> Command {
+        let mut command = Command::new(env::current_exe().unwrap());
+        command.args(args);
+        command
+    }
+
+    #[test]
+    fn run_returns_the_stdout_of_a_successful_child() {
+        let output = run(test_binary(&["--list"]), Duration::from_secs(30), 16 << 20).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains(
+            "updater::process::tests::run_returns_the_stdout_of_a_successful_child: test"
+        ));
+    }
+
+    #[test]
+    fn run_rejects_an_unbounded_limit_before_spawning() {
+        let command = Command::new("remnifold-no-such-program");
+        let error = run(command, Duration::from_secs(1), u64::MAX).unwrap_err();
+        assert_eq!(error.to_string(), "INVALID_COMMAND_LIMIT");
+    }
+
+    #[test]
+    fn run_reports_a_program_that_cannot_start() {
+        let command = Command::new("remnifold-no-such-program");
+        let error = run(command, Duration::from_secs(1), 1024).unwrap_err();
+        assert!(!error.to_string().starts_with("CLI_"), "{error}");
+    }
+
+    #[test]
+    fn run_reports_a_failing_exit_status() {
+        let error = run(
+            test_binary(&["--no-such-option"]),
+            Duration::from_secs(30),
+            1 << 20,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "CLI_FAILED");
+    }
+
+    #[test]
+    fn run_stops_a_child_that_outlives_the_deadline() {
+        let fixture = format!(
+            "{}::output_fixture",
+            module_path!().split_once("::").unwrap().1
+        );
+        let command = test_binary(&["--exact", &fixture, "--ignored", "--nocapture"]);
+        let start = Instant::now();
+        let error = run(command, Duration::from_millis(500), 1 << 20).unwrap_err();
+        assert_eq!(error.to_string(), "CLI_TIMEOUT");
+        assert!(start.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn run_rejects_output_that_exceeds_the_limit_even_when_the_child_exits() {
+        let error = run(test_binary(&["--list"]), Duration::from_secs(30), 64).unwrap_err();
+        assert_eq!(error.to_string(), "CLI_OUTPUT_TOO_LARGE");
+    }
+
     #[test]
     fn both_streams_are_bounded_before_child_exit() {
         let command = vec![env::current_exe().unwrap().to_string_lossy().into_owned()];

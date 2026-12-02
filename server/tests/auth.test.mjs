@@ -78,3 +78,48 @@ test("REST JSON streaming preserves decoded UTF-8 size limits and cancels oversi
   assert.equal(pulls, 33, "stop reading immediately after decoded limit is exceeded");
   assert.equal(cancelled, true);
 });
+
+const routeEnv = { MEMORY_API_KEY: "test-key", AI_ENRICHMENT_MODE: "off" };
+const authorized = { authorization: "Bearer test-key" };
+
+test("GET /health 200: answers without authentication and reports the disabled features", async () => {
+  const response = await worker.fetch(new Request("https://memory.example/health"), routeEnv, {});
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), {
+    ok: true, storage: "cloudflare-d1", semanticSearch: "disabled", factGraph: "disabled", embeddingModel: null, factModel: null,
+  });
+});
+
+for (const [name, method, path] of [
+  ["an unknown path", "GET", "/v4/unknown"],
+  ["a known path with another method", "GET", "/v4/search"],
+  ["a nested document path", "GET", "/v3/documents/a/b"],
+]) {
+  test(`${method} ${path} 404: ${name} gives the not-found error`, async () => {
+    const response = await worker.fetch(new Request(`https://memory.example${path}`, { method, headers: authorized }), routeEnv, {});
+    assert.equal(response.status, 404);
+    assert.deepEqual(await response.json(), { error: { message: "Not found" } });
+  });
+}
+
+test("an unknown path without authentication is 401, not 404", async () => {
+  const response = await worker.fetch(new Request("https://memory.example/v4/unknown"), routeEnv, {});
+  assert.equal(response.status, 401);
+});
+
+test("an unexpected failure is 500 with a fixed message that hides the cause", async () => {
+  const env = { ...routeEnv, DB: { prepare() { throw new Error("secret-detail test-key"); } } };
+  const logs = [];
+  const original = console.error;
+  console.error = (...values) => logs.push(values.join(" "));
+  try {
+    const response = await worker.fetch(new Request("https://memory.example/v4/vector-status", { headers: authorized }), env, {});
+    assert.equal(response.status, 500);
+    assert.deepEqual(await response.json(), { error: { message: "Internal server error" } });
+  } finally {
+    console.error = original;
+  }
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /"event":"request_failed"/u);
+  assert.doesNotMatch(logs[0], /test-key/u);
+});

@@ -188,6 +188,57 @@ mod portable_tests {
         assert!(!macos_acl_safe(b" 0: group:everyone allow writesecurity\n"));
     }
 
+    #[test]
+    fn unix_ancestors_may_be_owned_by_root_or_the_user_and_need_no_other_writers() {
+        for (owner, mode) in [(42, 0o700), (0, 0o755), (42, 0o1777), (0, 0o1022)] {
+            assert!(
+                unix_metadata_safe(owner, mode, 42, false),
+                "{owner} {mode:o}"
+            );
+        }
+        for (owner, mode) in [(42, 0o775), (42, 0o757), (0, 0o770), (7, 0o700), (7, 0o755)] {
+            assert!(
+                !unix_metadata_safe(owner, mode, 42, false),
+                "{owner} {mode:o}"
+            );
+        }
+        for mode in [0o020, 0o002, 0o1020] {
+            assert!(!unix_metadata_safe(42, mode, 42, true), "{mode:o}");
+        }
+    }
+
+    #[test]
+    fn macos_acl_output_that_is_unreadable_or_unparseable_is_unsafe() {
+        assert!(!macos_acl_safe(&[0xff, 0xfe, b':']));
+        assert!(!macos_acl_safe(b" 0: group:everyone\n"));
+        assert!(!macos_acl_safe(b" 0: group:everyone allow\n"));
+        assert!(!macos_acl_safe(
+            b" 0: user:a allow read\n 1: user:b allow delete\n"
+        ));
+    }
+
+    #[test]
+    fn macos_acl_lines_without_an_acl_entry_are_ignored() {
+        assert!(macos_acl_safe(b""));
+        assert!(macos_acl_safe(
+            b"drwx------  3 user  staff  96 Jan  1 12:34 /private/work\n"
+        ));
+        assert!(macos_acl_safe(
+            b"total 0\nnotes: allow delete\n x: allow delete\n"
+        ));
+    }
+
+    #[test]
+    fn macos_acl_allows_read_permissions_and_inheritance_flags_only() {
+        assert!(macos_acl_safe(
+            b" 0: user:a allow read,execute,list,search,synchronize\n 1: group:b deny write\n"
+        ));
+        assert!(macos_acl_safe(
+            b" 0: group:everyone allow read inherited file_inherit directory_inherit limit_inherit only_inherit\n"
+        ));
+        assert!(!macos_acl_safe(b" 0: group:a allow read,delete_child\n"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn unix_real_existing_root_and_unsafe_ancestor_are_checked_without_chmod() {
@@ -603,6 +654,176 @@ mod windows {
                 );
             }
         }
+
+        const INSTALLER_SID: &str =
+            "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+        const BASE: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;AU)";
+
+        fn wide(text: &str) -> Vec<u16> {
+            text.encode_utf16().chain(Some(0)).collect()
+        }
+
+        // 作成時に取った WRITE_DAC 付きのハンドルを通して DACL を差し替える。
+        // 差し替え後に自分が開けなくなる ACL でも、このハンドルでは検査と復元ができる。
+        fn open_for_acl_edit(path: &Path) -> fs::File {
+            fs::OpenOptions::new()
+                .access_mode(WRITE_DAC | READ_CONTROL | FILE_LIST_DIRECTORY)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)
+                .unwrap()
+        }
+
+        fn set_dacl(file: &fs::File, sddl: &str) {
+            unsafe {
+                let text = wide(sddl);
+                let mut descriptor = std::ptr::null_mut();
+                assert_ne!(
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        text.as_ptr(),
+                        SDDL_REVISION_1,
+                        &mut descriptor,
+                        std::ptr::null_mut()
+                    ),
+                    0,
+                    "{sddl}"
+                );
+                let _descriptor = LocalMemory(descriptor);
+                let mut dacl = std::ptr::null_mut();
+                let mut present = 0;
+                let mut defaulted = 0;
+                assert_ne!(
+                    GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted),
+                    0
+                );
+                assert_eq!(
+                    SetSecurityInfo(
+                        file.as_raw_handle(),
+                        SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        dacl,
+                        std::ptr::null()
+                    ),
+                    0,
+                    "{sddl}"
+                );
+            }
+        }
+
+        fn code(result: Result<()>) -> String {
+            result
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or_default()
+        }
+
+        fn sid_of(text: &str) -> LocalMemory {
+            let text = wide(text);
+            let mut sid = std::ptr::null_mut();
+            assert_ne!(
+                unsafe { ConvertStringSidToSidW(text.as_ptr(), &mut sid) },
+                0
+            );
+            LocalMemory(sid)
+        }
+
+        #[test]
+        fn the_installer_sid_is_trusted_only_for_ancestors() {
+            let identity = Identity::current().unwrap();
+            let installer = sid_of(INSTALLER_SID);
+            assert!(!identity.trusted_sid_policy(installer.0, false).unwrap());
+            assert!(identity.trusted_sid_policy(installer.0, true).unwrap());
+            let everyone = sid_of("S-1-1-0");
+            for ancestor in [false, true] {
+                assert!(!identity.trusted_sid_policy(everyone.0, ancestor).unwrap());
+                assert!(
+                    identity
+                        .trusted_sid_policy(identity.sid(), ancestor)
+                        .unwrap()
+                );
+                let system = sid_of("S-1-5-18");
+                assert!(identity.trusted_sid_policy(system.0, ancestor).unwrap());
+            }
+        }
+
+        #[test]
+        fn ancestor_policy_tolerates_writes_but_not_deletion_or_untrusted_edits() {
+            let parent = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+            let dir = parent.join(format!("remnifold-acl-policy-{}", uuid::Uuid::new_v4()));
+            let identity = Identity::current().unwrap();
+            identity.create(&dir).unwrap();
+            let handle = open_for_acl_edit(&dir);
+            let unsafe_code = "PRIVATE_WORK_ACL_UNSAFE";
+            let installer_full = format!("{BASE}(A;;FA;;;{INSTALLER_SID})");
+            // (DACL, 通常の検査の結果, 祖先の検査の結果)
+            let cases: Vec<(String, &str, &str)> = vec![
+                (BASE.into(), "", ""),
+                (format!("{BASE}(A;;0x2;;;AU)"), unsafe_code, ""),
+                (format!("{BASE}(A;;SD;;;AU)"), unsafe_code, unsafe_code),
+                (format!("{BASE}(A;;WD;;;AU)"), unsafe_code, unsafe_code),
+                (format!("D:P(D;;FA;;;AU){}", &BASE[3..]), "", ""),
+                (format!("{BASE}(A;OICIIO;FA;;;AU)"), "", ""),
+                (installer_full, unsafe_code, ""),
+                (
+                    format!("{BASE}(OA;;CR;ab721a53-1e2f-11d0-9819-00aa0040529b;;AU)"),
+                    unsafe_code,
+                    unsafe_code,
+                ),
+                (
+                    "D:NO_ACCESS_CONTROL".into(),
+                    "PRIVATE_WORK_SECURITY_FAILED",
+                    "PRIVATE_WORK_SECURITY_FAILED",
+                ),
+            ];
+            for (sddl, strict, ancestor) in &cases {
+                set_dacl(&handle, sddl);
+                assert_eq!(
+                    &code(identity.validate_policy(&handle, false)),
+                    strict,
+                    "{sddl}"
+                );
+                assert_eq!(
+                    &code(identity.validate_policy(&handle, true)),
+                    ancestor,
+                    "{sddl}"
+                );
+            }
+            set_dacl(
+                &handle,
+                "D:P(A;OICI;FA;;;AU)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+            );
+            eprintln!("retained ACL policy fixture: {}", dir.display());
+        }
+
+        #[test]
+        fn a_system_owned_directory_is_an_acceptable_ancestor_but_not_a_work_root() {
+            let windows = fs::OpenOptions::new()
+                .access_mode(READ_CONTROL | FILE_LIST_DIRECTORY)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(std::env::var_os("SystemRoot").unwrap())
+                .unwrap();
+            let identity = Identity::current().unwrap();
+            assert_eq!(
+                code(identity.validate_policy(&windows, false)),
+                "PRIVATE_WORK_OWNER_MISMATCH"
+            );
+            assert_eq!(code(identity.validate_policy(&windows, true)), "");
+        }
+
+        #[test]
+        fn a_work_root_must_be_absolute() {
+            let error = PrivateWorkGuard::open(Path::new("relative/work"))
+                .err()
+                .unwrap();
+            assert_eq!(error.to_string(), "INVALID_WORK_ROOT");
+        }
+
+        // open_policy の delivery 分岐（祖先を祖先用の方針で検査）は、実在する祖先すべての ACL に
+        // 依存する（TEMP の祖先に他の SID の変更権限があると環境ごとに結果が変わる）ため、
+        // ここでは検査の中身（validate_policy の表）で確かめ、open_policy 自体は固定しない。
 
         #[test]
         fn receipt_acl_and_link_count_are_checked_without_repair() {

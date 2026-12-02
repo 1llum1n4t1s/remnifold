@@ -424,7 +424,15 @@ fn claude_code(
 /// Claude Code のフック（settings.json）だけを統合する。MCP の登録（CLI）は行わない。
 /// Toolport が MCP を提供している・自動登録を止めている場合でも、フックは統合する。
 fn claude_hooks(executable: &Path, apply: bool, recall: bool) -> Result<Value> {
-    let settings_path = claude_settings_path();
+    claude_hooks_at(claude_settings_path(), executable, apply, recall)
+}
+
+fn claude_hooks_at(
+    settings_path: PathBuf,
+    executable: &Path,
+    apply: bool,
+    recall: bool,
+) -> Result<Value> {
     let mut settings = match fs::read(&settings_path) {
         Ok(bytes) => serde_json::from_slice::<Value>(&bytes).map_err(|_| {
             anyhow::anyhow!("Claude Code settings is not valid JSON; it was not changed.")
@@ -589,7 +597,25 @@ fn claude_code_remove(
     apply: bool,
     bounded: bool,
 ) -> Result<Value> {
-    let settings_path = claude_settings_path();
+    claude_code_remove_at(
+        claude_settings_path(),
+        &find_cli,
+        executable,
+        cli,
+        apply,
+        bounded,
+    )
+}
+
+/// `settings_path` と CLI の探索（`find`）を呼び出し側が決める形の [`claude_code_remove`]。
+fn claude_code_remove_at(
+    settings_path: PathBuf,
+    find: &dyn Fn(&str) -> Option<PathBuf>,
+    executable: Option<&Path>,
+    cli: Option<PathBuf>,
+    apply: bool,
+    bounded: bool,
+) -> Result<Value> {
     // settings.json が無ければ何も作らない（Claude Code 未使用の環境に空のファイルを残さない）。
     let (mut settings, exists) = match fs::read(&settings_path) {
         Ok(bytes) => (
@@ -626,12 +652,7 @@ fn claude_code_remove(
             false,
         )?;
     }
-    result["mcp"] = unregister_mcp(
-        cli.or_else(|| find_cli("claude")),
-        true,
-        executable,
-        bounded,
-    )?;
+    result["mcp"] = unregister_mcp(cli.or_else(|| find("claude")), true, executable, bounded)?;
     Ok(result)
 }
 
@@ -797,24 +818,41 @@ pub fn cli_available(tool: &str) -> bool {
 /// Setup（Velopack）のアンインストールフックから呼ぶ解除。導入先の実行ファイルを指す登録だけを消し、
 /// 別の場所（旧 install 版など）を指す登録は保つ。失敗は例外にせず結果の行で返す。
 pub fn unregister_for_setup(executable: &Path) -> Vec<String> {
+    unregister_with(executable, claude_settings_path(), &find_cli)
+}
+
+/// `settings_path` と CLI の探索（`find`）を呼び出し側が決める形の [`unregister_for_setup`]。
+fn unregister_with(
+    executable: &Path,
+    settings_path: PathBuf,
+    find: &dyn Fn(&str) -> Option<PathBuf>,
+) -> Vec<String> {
     let mut lines = Vec::new();
+    let remove_claude = |cli: Option<PathBuf>| {
+        claude_code_remove_at(
+            settings_path.clone(),
+            find,
+            Some(executable),
+            cli,
+            true,
+            true,
+        )
+    };
     for (tool, claude) in [("claude", true), ("codex", false)] {
-        let Some(cli) = find_cli(tool) else {
+        let Some(cli) = find(tool) else {
             // CLI が無ければ MCP は解除できないが、Claude のフックは settings.json から外せる。
             if claude {
-                lines.push(
-                    match claude_code_remove(Some(executable), None, true, true) {
-                        Ok(_) => "claude: CLI not found; hooks removed, MCP entry left".to_string(),
-                        Err(error) => format!("claude: failed: {error}"),
-                    },
-                );
+                lines.push(match remove_claude(None) {
+                    Ok(_) => "claude: CLI not found; hooks removed, MCP entry left".to_string(),
+                    Err(error) => format!("claude: failed: {error}"),
+                });
             } else {
                 lines.push(format!("{tool}: CLI not found on PATH; skipped"));
             }
             continue;
         };
         let outcome = if claude {
-            claude_code_remove(Some(executable), Some(cli), true, true)
+            remove_claude(Some(cli))
         } else {
             codex_remove(Some(executable), Some(cli), true, true)
         };
@@ -1224,5 +1262,510 @@ mod tests {
             result["toolport"],
             json!({"serverId": "remnifold-2", "command": "C:/other/r.exe", "duplicate": true, "sameExecutable": false})
         );
+    }
+
+    fn scratch() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("remnifold-connect-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn message<T>(result: Result<T>) -> String {
+        match result {
+            Ok(_) => panic!("expected an error"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    /// 呼び出しを calls.log に残し、get.out / get.fail / remove.fail の有無で応答を変える偽の CLI。
+    fn stub_cli(dir: &Path) -> PathBuf {
+        #[cfg(windows)]
+        let (name, body) = (
+            "stub.cmd",
+            "@echo off\r\necho %*>>\"%~dp0calls.log\"\r\nif \"%2\"==\"get\" (\r\n  if exist \"%~dp0get.fail\" exit 1\r\n  if exist \"%~dp0get.out\" type \"%~dp0get.out\"\r\n  exit /b 0\r\n)\r\nif \"%2\"==\"remove\" (\r\n  if exist \"%~dp0remove.fail\" exit 1\r\n  exit /b 0\r\n)\r\nexit /b 0\r\n",
+        );
+        #[cfg(not(windows))]
+        let (name, body) = (
+            "stub.sh",
+            "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$@\" >> \"$d/calls.log\"\nif [ \"$2\" = get ]; then\n  [ -e \"$d/get.fail\" ] && exit 1\n  [ -e \"$d/get.out\" ] && cat \"$d/get.out\"\n  exit 0\nfi\nif [ \"$2\" = remove ]; then\n  [ -e \"$d/remove.fail\" ] && exit 1\n  exit 0\nfi\nexit 0\n",
+        );
+        let path = dir.join(name);
+        fs::write(&path, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    }
+
+    fn calls(dir: &Path) -> Vec<String> {
+        fs::read_to_string(dir.join("calls.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.trim().to_owned())
+            .collect()
+    }
+
+    fn no_cli(_: &str) -> Option<PathBuf> {
+        None
+    }
+
+    mod cli_runs {
+        use super::*;
+        #[test]
+        fn a_zero_exit_returns_stdout() {
+            let dir = scratch();
+            let cli = stub_cli(&dir);
+            fs::write(dir.join("get.out"), "hello").unwrap();
+            for bounded in [false, true] {
+                let out = run_cli(&cli, &["mcp", "get", "remnifold"], bounded).unwrap();
+                assert_eq!(
+                    out.map(|s| s.trim().to_owned()),
+                    Some("hello".to_owned()),
+                    "{bounded}"
+                );
+            }
+        }
+        #[test]
+        fn a_non_zero_exit_is_none() {
+            let dir = scratch();
+            let cli = stub_cli(&dir);
+            fs::write(dir.join("get.fail"), "").unwrap();
+            for bounded in [false, true] {
+                assert_eq!(
+                    run_cli(&cli, &["mcp", "get", "remnifold"], bounded).unwrap(),
+                    None,
+                    "{bounded}"
+                );
+            }
+        }
+        #[test]
+        fn a_missing_program_cannot_be_started() {
+            let missing = scratch().join("absent-cli");
+            assert_eq!(
+                message(run_cli(&missing, &["x"], false)),
+                "The command could not be started."
+            );
+        }
+        #[test]
+        fn a_missing_program_is_an_error_when_bounded() {
+            let missing = scratch().join("absent-cli");
+            assert!(run_cli(&missing, &["x"], true).is_err());
+        }
+    }
+
+    mod claude_hooks_file {
+        use super::*;
+        fn exe() -> PathBuf {
+            PathBuf::from("remnifold-fixture")
+        }
+        #[test]
+        fn a_dry_run_reports_without_creating_the_file() {
+            let path = scratch().join("settings.json");
+            let result = claude_hooks_at(path.clone(), &exe(), false, true).unwrap();
+            assert_eq!(
+                (
+                    result["applied"].clone(),
+                    result["hooksChanged"].clone(),
+                    result["hooks"].clone(),
+                    path.exists()
+                ),
+                (
+                    json!(false),
+                    json!(true),
+                    json!(registered_events(true)),
+                    false
+                )
+            );
+        }
+        #[test]
+        fn an_apply_writes_pretty_json_with_a_trailing_newline() {
+            let path = scratch().join("nested").join("settings.json");
+            claude_hooks_at(path.clone(), &exe(), true, true).unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            let parsed: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(
+                (
+                    text.ends_with("}\n"),
+                    parsed["hooks"].as_object().map(|h| h.len())
+                ),
+                (true, Some(registered_events(true).len()))
+            );
+        }
+        #[test]
+        fn the_original_is_backed_up_once() {
+            let dir = scratch();
+            let path = dir.join("settings.json");
+            fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
+            let first = claude_hooks_at(path.clone(), &exe(), true, true).unwrap();
+            let second = claude_hooks_at(path.clone(), &exe(), true, false).unwrap();
+            let backup = fs::read_to_string(dir.join("settings.json.remnifold-backup")).unwrap();
+            assert_eq!(
+                (
+                    first["backup"].is_string(),
+                    second["backup"].is_string(),
+                    backup
+                ),
+                (true, false, r#"{"theme":"dark"}"#.to_owned())
+            );
+        }
+        #[test]
+        fn a_second_identical_apply_changes_nothing() {
+            let path = scratch().join("settings.json");
+            claude_hooks_at(path.clone(), &exe(), true, true).unwrap();
+            let before = fs::read(&path).unwrap();
+            let second = claude_hooks_at(path.clone(), &exe(), true, true).unwrap();
+            assert_eq!(
+                (second["hooksChanged"].clone(), fs::read(&path).unwrap()),
+                (json!(false), before)
+            );
+        }
+        #[test]
+        fn without_recall_only_the_pre_tool_and_stop_hooks_remain() {
+            let result = claude_hooks_at(scratch().join("s.json"), &exe(), false, false).unwrap();
+            assert_eq!(
+                (result["hooks"].clone(), result["recallHooks"].clone()),
+                (json!(["PreToolUse", "Stop"]), json!(false))
+            );
+        }
+        #[test]
+        fn broken_json_is_left_alone() {
+            let path = scratch().join("settings.json");
+            fs::write(&path, "{").unwrap();
+            assert_eq!(
+                message(claude_hooks_at(path.clone(), &exe(), true, true)),
+                "Claude Code settings is not valid JSON; it was not changed."
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), "{");
+        }
+        #[test]
+        fn a_directory_in_place_of_the_file_cannot_be_read() {
+            let path = scratch().join("settings.json");
+            fs::create_dir_all(&path).unwrap();
+            assert_eq!(
+                message(claude_hooks_at(path, &exe(), true, true)),
+                "Claude Code settings could not be read."
+            );
+        }
+        #[test]
+        fn settings_that_are_not_an_object_are_refused() {
+            let path = scratch().join("settings.json");
+            fs::write(&path, "[1]").unwrap();
+            assert!(claude_hooks_at(path, &exe(), true, true).is_err());
+        }
+    }
+
+    mod claude_removal {
+        use super::*;
+        const EXE: &str = "remnifold-fixture";
+        fn installed(dir: &Path) -> PathBuf {
+            let path = dir.join("settings.json");
+            claude_hooks_at(path.clone(), Path::new(EXE), true, true).unwrap();
+            path
+        }
+        fn remove(
+            path: PathBuf,
+            cli: Option<PathBuf>,
+            exe: Option<&str>,
+            apply: bool,
+        ) -> Result<Value> {
+            claude_code_remove_at(path, &no_cli, exe.map(Path::new), cli, apply, false)
+        }
+        #[test]
+        fn missing_settings_are_not_created() {
+            let dir = scratch();
+            let path = dir.join("settings.json");
+            let result = remove(path.clone(), None, None, true).unwrap();
+            assert_eq!(
+                (
+                    result["hooksChanged"].clone(),
+                    result["mcp"]["status"].clone(),
+                    path.exists()
+                ),
+                (json!(false), json!("manual"), false)
+            );
+        }
+        #[test]
+        fn a_dry_run_changes_nothing_and_skips_the_cli() {
+            let dir = scratch();
+            let path = installed(&dir);
+            let before = fs::read(&path).unwrap();
+            let result = remove(path.clone(), None, None, false).unwrap();
+            assert_eq!(
+                (
+                    result["hooksChanged"].clone(),
+                    result.get("mcp").is_some(),
+                    fs::read(&path).unwrap()
+                ),
+                (json!(true), false, before)
+            );
+        }
+        #[test]
+        fn an_apply_removes_the_hooks_after_a_backup() {
+            let dir = scratch();
+            let path = installed(&dir);
+            let result = remove(path.clone(), None, None, true).unwrap();
+            let parsed: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(
+                (
+                    result["backup"].is_string(),
+                    dir.join("settings.json.remnifold-backup").exists(),
+                    parsed
+                        .get("hooks")
+                        .and_then(|h| h.as_object())
+                        .map_or(0, |h| h.len()),
+                ),
+                (true, true, 0)
+            );
+        }
+        #[test]
+        fn an_entry_for_another_executable_is_kept_when_filtering_by_executable() {
+            let dir = scratch();
+            let path = installed(&dir);
+            let result = remove(path, None, Some("another-executable"), true).unwrap();
+            assert_eq!(result["hooksChanged"], json!(false));
+        }
+        #[test]
+        fn broken_json_is_left_alone() {
+            let path = scratch().join("settings.json");
+            fs::write(&path, "{").unwrap();
+            assert_eq!(
+                message(remove(path, None, None, true)),
+                "Claude Code settings is not valid JSON; it was not changed."
+            );
+        }
+        #[test]
+        fn a_directory_in_place_of_the_file_cannot_be_read() {
+            let path = scratch().join("settings.json");
+            fs::create_dir_all(&path).unwrap();
+            assert_eq!(
+                message(remove(path, None, None, true)),
+                "Claude Code settings could not be read."
+            );
+        }
+        #[test]
+        fn the_mcp_entry_is_kept_when_it_points_elsewhere() {
+            let dir = scratch();
+            let cli = stub_cli(&dir);
+            fs::write(dir.join("get.out"), "elsewhere").unwrap();
+            let result =
+                remove(dir.join("none.json"), Some(cli), Some("wanted-exe"), true).unwrap();
+            assert_eq!(
+                (result["mcp"]["status"].clone(), calls(&dir)),
+                (json!("kept"), vec!["mcp get remnifold".to_owned()])
+            );
+        }
+        #[test]
+        fn the_mcp_entry_is_removed_when_it_points_at_the_executable() {
+            let dir = scratch();
+            let cli = stub_cli(&dir);
+            fs::write(dir.join("get.out"), "command: wanted-exe").unwrap();
+            let result =
+                remove(dir.join("none.json"), Some(cli), Some("wanted-exe"), true).unwrap();
+            assert_eq!(
+                (result["mcp"]["status"].clone(), calls(&dir)),
+                (
+                    json!("removed"),
+                    vec![
+                        "mcp get remnifold".to_owned(),
+                        "mcp remove remnifold --scope user".to_owned()
+                    ]
+                )
+            );
+        }
+        #[test]
+        fn without_a_filter_the_mcp_entry_is_removed_directly() {
+            let dir = scratch();
+            let cli = stub_cli(&dir);
+            let result = remove(dir.join("none.json"), Some(cli), None, true).unwrap();
+            assert_eq!(
+                (result["mcp"]["status"].clone(), calls(&dir)),
+                (
+                    json!("removed"),
+                    vec!["mcp remove remnifold --scope user".to_owned()]
+                )
+            );
+        }
+        #[test]
+        fn a_failed_removal_of_an_entry_that_is_gone_counts_as_absent() {
+            let dir = scratch();
+            let cli = stub_cli(&dir);
+            fs::write(dir.join("remove.fail"), "").unwrap();
+            fs::write(dir.join("get.fail"), "").unwrap();
+            let result = remove(dir.join("none.json"), Some(cli), None, true).unwrap();
+            assert_eq!(result["mcp"]["status"], json!("absent"));
+        }
+        #[test]
+        fn a_failed_removal_of_an_entry_that_remains_is_an_error() {
+            let dir = scratch();
+            let cli = stub_cli(&dir);
+            fs::write(dir.join("remove.fail"), "").unwrap();
+            assert_eq!(
+                message(remove(dir.join("none.json"), Some(cli), None, true)),
+                "The MCP removal command failed."
+            );
+        }
+        #[test]
+        fn the_cli_found_by_name_is_used_when_none_is_given() {
+            let dir = scratch();
+            let cli = stub_cli(&dir);
+            let find = move |name: &str| (name == "claude").then(|| cli.clone());
+            let result =
+                claude_code_remove_at(dir.join("none.json"), &find, None, None, true, false)
+                    .unwrap();
+            assert_eq!(result["mcp"]["status"], json!("removed"));
+        }
+    }
+
+    mod setup_unregistration {
+        use super::*;
+        #[test]
+        fn without_any_cli_only_the_claude_hooks_are_handled() {
+            let path = scratch().join("settings.json");
+            assert_eq!(
+                unregister_with(Path::new("exe"), path, &no_cli),
+                vec![
+                    "claude: CLI not found; hooks removed, MCP entry left".to_owned(),
+                    "codex: CLI not found on PATH; skipped".to_owned(),
+                ]
+            );
+        }
+        #[test]
+        fn corrupt_claude_settings_are_reported_as_a_failure() {
+            let path = scratch().join("settings.json");
+            fs::write(&path, "{").unwrap();
+            assert_eq!(
+                unregister_with(Path::new("exe"), path, &no_cli)[0],
+                "claude: failed: Claude Code settings is not valid JSON; it was not changed."
+            );
+        }
+        #[test]
+        fn both_clis_remove_their_entries() {
+            let dir = scratch();
+            let cli = stub_cli(&dir);
+            fs::write(dir.join("get.out"), "exe").unwrap();
+            let find = move |_: &str| Some(cli.clone());
+            assert_eq!(
+                (
+                    unregister_with(Path::new("exe"), dir.join("none.json"), &find),
+                    calls(&dir)
+                ),
+                (
+                    vec!["claude: removed".to_owned(), "codex: removed".to_owned()],
+                    vec![
+                        "mcp get remnifold".to_owned(),
+                        "mcp remove remnifold --scope user".to_owned(),
+                        "mcp get remnifold".to_owned(),
+                        "mcp remove remnifold".to_owned(),
+                    ]
+                )
+            );
+        }
+        #[test]
+        fn entries_for_another_executable_are_kept() {
+            let dir = scratch();
+            let cli = stub_cli(&dir);
+            fs::write(dir.join("get.out"), "other").unwrap();
+            let find = move |_: &str| Some(cli.clone());
+            assert_eq!(
+                unregister_with(Path::new("exe"), dir.join("none.json"), &find),
+                vec!["claude: kept".to_owned(), "codex: kept".to_owned()]
+            );
+        }
+        #[test]
+        fn a_failing_removal_is_reported_per_tool() {
+            let dir = scratch();
+            let cli = stub_cli(&dir);
+            fs::write(dir.join("get.out"), "exe").unwrap();
+            fs::write(dir.join("remove.fail"), "").unwrap();
+            let find = move |_: &str| Some(cli.clone());
+            assert_eq!(
+                unregister_with(Path::new("exe"), dir.join("none.json"), &find),
+                vec![
+                    "claude: failed: The MCP removal command failed.".to_owned(),
+                    "codex: failed: The MCP removal command failed.".to_owned(),
+                ]
+            );
+        }
+    }
+
+    mod command_entry {
+        use super::*;
+        fn args(list: &[&str]) -> Vec<String> {
+            list.iter().map(|s| s.to_string()).collect()
+        }
+        #[test]
+        fn no_arguments_print_the_usage() {
+            assert_eq!(
+                message(run(&[])),
+                "Usage: remnifold connect <claude-code|codex> [--remove] [--apply] [--executable <path>] [--cli <path>]"
+            );
+        }
+        #[test]
+        fn help_flags_succeed() {
+            for flag in ["--help", "-h"] {
+                assert!(run(&args(&[flag])).is_ok(), "{flag}");
+            }
+        }
+        #[test]
+        fn an_unknown_option() {
+            assert_eq!(
+                message(run(&args(&["codex", "--bogus"]))),
+                "Unknown connect option. Use remnifold connect --help."
+            );
+        }
+        #[test]
+        fn a_flag_without_a_value() {
+            for (list, text) in [
+                (
+                    &["codex", "--executable"][..],
+                    "--executable requires a value.",
+                ),
+                (&["codex", "--cli"][..], "--cli requires a value."),
+                (
+                    &["codex", "--cli", "--apply"][..],
+                    "--cli requires a value.",
+                ),
+            ] {
+                assert_eq!(message(run(&args(list))), text, "{list:?}");
+            }
+        }
+        #[test]
+        fn removal_for_an_unknown_tool() {
+            assert_eq!(
+                message(run(&args(&["bogus", "--remove"]))),
+                "Unknown tool. Use claude-code or codex."
+            );
+        }
+        #[test]
+        fn a_missing_executable_asks_for_an_installation() {
+            let missing = scratch().join("remnifold-absent");
+            let text = message(run(&args(&[
+                "codex",
+                "--executable",
+                &missing.to_string_lossy(),
+            ])));
+            assert_eq!(
+                text,
+                format!(
+                    "Remnifold is not installed at {}. Run remnifold install --version <version> --apply first.",
+                    missing.display()
+                )
+            );
+        }
+        #[test]
+        fn an_unknown_tool_with_an_existing_executable() {
+            let file = scratch().join("remnifold-fixture");
+            fs::write(&file, "").unwrap();
+            assert_eq!(
+                message(run(&args(&[
+                    "bogus",
+                    "--executable",
+                    &file.to_string_lossy()
+                ]))),
+                "Unknown tool. Use claude-code or codex."
+            );
+        }
     }
 }

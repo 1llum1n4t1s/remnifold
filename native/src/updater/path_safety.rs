@@ -137,3 +137,147 @@ pub(crate) fn no_links(path: &Path, missing: bool) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::updater::test_links::directory_link;
+
+    fn fixture() -> PathBuf {
+        let root = physical_path(&std::env::temp_dir())
+            .unwrap()
+            .join(format!("remnifold-path-safety-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        root
+    }
+
+    fn finish(root: PathBuf) {
+        if std::env::var("REMNIFOLD_KEEP_TEST_STATE").as_deref() == Ok("1") {
+            eprintln!("retained path-safety fixture: {}", root.display());
+        } else {
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    mod path_equal {
+        use super::*;
+
+        #[test]
+        fn the_same_and_different_paths() {
+            let root = fixture();
+            fs::create_dir(root.join("a")).unwrap();
+            fs::create_dir(root.join("b")).unwrap();
+            assert!(path_equal(&root.join("a"), &root.join("a")));
+            assert!(!path_equal(&root.join("a"), &root.join("b")));
+            assert!(path_equal(&root.join("missing"), &root.join("missing")));
+            assert!(!path_equal(&root.join("missing"), &root.join("other")));
+            finish(root);
+        }
+
+        #[test]
+        fn an_alias_of_an_existing_directory_is_equal() {
+            let root = fixture();
+            fs::create_dir(root.join("real")).unwrap();
+            directory_link(&root.join("real"), &root.join("alias")).unwrap();
+            assert!(path_equal(&root.join("real"), &root.join("alias")));
+            finish(root);
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn windows_ignores_case_for_existing_and_missing_paths() {
+            let root = fixture();
+            fs::create_dir(root.join("Real")).unwrap();
+            assert!(path_equal(&root.join("Real"), &root.join("rEAL")));
+            assert!(path_equal(&root.join("Ä/x"), &root.join("ä/X")));
+            finish(root);
+        }
+
+        #[cfg(not(windows))]
+        #[test]
+        fn other_systems_compare_missing_paths_exactly() {
+            let root = fixture();
+            assert!(!path_equal(&root.join("Missing"), &root.join("missing")));
+            finish(root);
+        }
+    }
+
+    mod physical_path {
+        use super::*;
+
+        #[test]
+        fn an_existing_path_resolves_to_its_real_location() {
+            let root = fixture();
+            fs::create_dir(root.join("real")).unwrap();
+            directory_link(&root.join("real"), &root.join("alias")).unwrap();
+            let resolved = physical_path(&root.join("alias")).unwrap();
+            assert!(path_equal(&resolved, &root.join("real")));
+            assert_ne!(resolved, root.join("alias"));
+            finish(root);
+        }
+
+        #[test]
+        fn missing_trailing_names_are_kept_in_order_behind_the_real_prefix() {
+            let root = fixture();
+            fs::create_dir(root.join("real")).unwrap();
+            directory_link(&root.join("real"), &root.join("alias")).unwrap();
+            let resolved = physical_path(&root.join("alias/one/two")).unwrap();
+            let real = physical_path(&root.join("real")).unwrap();
+            assert_eq!(resolved, real.join("one").join("two"));
+            assert!(!root.join("real/one").exists());
+            finish(root);
+        }
+
+        #[test]
+        fn an_empty_path_has_no_existing_prefix() {
+            let error = physical_path(Path::new("")).unwrap_err();
+            assert_eq!(error.to_string(), "INVALID_WORK_ROOT");
+        }
+    }
+
+    mod no_links {
+        use super::*;
+
+        #[test]
+        fn plain_existing_directories_and_files_are_accepted() {
+            let root = fixture();
+            fs::write(root.join("file"), b"x").unwrap();
+            assert!(no_links(&root, false).is_ok());
+            assert!(no_links(&root.join("file"), false).is_ok());
+            finish(root);
+        }
+
+        #[test]
+        fn a_missing_path_is_accepted_only_when_allowed() {
+            let root = fixture();
+            let missing = root.join("not/created");
+            assert!(no_links(&missing, true).is_ok());
+            let error = no_links(&missing, false).unwrap_err();
+            let not_found = error.downcast_ref::<std::io::Error>().unwrap();
+            assert_eq!(not_found.kind(), std::io::ErrorKind::NotFound);
+            finish(root);
+        }
+
+        #[test]
+        fn a_link_as_the_path_or_as_an_ancestor_is_rejected() {
+            let root = fixture();
+            fs::create_dir(root.join("real")).unwrap();
+            fs::create_dir(root.join("real/child")).unwrap();
+            directory_link(&root.join("real"), &root.join("alias")).unwrap();
+            for path in [root.join("alias"), root.join("alias/child")] {
+                for missing in [false, true] {
+                    let error = no_links(&path, missing).unwrap_err();
+                    assert_eq!(error.to_string(), "LINK_PATH_REJECTED");
+                }
+            }
+            finish(root);
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn a_drive_prefix_without_a_root_is_invalid() {
+            let error = no_links(Path::new("C:relative"), true).unwrap_err();
+            assert_eq!(error.to_string(), "INVALID_PATH");
+        }
+    }
+}

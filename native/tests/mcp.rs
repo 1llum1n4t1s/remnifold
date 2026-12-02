@@ -43,6 +43,492 @@ impl Drop for Mcp {
     }
 }
 
+fn spawn_mcp(endpoint: &str) -> Mcp {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_remnifold"));
+    support::isolate(&mut command);
+    let mut child = command
+        .arg("mcp")
+        .env("REMNIFOLD_API_URL", endpoint)
+        .env("REMNIFOLD_API_KEY", "local-mcp-fixture-key")
+        .env(
+            "CODEX_HOME",
+            std::env::temp_dir().join("remnifold-mcp-unused-config"),
+        )
+        .env(
+            "REMNIFOLD_HOME",
+            std::env::temp_dir().join("remnifold-mcp-unused-config"),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = child.stdin.take();
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (tx, rx) = mpsc::sync_channel(16);
+    let err_tx = tx.clone();
+    thread::spawn(move || {
+        if support::read_limited(stderr).is_err() {
+            let _ = err_tx.try_send(Err("MCP stderr exceeded its limit or failed".into()));
+        }
+    });
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut total = 0;
+        loop {
+            let mut line = Vec::new();
+            match Read::by_ref(&mut reader)
+                .take(8 * 1024 * 1024 + 1)
+                .read_until(b'\n', &mut line)
+            {
+                Ok(0) => break,
+                Ok(_) if line.len() <= 8 * 1024 * 1024 => (),
+                _ => {
+                    let _ =
+                        tx.try_send(Err("MCP stdout frame exceeded its limit or failed".into()));
+                    break;
+                }
+            }
+            total += line.len();
+            if total > 16 * 1024 * 1024 {
+                let _ = tx.try_send(Err("MCP stdout exceeded its total limit".into()));
+                break;
+            }
+            if let Ok(value) = serde_json::from_slice(&line) {
+                if tx.try_send(Ok(value)).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    Mcp {
+        child,
+        input: input.map(support::QueuedStdin::new),
+        output: rx,
+    }
+}
+
+/// 接続できないエンドポイント。検証で弾かれる呼び出しはここへ到達しない。
+const UNREACHABLE: &str = "http://127.0.0.1:9";
+
+fn call(mcp: &mut Mcp, id: u64, name: &str, arguments: Value) -> Value {
+    mcp.exchange(id, "tools/call", json!({"name":name,"arguments":arguments}))["result"].clone()
+}
+
+fn error_text(result: &Value) -> &str {
+    assert_eq!(result["isError"], true, "{result}");
+    result["content"][0]["text"].as_str().unwrap()
+}
+
+const GENERIC: &str = "Remnifold request failed. Check connection settings and tool arguments.";
+
+mod call_tool_rejections {
+    use super::*;
+
+    fn rejected(name: &str, arguments: Value) -> String {
+        let mut mcp = spawn_mcp(UNREACHABLE);
+        error_text(&call(&mut mcp, 1, name, arguments)).to_owned()
+    }
+
+    fn at_most(key: &str, limit: usize) -> String {
+        format!("{key} must be a nonempty string of at most {limit} characters.")
+    }
+
+    #[test]
+    fn arguments_that_are_not_an_object() {
+        assert_eq!(
+            rejected("listSpaces", json!([])),
+            "Tool arguments must be an object."
+        );
+    }
+
+    #[test]
+    fn an_empty_container_tag() {
+        assert_eq!(
+            rejected("listSpaces", json!({"containerTag":""})),
+            at_most("containerTag", 160)
+        );
+    }
+
+    #[test]
+    fn a_container_tag_that_is_not_a_string() {
+        assert_eq!(
+            rejected("listSpaces", json!({"containerTag":7})),
+            at_most("containerTag", 160)
+        );
+    }
+
+    #[test]
+    fn a_container_tag_of_one_hundred_sixty_one_characters() {
+        assert_eq!(
+            rejected("listSpaces", json!({"containerTag":"t".repeat(161)})),
+            at_most("containerTag", 160)
+        );
+    }
+
+    #[test]
+    fn a_search_without_a_query() {
+        assert_eq!(rejected("search_memory", json!({})), at_most("query", 1000));
+    }
+
+    #[test]
+    fn a_query_of_one_thousand_and_two_utf16_units() {
+        assert_eq!(
+            rejected("search_memory", json!({"query":"😀".repeat(501)})),
+            at_most("query", 1000)
+        );
+    }
+
+    #[test]
+    fn an_empty_session_id() {
+        assert_eq!(
+            rejected("search_memory", json!({"query":"q","sessionId":" "})),
+            at_most("sessionId", 160)
+        );
+    }
+
+    #[test]
+    fn the_current_session_placeholder() {
+        assert_eq!(
+            rejected(
+                "search_memory",
+                json!({"query":"q","sessionId":" current "})
+            ),
+            "sessionId \"current\" is resolved only by the Remnifold Claude Code hook; pass the session ID."
+        );
+    }
+
+    #[test]
+    fn an_unknown_memory_action() {
+        assert_eq!(
+            rejected("add_memory", json!({"content":"c","action":"delete"})),
+            "action must be save or forget."
+        );
+    }
+
+    #[test]
+    fn a_save_without_content() {
+        assert_eq!(
+            rejected("add_memory", json!({})),
+            at_most("content", 200000)
+        );
+    }
+
+    #[test]
+    fn a_save_with_a_document_id() {
+        assert_eq!(
+            rejected("add_memory", json!({"content":"c","documentId":"d"})),
+            "documentId is valid only when action is forget."
+        );
+    }
+
+    #[test]
+    fn a_forget_without_content_or_document_id() {
+        assert_eq!(
+            rejected("add_memory", json!({"action":"forget"})),
+            "forget requires content or documentId."
+        );
+    }
+
+    #[test]
+    fn a_forget_with_a_document_id_of_sixty_five_characters() {
+        assert_eq!(
+            rejected(
+                "add_memory",
+                json!({"action":"forget","documentId":"d".repeat(65)})
+            ),
+            at_most("documentId", 64)
+        );
+    }
+
+    #[test]
+    fn a_consolidation_without_a_project_or_workspace() {
+        assert_eq!(
+            rejected("consolidate_memory", json!({})),
+            "projectId or exactly one workspace root/sourceFolder is required."
+        );
+    }
+
+    #[test]
+    fn an_empty_project_id() {
+        assert_eq!(
+            rejected("consolidate_memory", json!({"projectId":""})),
+            at_most("projectId", 160)
+        );
+    }
+
+    #[test]
+    fn a_page_of_zero() {
+        assert_eq!(
+            rejected("listMemories", json!({"page":0})),
+            "page must be a positive integer."
+        );
+    }
+
+    #[test]
+    fn a_page_that_is_not_a_number() {
+        assert_eq!(
+            rejected("listDocuments", json!({"page":"2"})),
+            "page must be a positive integer."
+        );
+    }
+
+    #[test]
+    fn a_limit_of_fifty_one_for_documents() {
+        assert_eq!(
+            rejected("listDocuments", json!({"limit":51})),
+            "limit must be an integer from 1 through 50."
+        );
+    }
+
+    #[test]
+    fn a_limit_of_zero_for_memories() {
+        assert_eq!(
+            rejected("listMemories", json!({"limit":0})),
+            "limit must be an integer from 1 through 50."
+        );
+    }
+
+    #[test]
+    fn a_limit_of_one_hundred_and_one_for_topics() {
+        assert_eq!(
+            rejected("listTopics", json!({"limit":101})),
+            "limit must be an integer from 1 through 100."
+        );
+    }
+
+    #[test]
+    fn a_topic_of_eighty_one_characters() {
+        assert_eq!(
+            rejected("listMemories", json!({"topic":"t".repeat(81)})),
+            at_most("topic", 80)
+        );
+    }
+
+    #[test]
+    fn a_document_read_without_an_id() {
+        assert_eq!(
+            rejected("getDocument", json!({})),
+            "documentId must be a nonempty string."
+        );
+    }
+
+    #[test]
+    fn a_document_read_with_a_blank_id() {
+        assert_eq!(
+            rejected("getDocument", json!({"documentId":"  "})),
+            "documentId must be a nonempty string."
+        );
+    }
+
+    #[test]
+    fn an_unknown_tool() {
+        assert_eq!(rejected("nope", json!({})), "Unknown tool");
+    }
+
+    #[test]
+    fn a_relative_source_folder() {
+        assert_eq!(
+            rejected("whoAmI", json!({"sourceFolder":"relative/path"})),
+            "sourceFolder must be an absolute existing directory path."
+        );
+    }
+
+    #[test]
+    fn a_source_folder_that_is_not_a_string() {
+        assert_eq!(
+            rejected("whoAmI", json!({"sourceFolder":3})),
+            "sourceFolder must be an absolute existing directory path."
+        );
+    }
+
+    #[test]
+    fn an_absolute_source_folder_that_does_not_exist() {
+        let missing = std::env::temp_dir().join(format!("remnifold-mcp-missing-{}", uuid::Uuid::new_v4()));
+        assert_eq!(
+            rejected("whoAmI", json!({"sourceFolder":missing.to_string_lossy()})),
+            "sourceFolder must be an absolute existing directory path."
+        );
+    }
+
+    #[test]
+    fn a_source_folder_that_is_a_file() {
+        let file = std::env::current_exe().unwrap();
+        assert_eq!(
+            rejected("whoAmI", json!({"sourceFolder":file.to_string_lossy()})),
+            "sourceFolder must be an absolute existing directory path."
+        );
+    }
+
+    #[test]
+    fn a_server_that_cannot_be_reached_is_reported_generically() {
+        assert_eq!(rejected("listSpaces", json!({})), GENERIC);
+    }
+}
+
+mod message_loop {
+    use super::*;
+
+    fn ping(mcp: &mut Mcp, id: u64) {
+        assert_eq!(mcp.exchange(id, "ping", json!({}))["result"], json!({}));
+    }
+
+    #[test]
+    fn a_line_over_one_mebibyte_is_dropped() {
+        let mut mcp = spawn_mcp(UNREACHABLE);
+        let mut line = vec![b'x'; 1024 * 1024 + 16];
+        line.push(b'\n');
+        mcp.input.as_ref().unwrap().send(line).unwrap();
+        ping(&mut mcp, 1);
+    }
+
+    #[test]
+    fn a_whitespace_only_line_is_ignored() {
+        let mut mcp = spawn_mcp(UNREACHABLE);
+        mcp.input
+            .as_ref()
+            .unwrap()
+            .send(b" \t \n\n".to_vec())
+            .unwrap();
+        ping(&mut mcp, 1);
+    }
+
+    #[test]
+    fn a_json_value_that_is_not_an_object_is_ignored() {
+        let mut mcp = spawn_mcp(UNREACHABLE);
+        mcp.input
+            .as_ref()
+            .unwrap()
+            .send(b"[1,2]\n".to_vec())
+            .unwrap();
+        mcp.input.as_ref().unwrap().send(b"7\n".to_vec()).unwrap();
+        ping(&mut mcp, 1);
+    }
+
+    #[test]
+    fn a_response_to_a_request_nobody_made_is_ignored() {
+        let mut mcp = spawn_mcp(UNREACHABLE);
+        mcp.send(json!({"jsonrpc":"2.0","id":"remnifold-99","result":{"roots":[]}}));
+        mcp.send(json!({"jsonrpc":"2.0","id":5,"result":{}}));
+        ping(&mut mcp, 1);
+    }
+
+    #[test]
+    fn a_notification_gets_no_reply() {
+        let mut mcp = spawn_mcp(UNREACHABLE);
+        mcp.send(json!({"jsonrpc":"2.0","method":"notifications/unknown"}));
+        mcp.send(json!({"jsonrpc":"2.0","method":"notifications/roots/list_changed"}));
+        ping(&mut mcp, 1);
+    }
+
+    #[test]
+    fn a_tool_call_with_null_arguments_runs_with_an_empty_object() {
+        let mut mcp = spawn_mcp(UNREACHABLE);
+        let result =
+            mcp.exchange(1, "tools/call", json!({"name":"nope","arguments":null}))["result"]
+                .clone();
+        assert_eq!(error_text(&result), "Unknown tool");
+    }
+
+    #[test]
+    fn a_tool_call_without_arguments_runs_with_an_empty_object() {
+        let mut mcp = spawn_mcp(UNREACHABLE);
+        let result = mcp.exchange(1, "tools/call", json!({"name":"nope"}))["result"].clone();
+        assert_eq!(error_text(&result), "Unknown tool");
+    }
+
+    #[test]
+    fn initialize_without_roots_support_means_no_workspace() {
+        let mut mcp = spawn_mcp(UNREACHABLE);
+        mcp.exchange(1, "initialize", json!({"capabilities":{}}));
+        let result = call(&mut mcp, 2, "consolidate_memory", json!({}));
+        assert_eq!(
+            error_text(&result),
+            "projectId or exactly one workspace root/sourceFolder is required."
+        );
+    }
+
+    #[test]
+    fn the_server_stops_when_stdin_closes() {
+        let mut mcp = spawn_mcp(UNREACHABLE);
+        ping(&mut mcp, 1);
+        mcp.input.take();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = mcp.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "server kept running");
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert!(status.success());
+    }
+}
+
+mod roots_context {
+    use super::*;
+
+    fn roots_uri(path: &std::path::Path) -> String {
+        url::Url::from_directory_path(path).unwrap().to_string()
+    }
+
+    fn resolved_source(roots: Value) -> Value {
+        let mut mcp = spawn_mcp(UNREACHABLE);
+        mcp.exchange(1, "initialize", json!({"capabilities":{"roots":{}}}));
+        mcp.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"consolidate_memory","arguments":{}}}));
+        let request = mcp.receive();
+        assert_eq!(request["method"], "roots/list");
+        mcp.send(json!({"jsonrpc":"2.0","id":request["id"],"result":{"roots":roots}}));
+        let response = mcp.receive();
+        assert_eq!(response["id"], 2);
+        response["result"].clone()
+    }
+
+    const NO_WORKSPACE: &str = "projectId or exactly one workspace root/sourceFolder is required.";
+
+    #[test]
+    fn two_different_root_folders() {
+        let here = std::env::current_dir().unwrap();
+        let parent = here.parent().unwrap().to_path_buf();
+        let result = resolved_source(json!([{"uri":roots_uri(&here)},{"uri":roots_uri(&parent)}]));
+        assert_eq!(error_text(&result), NO_WORKSPACE);
+    }
+
+    #[test]
+    fn no_root_folders() {
+        assert_eq!(error_text(&resolved_source(json!([]))), NO_WORKSPACE);
+    }
+
+    #[test]
+    fn a_root_folder_that_does_not_exist() {
+        let missing = std::env::temp_dir().join(format!("remnifold-mcp-missing-{}", uuid::Uuid::new_v4()));
+        let result = resolved_source(json!([{"uri":roots_uri(&missing)}]));
+        assert_eq!(error_text(&result), NO_WORKSPACE);
+    }
+
+    #[test]
+    fn the_folder_the_program_is_installed_in_is_not_a_workspace() {
+        let install = std::path::PathBuf::from(env!("CARGO_BIN_EXE_remnifold"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let result = resolved_source(json!([{"uri":roots_uri(&install)}]));
+        assert_eq!(error_text(&result), NO_WORKSPACE);
+    }
+
+    #[test]
+    fn one_folder_listed_twice_is_one_workspace() {
+        let here = std::env::current_dir().unwrap();
+        let uri = roots_uri(&here);
+        let result = resolved_source(json!([{"uri":uri},{"uri":uri},{"name":"no uri"}]));
+        // 1 つに決まったので、プロジェクト ID を得て API（到達不能）まで進む。
+        assert_eq!(error_text(&result), GENERIC);
+    }
+}
+
 #[test]
 fn real_mcp_transport_preserves_protocol_storage_and_roots() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -108,69 +594,7 @@ fn real_mcp_transport_preserves_protocol_storage_and_roots() {
             write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{encoded}",encoded.len()).unwrap();
         }
     });
-    let mut command = Command::new(env!("CARGO_BIN_EXE_remnifold"));
-    support::isolate(&mut command);
-    let mut child = command
-        .arg("mcp")
-        .env("REMNIFOLD_API_URL", endpoint)
-        .env("REMNIFOLD_API_KEY", "local-mcp-fixture-key")
-        .env(
-            "CODEX_HOME",
-            std::env::temp_dir().join("remnifold-mcp-unused-config"),
-        )
-        .env(
-            "REMNIFOLD_HOME",
-            std::env::temp_dir().join("remnifold-mcp-unused-config"),
-        )
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let input = child.stdin.take();
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-    let (tx, rx) = mpsc::sync_channel(16);
-    let err_tx = tx.clone();
-    thread::spawn(move || {
-        if support::read_limited(stderr).is_err() {
-            let _ = err_tx.try_send(Err("MCP stderr exceeded its limit or failed".into()));
-        }
-    });
-    thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        let mut total = 0;
-        loop {
-            let mut line = Vec::new();
-            match Read::by_ref(&mut reader)
-                .take(8 * 1024 * 1024 + 1)
-                .read_until(b'\n', &mut line)
-            {
-                Ok(0) => break,
-                Ok(_) if line.len() <= 8 * 1024 * 1024 => (),
-                _ => {
-                    let _ =
-                        tx.try_send(Err("MCP stdout frame exceeded its limit or failed".into()));
-                    break;
-                }
-            }
-            total += line.len();
-            if total > 16 * 1024 * 1024 {
-                let _ = tx.try_send(Err("MCP stdout exceeded its total limit".into()));
-                break;
-            }
-            if let Ok(value) = serde_json::from_slice(&line) {
-                if tx.try_send(Ok(value)).is_err() {
-                    break;
-                }
-            }
-        }
-    });
-    let mut mcp = Mcp {
-        child,
-        input: input.map(support::QueuedStdin::new),
-        output: rx,
-    };
+    let mut mcp = spawn_mcp(&endpoint);
     let initialize = mcp.exchange(
         1,
         "initialize",

@@ -41,17 +41,21 @@ pub fn run(argv: &[String]) -> Result<()> {
         }
         Err(error) => {
             let text = error.to_string();
-            let code = if text
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-            {
-                text.as_str()
-            } else {
-                "INSTALL_FAILED"
-            };
-            println!("{}", json!({"status":"blocked","code":code}));
+            println!("{}", json!({"status":"blocked","code":blocked_code(&text)}));
             bail!("INSTALL_FAILED")
         }
+    }
+}
+
+/// 失敗の文言が固定の失敗コード（大文字・数字・下線だけ）のときだけそのまま出し、他は伏せて一般化する。
+fn blocked_code(text: &str) -> &str {
+    if text
+        .bytes()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    {
+        text
+    } else {
+        "INSTALL_FAILED"
     }
 }
 
@@ -409,6 +413,119 @@ mod tests {
         assert!(parse(&["--version", "latest"]).is_err());
         assert!(parse(&["--apply"]).is_err());
         assert!(parse(&["--version", "1.0.24", "--unknown"]).is_err());
+    }
+
+    mod argument_parsing {
+        use super::*;
+
+        fn parse(items: &[&str]) -> Result<Args> {
+            arguments(&items.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        }
+
+        fn code(items: &[&str]) -> String {
+            parse(items).err().unwrap().to_string()
+        }
+
+        #[test]
+        fn every_value_flag_and_mode_flag_is_read() {
+            let args = parse(&[
+                "--verify-only",
+                "--config",
+                "c.json",
+                "--version",
+                "1.2.3-rc.1+build",
+                "--work-root",
+                "w",
+            ])
+            .unwrap();
+            assert_eq!(args.version, "1.2.3-rc.1+build");
+            assert_eq!(args.work.as_deref(), Some("w"));
+            assert_eq!(args.config.as_deref(), Some("c.json"));
+            assert_eq!(args.mode, "verify");
+            let check = parse(&["--check-published", "--version", "1.0.0"]).unwrap();
+            assert_eq!(
+                (check.mode, check.work, check.config),
+                ("check", None, None)
+            );
+        }
+
+        #[test]
+        fn a_value_flag_needs_a_value_that_is_not_another_flag() {
+            for items in [
+                vec!["--version"],
+                vec!["--version", "--apply"],
+                vec!["--version", "1.0.0", "--work-root"],
+                vec!["--version", "1.0.0", "--config", "-x"],
+            ] {
+                assert_eq!(code(&items), "INVALID_ARGUMENTS", "{items:?}");
+            }
+        }
+
+        #[test]
+        fn repeating_a_value_flag_or_a_mode_flag_is_rejected() {
+            for items in [
+                vec!["--version", "1.0.0", "--version", "1.0.1"],
+                vec!["--version", "1.0.0", "--work-root", "a", "--work-root", "b"],
+                vec!["--version", "1.0.0", "--config", "a", "--config", "b"],
+                vec!["--version", "1.0.0", "--apply", "--apply"],
+                vec!["--version", "1.0.0", "--check-published", "--verify-only"],
+            ] {
+                assert_eq!(code(&items), "INVALID_ARGUMENTS", "{items:?}");
+            }
+        }
+
+        #[test]
+        fn a_missing_or_malformed_version_reports_the_version_code() {
+            assert_eq!(code(&["--apply"]), "INVALID_VERSION");
+            assert_eq!(code(&["--version", "01.0.0"]), "INVALID_VERSION");
+        }
+    }
+
+    mod blocked_code {
+        use super::*;
+
+        #[test]
+        fn a_fixed_failure_code_is_reported_as_is() {
+            assert_eq!(
+                blocked_code("PACKAGE_HASH_MISMATCH"),
+                "PACKAGE_HASH_MISMATCH"
+            );
+            assert_eq!(blocked_code("HTTP_404"), "HTTP_404");
+        }
+
+        #[test]
+        fn free_text_is_replaced_by_the_generic_code() {
+            for text in [
+                "failed: C:\\Users\\a\\file",
+                "Not Found",
+                "lower_case",
+                "CODE ",
+            ] {
+                assert_eq!(blocked_code(text), "INSTALL_FAILED", "{text}");
+            }
+        }
+    }
+
+    mod run {
+        use super::*;
+
+        fn args(items: &[&str]) -> Vec<String> {
+            items.iter().map(|s| s.to_string()).collect()
+        }
+
+        #[test]
+        fn help_succeeds_without_installing() {
+            assert!(run(&args(&["--help"])).is_ok());
+            assert!(run(&args(&["-h"])).is_ok());
+        }
+
+        #[test]
+        fn invalid_arguments_stop_before_any_work_and_fail_with_the_install_code() {
+            for items in [vec!["--unknown"], vec!["--version", "latest"], vec![]] {
+                let error = run(&args(&items)).unwrap_err();
+                assert_eq!(error.to_string(), "INSTALL_FAILED", "{items:?}");
+            }
+        }
     }
 
     #[test]

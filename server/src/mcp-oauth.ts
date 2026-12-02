@@ -1,3 +1,5 @@
+import { base64, bearerToken, csrfCookie, escapeHtml, isTokenShape, isVerifierShape, parseRegistration, registrationIdentity, validAuthorizeParams } from "./mcp-oauth-rules.ts";
+
 // OAuth credentials are separate from the memory database's document identities.
 const ACCESS_SECONDS = 3600;
 const REFRESH_SECONDS = 30 * 86400;
@@ -12,11 +14,6 @@ type Client = { id: string; name: string; redirects: string };
 type Grant = { client_id: string; resource: string; scope: string; key_fingerprint: string; family: string; expires_at: number; consumed: string | null; revoked: number };
 type Code = Omit<Grant, "family" | "revoked"> & { redirect_uri: string; challenge: string };
 
-function base64(bytes: Uint8Array): string {
-  let value = "";
-  for (const byte of bytes) value += String.fromCharCode(byte);
-  return btoa(value).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
 function random(): string { return base64(crypto.getRandomValues(new Uint8Array(32))); }
 async function hash(value: string): Promise<string> { return base64(new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(value)))); }
 async function fingerprint(env: Env): Promise<string> { return hash(`remnifold-oauth-key\0${env.MEMORY_API_KEY}`); }
@@ -35,7 +32,6 @@ function headers(): Record<string, string> { return { "cache-control": "no-store
 function json(value: unknown, status = 200): Response { return new Response(JSON.stringify(value), { status, headers: { ...headers(), "content-type": "application/json" } }); }
 function error(code: string, status = 400): Response { return json({ error: code }, status); }
 function resource(url: URL): string { return `${url.origin}/mcp`; }
-function escapeHtml(value: string): string { return value.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!); }
 function html(body: string, status = 200, cookie?: string, headContent = ""): Response {
   // フォーム POST の Origin を維持し、外部へのリファラー送信は抑止する。
   const h = new Headers({ ...headers(), "referrer-policy": "same-origin", "content-type": "text/html; charset=utf-8", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'" });
@@ -64,28 +60,13 @@ async function form(request: Request): Promise<URLSearchParams | null> {
   const params = new URLSearchParams(data);
   return validParams(params) ? params : null;
 }
-function validRedirect(input: string): boolean {
-  if (input.length > 2048 || !input || input.includes("*")) return false;
-  try {
-    const u = new URL(input);
-    if (u.username || u.password || u.hash || u.href !== input) return false;
-    const host = u.hostname.toLowerCase();
-    if (!/^(?:[a-z0-9.-]+|\[[a-f0-9:]+\])$/.test(host)) return false;
-    const loopback = host === "localhost" || host === "127.0.0.1" || host === "[::1]";
-    if (u.protocol === "http:") return loopback;
-    if (u.protocol !== "https:") return false;
-    // Refuse IP literals and local hostnames other than the explicit loopbacks.
-    return loopback || (!host.includes(":") && !/^\d+(?:\.\d+)*$/.test(host) && host.includes(".") && !host.endsWith(".local") && !host.endsWith(".localhost") && !host.endsWith(".internal"));
-  } catch { return false; }
-}
 async function client(env: Env, id: string): Promise<Client | null> {
   if (!id || id.length > 128) return null;
   return env.DB.prepare("SELECT id, name, redirects FROM mcp_oauth_clients WHERE id = ? AND (authorized_at IS NOT NULL OR created_at > ?)").bind(id, now() - PENDING_CLIENT_SECONDS).first<Client>();
 }
 function redirectAllowed(c: Client, uri: string): boolean { return (JSON.parse(c.redirects) as string[]).includes(uri); }
-function bearer(request: Request): string { return /^Bearer ([A-Za-z0-9_-]{43})$/i.exec(request.headers.get("authorization") ?? "")?.[1] ?? ""; }
 export async function authorizeMcp(request: Request, env: Env): Promise<boolean> {
-  const token = bearer(request); if (!token || !env.MEMORY_API_KEY?.trim() || new URL(request.url).pathname !== "/mcp") return false;
+  const token = bearerToken(request.headers.get("authorization")); if (!token || !env.MEMORY_API_KEY?.trim() || new URL(request.url).pathname !== "/mcp") return false;
   try {
     const row = await env.DB.prepare("SELECT * FROM mcp_oauth_tokens WHERE hash = ? AND kind = 'access'").bind(await hash(token)).first<Grant>();
     return !!row && !row.revoked && row.expires_at > now() && row.resource === resource(new URL(request.url)) && equal(row.key_fingerprint, await fingerprint(env));
@@ -107,20 +88,14 @@ async function cleanup(env: Env): Promise<void> {
 async function register(request: Request, env: Env): Promise<Response> {
   if (!request.headers.get("content-type")?.toLowerCase().startsWith("application/json")) return error("invalid_client_metadata");
   const text = await body(request); if (text === null) return error("invalid_client_metadata");
-  let value: Record<string, unknown>; try { value = JSON.parse(text) as Record<string, unknown>; if (!value || Array.isArray(value) || typeof value !== "object") throw Error(); } catch { return error("invalid_client_metadata"); }
-  const uris = value.redirect_uris;
-  if (!Array.isArray(uris) || uris.length < 1 || uris.length > 10 || !uris.every(x => typeof x === "string" && validRedirect(x)) || new Set(uris).size !== uris.length || (value.token_endpoint_auth_method !== undefined && value.token_endpoint_auth_method !== "none") || (value.client_name !== undefined && (typeof value.client_name !== "string" || value.client_name.length > 200))) return error("invalid_client_metadata");
-  if (value.grant_types !== undefined && (!Array.isArray(value.grant_types) || !value.grant_types.every(x => x === "authorization_code" || x === "refresh_token"))) return error("invalid_client_metadata");
-  if (value.response_types !== undefined && (!Array.isArray(value.response_types) || !value.response_types.every(x => x === "code"))) return error("invalid_client_metadata");
-  // Cloudflare supplies this header; never persist the address itself. Missing or
-  // malformed addresses share one fallback bucket rather than bypassing limits.
-  const address = request.headers.get("cf-connecting-ip") ?? "";
-  const identity = address && address.length <= 64 && /^[0-9a-fA-F:.]+$/.test(address) ? address.toLowerCase() : "unknown";
+  const registration = parseRegistration(text); if (!registration) return error("invalid_client_metadata");
+  const uris = registration.redirectUris;
+  const identity = registrationIdentity(request.headers.get("cf-connecting-ip") ?? "");
   const bucket = await hash(`${new URL(request.url).origin}\0${identity}`);
   const window = Math.floor(now() / REGISTRATION_WINDOW_SECONDS) * REGISTRATION_WINDOW_SECONDS;
   const limit = await env.DB.prepare("INSERT INTO mcp_oauth_registration_limits (bucket, window_start, registrations) VALUES (?, ?, 1) ON CONFLICT(bucket, window_start) DO UPDATE SET registrations = registrations + 1 WHERE registrations < ?").bind(bucket, window, REGISTRATIONS_PER_WINDOW).run();
   if (!limit.meta.changes) return new Response(JSON.stringify({ error: "temporarily_unavailable" }), { status: 429, headers: { ...headers(), "content-type": "application/json", "retry-after": String(window + REGISTRATION_WINDOW_SECONDS - now()) } });
-  const id = random(), name = typeof value.client_name === "string" && value.client_name.trim() ? value.client_name.trim() : "OAuth client";
+  const id = random(), name = registration.name;
   const result = await env.DB.prepare("INSERT INTO mcp_oauth_clients (id, name, redirects, created_at) SELECT ?, ?, ?, ? WHERE (SELECT count(*) FROM mcp_oauth_clients WHERE authorized_at IS NULL) < 1000").bind(id, name, JSON.stringify(uris), now()).run();
   if (!result.meta.changes) return error("temporarily_unavailable", 503);
   return json({ client_id: id, client_id_issued_at: now(), client_name: name, redirect_uris: uris, token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"], response_types: ["code"] }, 201);
@@ -129,7 +104,7 @@ async function authorizeGet(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url), p = url.searchParams;
   if (!validParams(p)) return error("invalid_request");
   const c = await client(env, p.get("client_id") ?? ""), redirect = p.get("redirect_uri") ?? "", challenge = p.get("code_challenge") ?? "";
-  if (!c || !redirectAllowed(c, redirect) || p.get("response_type") !== "code" || p.get("code_challenge_method") !== "S256" || !/^[A-Za-z0-9_-]{43}$/.test(challenge) || (p.has("resource") && p.get("resource") !== resource(url)) || (p.has("scope") && p.get("scope") !== "memory")) return error("invalid_request");
+  if (!c || !redirectAllowed(c, redirect) || !validAuthorizeParams(p, resource(url))) return error("invalid_request");
   const nonce = random();
   const payload = base64(encoder.encode(JSON.stringify({ client: c.id, redirect, challenge, state: p.get("state"), nonce, exp: now() + CODE_SECONDS, resource: resource(url) })));
   const session = `${payload}.${await signature(env.MEMORY_API_KEY, payload)}`;
@@ -143,7 +118,7 @@ async function authorizePost(request: Request, env: Env): Promise<Response> {
   if (!p || parts.length !== 2 || !parts[0] || !parts[1] || !equal(parts[1], await signature(env.MEMORY_API_KEY, parts[0]))) return error("invalid_request");
   let data: { client: string; redirect: string; challenge: string; state: string | null; nonce: string; exp: number; resource: string };
   try { data = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(parts[0].replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0)))); } catch { return error("invalid_request"); }
-  const cookie = /(?:^|;\s*)mcp_oauth_csrf=([^;]*)/.exec(request.headers.get("cookie") ?? "")?.[1] ?? "";
+  const cookie = csrfCookie(request.headers.get("cookie") ?? "");
   const c = await client(env, data.client);
   if (!c || !redirectAllowed(c, data.redirect) || data.exp < now() || data.resource !== `${origin}/mcp` || !cookie || !equal(cookie, data.nonce)) return error("invalid_request");
   const result = new URL(data.redirect);
@@ -185,13 +160,13 @@ async function token(request: Request, env: Env): Promise<Response> {
   const key = await fingerprint(env);
   if (p.get("grant_type") === "authorization_code") {
     const code = p.get("code") ?? "", verifier = p.get("code_verifier") ?? "", redirect = p.get("redirect_uri") ?? "";
-    if (!/^[A-Za-z0-9_-]{43}$/.test(code) || !/^[A-Za-z0-9._~-]{43,128}$/.test(verifier)) return error("invalid_grant");
+    if (!isTokenShape(code) || !isVerifierShape(verifier)) return error("invalid_grant");
     const digest = await hash(code), row = await env.DB.prepare("SELECT * FROM mcp_oauth_codes WHERE hash = ?").bind(digest).first<Code>();
     if (!row || row.client_id !== c.id || row.redirect_uri !== redirect || row.resource !== expected || row.expires_at <= now() || !equal(row.key_fingerprint, key) || !equal(row.challenge, await hash(verifier))) return error("invalid_grant");
     return issue(env, row, random(), random(), "code", digest);
   }
   if (p.get("grant_type") === "refresh_token") {
-    const value = p.get("refresh_token") ?? ""; if (!/^[A-Za-z0-9_-]{43}$/.test(value)) return error("invalid_grant");
+    const value = p.get("refresh_token") ?? ""; if (!isTokenShape(value)) return error("invalid_grant");
     const digest = await hash(value), row = await env.DB.prepare("SELECT * FROM mcp_oauth_tokens WHERE hash = ? AND kind = 'refresh'").bind(digest).first<Grant>();
     if (!row || row.client_id !== c.id || row.resource !== expected || row.expires_at <= now() || !equal(row.key_fingerprint, key)) return error("invalid_grant");
     if (row.consumed || row.revoked) { await env.DB.prepare("UPDATE mcp_oauth_tokens SET revoked = 1 WHERE family = ?").bind(row.family).run(); return error("invalid_grant"); }
@@ -203,7 +178,7 @@ async function revoke(request: Request, env: Env): Promise<Response> {
   const p = await form(request); if (!p) return error("invalid_request");
   const c = await client(env, p.get("client_id") ?? ""); if (!c) return error("invalid_client", 401);
   const value = p.get("token") ?? "";
-  if (/^[A-Za-z0-9_-]{43}$/.test(value)) {
+  if (isTokenShape(value)) {
     const row = await env.DB.prepare("SELECT family FROM mcp_oauth_tokens WHERE hash = ? AND client_id = ?").bind(await hash(value), c.id).first<{ family: string }>();
     if (row) await env.DB.prepare("UPDATE mcp_oauth_tokens SET revoked = 1 WHERE family = ?").bind(row.family).run();
   }

@@ -46,64 +46,110 @@ fn run() -> Result<()> {
         .to_path_buf();
     let mut args = std::env::args().skip(1);
     let command = args.next().unwrap_or_else(|| "help".into());
-    if command == "r2-stage" {
-        return r2::stage(&args.collect::<Vec<_>>());
+    if let Some(result) = early_command(&command, &mut args, &repo) {
+        return result;
     }
-    if command == "r2-publish" {
-        return r2::publish(&args.collect::<Vec<_>>());
-    }
-    if command == "r2-smoke" {
-        return r2::smoke(&args.collect::<Vec<_>>());
-    }
-    if command == "ci-release-branch" {
-        if args.next().is_some() {
-            bail!("ci-release-branch does not accept arguments");
-        }
-        return ci::release_branch(&repo);
-    }
-    if command == "ci-release-tag" {
-        if args.next().is_some() {
-            bail!("ci-release-tag does not accept arguments");
-        }
-        return ci::release_tag(&repo);
-    }
-    if matches!(command.as_str(), "help" | "--help" | "-h") {
-        println!(
-            "cargo xtask <prepare|type-check|native-test|server-test|client-test|updater-test|bootstrap-test|package|verify|check>\n\nOptions: --tool-root <absolute-cache> --work-root <absolute-output>\nPackage: --target <Rust target> --binary <executable> --output <archive>\nSource: --source-mode commit|checkout (package/verify default: commit)\nVerify/update tests: --archive <archive> [--previous-archive <old-native-package>]"
+    ensure_known_command(&command)?;
+    let options = parse_options(&mut args)?;
+    let target = options
+        .get("--target")
+        .map(String::as_str)
+        .unwrap_or(host_target());
+    package::executable(target)?;
+    anyhow::ensure!(
+        package::TARGETS.contains(&target),
+        "Unsupported current target"
+    );
+    let source_mode = source_mode(&options)?;
+    let (root, work) = validation_roots(&options, &repo)?;
+    prepare_work(&repo, &command, &work)?;
+    let binary = options
+        .get("--binary")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| binary_path(&repo, false, None));
+    if command == "bootstrap-test" {
+        return updater_e2e::bootstrap_tests(
+            &repo,
+            &work,
+            &binary,
+            &required_path(&options, "--archive")?,
         );
-        return Ok(());
     }
-    if ![
-        "prepare",
-        "type-check",
-        "native-test",
-        "server-test",
-        "client-test",
-        "updater-test",
-        "bootstrap-test",
-        "package",
-        "verify",
-        "check",
-    ]
-    .contains(&command.as_str())
-    {
+    let configured = tools::prepare(&root)?;
+    Job {
+        repo: &repo,
+        configured: &configured,
+        work: &work,
+        options: &options,
+        binary: &binary,
+        target,
+        source_mode,
+    }
+    .dispatch(&command)
+}
+
+const HELP: &str = "cargo xtask <prepare|type-check|native-test|server-test|client-test|updater-test|bootstrap-test|package|verify|check>\n\nOptions: --tool-root <absolute-cache> --work-root <absolute-output>\nPackage: --target <Rust target> --binary <executable> --output <archive>\nSource: --source-mode commit|checkout (package/verify default: commit)\nVerify/update tests: --archive <archive> [--previous-archive <old-native-package>]";
+const COMMANDS: [&str; 10] = [
+    "prepare",
+    "type-check",
+    "native-test",
+    "server-test",
+    "client-test",
+    "updater-test",
+    "bootstrap-test",
+    "package",
+    "verify",
+    "check",
+];
+const OPTIONS: [&str; 9] = [
+    "--tool-root",
+    "--work-root",
+    "--target",
+    "--binary",
+    "--output",
+    "--archive",
+    "--source-commit",
+    "--source-mode",
+    "--previous-archive",
+];
+
+/// 設定の解決より前に処理するコマンド（公開・CI の検査・ヘルプ）。該当しなければ None。
+fn early_command(
+    command: &str,
+    args: &mut impl Iterator<Item = String>,
+    repo: &Path,
+) -> Option<Result<()>> {
+    match command {
+        "r2-stage" => Some(r2::stage(&args.collect::<Vec<_>>())),
+        "r2-publish" => Some(r2::publish(&args.collect::<Vec<_>>())),
+        "r2-smoke" => Some(r2::smoke(&args.collect::<Vec<_>>())),
+        "ci-release-branch" => {
+            Some(no_arguments(args, command).and_then(|()| ci::release_branch(repo)))
+        }
+        "ci-release-tag" => Some(no_arguments(args, command).and_then(|()| ci::release_tag(repo))),
+        "help" | "--help" | "-h" => {
+            println!("{HELP}");
+            Some(Ok(()))
+        }
+        _ => None,
+    }
+}
+fn no_arguments(args: &mut impl Iterator<Item = String>, command: &str) -> Result<()> {
+    if args.next().is_some() {
+        bail!("{command} does not accept arguments");
+    }
+    Ok(())
+}
+fn ensure_known_command(command: &str) -> Result<()> {
+    if !COMMANDS.contains(&command) {
         bail!("Unknown command: {command}");
     }
+    Ok(())
+}
+fn parse_options(args: &mut impl Iterator<Item = String>) -> Result<BTreeMap<String, String>> {
     let mut options = BTreeMap::new();
     while let Some(option) = args.next() {
-        if ![
-            "--tool-root",
-            "--work-root",
-            "--target",
-            "--binary",
-            "--output",
-            "--archive",
-            "--source-commit",
-            "--source-mode",
-            "--previous-archive",
-        ]
-        .contains(&option.as_str())
-        {
+        if !OPTIONS.contains(&option.as_str()) {
             bail!("Unknown option: {option}");
         }
         let value = args
@@ -114,22 +160,20 @@ fn run() -> Result<()> {
             bail!("Duplicate option: {option}");
         }
     }
-    let target = options
-        .get("--target")
-        .map(String::as_str)
-        .unwrap_or(host_target());
-    package::executable(target)?;
-    anyhow::ensure!(
-        package::TARGETS.contains(&target),
-        "Unsupported current target"
-    );
-    let source_mode = options
+    Ok(options)
+}
+fn source_mode(options: &BTreeMap<String, String>) -> Result<&str> {
+    let mode = options
         .get("--source-mode")
         .map(String::as_str)
         .unwrap_or("commit");
-    if !matches!(source_mode, "commit" | "checkout") {
+    if !matches!(mode, "commit" | "checkout") {
         bail!("Source mode must be commit or checkout");
     }
+    Ok(mode)
+}
+/// ツールのキャッシュと検証出力のルートを決め、絶対パスで安全なことを確かめる。
+fn validation_roots(options: &BTreeMap<String, String>, repo: &Path) -> Result<(PathBuf, PathBuf)> {
     let root = options
         .get("--tool-root")
         .map(PathBuf::from)
@@ -146,118 +190,134 @@ fn run() -> Result<()> {
     }
     package::safe_path(&root)?;
     package::safe_path(&work)?;
-    if matches!(
-        command.as_str(),
-        "check" | "updater-test" | "bootstrap-test"
-    ) {
-        updater_e2e::validate_work_root(&repo, &work)?;
-        updater_e2e::create_private_fixture_dir(&work, true)?;
+    Ok((root, work))
+}
+fn prepare_work(repo: &Path, command: &str, work: &Path) -> Result<()> {
+    if matches!(command, "check" | "updater-test" | "bootstrap-test") {
+        updater_e2e::validate_work_root(repo, work)?;
+        updater_e2e::create_private_fixture_dir(work, true)?;
     } else {
-        fs::create_dir_all(&work)?;
-    }
-    let binary = options
-        .get("--binary")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| binary_path(&repo, false, None));
-    if command == "bootstrap-test" {
-        return updater_e2e::bootstrap_tests(
-            &repo,
-            &work,
-            &binary,
-            &required_path(&options, "--archive")?,
-        );
-    }
-    let configured = tools::prepare(&root)?;
-    match command.as_str() {
-        "prepare" => {
-            println!("esbuild: {}", configured.esbuild.display());
-            println!("TypeScript: {}", configured.tsc.display());
-            println!("workerd: {}", configured.workerd.display());
-        }
-        "type-check" => tools::check_types(&configured, &repo, &work)?,
-        "native-test" => native_tests(&repo, &configured, &work)?,
-        "server-test" => server_tests::run(&repo, &configured, &work)?,
-        "client-test" => {
-            if !options.contains_key("--binary") {
-                build_native(&repo, &configured, None, false)?;
-            }
-            client_e2e::run(&repo, &configured, &work, &binary)?;
-        }
-        "updater-test" => {
-            let archive = required_path(&options, "--archive")?;
-            let previous = options.get("--previous-archive").map(PathBuf::from);
-            updater_e2e::run(
-                &repo,
-                &configured,
-                &work,
-                &binary,
-                &archive,
-                previous.as_deref(),
-            )?;
-        }
-        "package" => {
-            let commit = source_commit(&repo, &options)?;
-            if source_mode == "commit" {
-                source::verify_checkout(&repo, &commit)?;
-            }
-            let binary = match options.get("--binary") {
-                Some(path) => PathBuf::from(path),
-                None => {
-                    build_native(&repo, &configured, Some(target), true)?;
-                    binary_path(&repo, true, Some(target))
-                }
-            };
-            let output = options
-                .get("--output")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| repo.join("dist").join(format!("remnifold-{target}.tar.gz")));
-            let archive = package::build(&repo, target, &binary, &output, &commit)?;
-            verify_source(&repo, &archive, &commit, source_mode)?;
-            println!("{}", archive.display());
-        }
-        "verify" => {
-            let archive = required_path(&options, "--archive")?;
-            let commit = source_commit(&repo, &options)?;
-            package::verify(&repo, target, &binary, &archive, &commit)?;
-            verify_source(&repo, &archive, &commit, source_mode)?;
-        }
-        "check" => {
-            tools::check_types(&configured, &repo, &work)?;
-            native_tests(&repo, &configured, &work)?;
-            server_tests::run(&repo, &configured, &work.join("server"))?;
-            build_native(&repo, &configured, None, false)?;
-            let native = options
-                .get("--binary")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| binary_path(&repo, false, None));
-            client_e2e::run(&repo, &configured, &work.join("client"), &native)?;
-            let output = work
-                .join(format!("package-{}", uuid::Uuid::new_v4()))
-                .join(format!("remnifold-{target}.tar.gz"));
-            let commit = source_commit(&repo, &options)?;
-            let archive = package::build(&repo, target, &native, &output, &commit)?;
-            let previous = options.get("--previous-archive").map(PathBuf::from);
-            updater_e2e::run(
-                &repo,
-                &configured,
-                &work.join("updater"),
-                &native,
-                &archive,
-                previous.as_deref(),
-            )?;
-            run_command(
-                Command::new("git")
-                    .args(["diff", "--check"])
-                    .current_dir(&repo),
-                "diff check",
-            )?;
-            println!(
-                "Local Node-free validation passed; the test archive is verified against this checkout, without release commit verification"
-            );
-        }
-        _ => bail!("Unknown command: {command}"),
+        fs::create_dir_all(work)?;
     }
     Ok(())
+}
+
+/// ツールの準備後に実行するコマンドが共有する入力。
+struct Job<'a> {
+    repo: &'a Path,
+    configured: &'a tools::Toolchain,
+    work: &'a Path,
+    options: &'a BTreeMap<String, String>,
+    binary: &'a Path,
+    target: &'a str,
+    source_mode: &'a str,
+}
+impl Job<'_> {
+    fn dispatch(&self, command: &str) -> Result<()> {
+        let (repo, configured, work) = (self.repo, self.configured, self.work);
+        match command {
+            "prepare" => {
+                self.print_tools();
+                Ok(())
+            }
+            "type-check" => tools::check_types(configured, repo, work),
+            "native-test" => native_tests(repo, configured, work),
+            "server-test" => server_tests::run(repo, configured, work),
+            "client-test" => self.client_test(),
+            "updater-test" => self.updater_test(),
+            "package" => self.package(),
+            "verify" => self.verify(),
+            "check" => self.check(),
+            _ => bail!("Unknown command: {command}"),
+        }
+    }
+    fn print_tools(&self) {
+        println!("esbuild: {}", self.configured.esbuild.display());
+        println!("TypeScript: {}", self.configured.tsc.display());
+        println!("workerd: {}", self.configured.workerd.display());
+    }
+    fn previous_archive(&self) -> Option<PathBuf> {
+        self.options.get("--previous-archive").map(PathBuf::from)
+    }
+    fn client_test(&self) -> Result<()> {
+        if !self.options.contains_key("--binary") {
+            build_native(self.repo, self.configured, None, false)?;
+        }
+        client_e2e::run(self.repo, self.configured, self.work, self.binary)
+    }
+    fn updater_test(&self) -> Result<()> {
+        let archive = required_path(self.options, "--archive")?;
+        updater_e2e::run(
+            self.repo,
+            self.configured,
+            self.work,
+            self.binary,
+            &archive,
+            self.previous_archive().as_deref(),
+        )
+    }
+    fn package(&self) -> Result<()> {
+        let (repo, target) = (self.repo, self.target);
+        let commit = source_commit(repo, self.options)?;
+        if self.source_mode == "commit" {
+            source::verify_checkout(repo, &commit)?;
+        }
+        let binary = match self.options.get("--binary") {
+            Some(path) => PathBuf::from(path),
+            None => {
+                build_native(repo, self.configured, Some(target), true)?;
+                binary_path(repo, true, Some(target))
+            }
+        };
+        let output = self
+            .options
+            .get("--output")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| repo.join("dist").join(format!("remnifold-{target}.tar.gz")));
+        let archive = package::build(repo, target, &binary, &output, &commit)?;
+        verify_source(repo, &archive, &commit, self.source_mode)?;
+        println!("{}", archive.display());
+        Ok(())
+    }
+    fn verify(&self) -> Result<()> {
+        let archive = required_path(self.options, "--archive")?;
+        let commit = source_commit(self.repo, self.options)?;
+        package::verify(self.repo, self.target, self.binary, &archive, &commit)?;
+        verify_source(self.repo, &archive, &commit, self.source_mode)
+    }
+    fn check(&self) -> Result<()> {
+        let (repo, configured, work, target) = (self.repo, self.configured, self.work, self.target);
+        tools::check_types(configured, repo, work)?;
+        native_tests(repo, configured, work)?;
+        server_tests::run(repo, configured, &work.join("server"))?;
+        build_native(repo, configured, None, false)?;
+        // `--binary` の指定がなければ build_native が作る既定の実行ファイル（self.binary と同じ解決）。
+        let native = self.binary;
+        client_e2e::run(repo, configured, &work.join("client"), native)?;
+        let output = work
+            .join(format!("package-{}", uuid::Uuid::new_v4()))
+            .join(format!("remnifold-{target}.tar.gz"));
+        let commit = source_commit(repo, self.options)?;
+        let archive = package::build(repo, target, native, &output, &commit)?;
+        updater_e2e::run(
+            repo,
+            configured,
+            &work.join("updater"),
+            native,
+            &archive,
+            self.previous_archive().as_deref(),
+        )?;
+        run_command(
+            Command::new("git")
+                .args(["diff", "--check"])
+                .current_dir(repo),
+            "diff check",
+        )?;
+        println!(
+            "Local Node-free validation passed; the test archive is verified against this checkout, without release commit verification"
+        );
+        Ok(())
+    }
 }
 
 fn verify_source(repo: &Path, archive: &Path, commit: &str, mode: &str) -> Result<()> {
@@ -291,13 +351,18 @@ fn host_target() -> &'static str {
         "x86_64-unknown-linux-gnu"
     }
 }
-fn binary_path(repo: &Path, release: bool, target: Option<&str>) -> PathBuf {
-    let mut root = std::env::var_os("CARGO_TARGET_DIR")
+fn cargo_target_dir(repo: &Path) -> PathBuf {
+    let root = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| repo.join("target"));
-    if !root.is_absolute() {
-        root = repo.join(root);
+    if root.is_absolute() {
+        root
+    } else {
+        repo.join(root)
     }
+}
+fn binary_path(repo: &Path, release: bool, target: Option<&str>) -> PathBuf {
+    let mut root = cargo_target_dir(repo);
     if let Some(target) = target {
         root.push(target);
     }

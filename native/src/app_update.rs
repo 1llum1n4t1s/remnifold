@@ -602,7 +602,7 @@ fn foreign_clients(
 /// 端末が対話的で接続が未設定なら、そのまま `setup` を始める。
 pub fn welcome(first_run: bool) -> Result<()> {
     use crate::locale::tr;
-    use std::io::{BufRead, IsTerminal};
+    use std::io::IsTerminal;
     println!("{}", tr("welcome.installed"));
     println!("{}", tr("welcome.updates"));
     for line in toolport_foreign_notices() {
@@ -613,32 +613,70 @@ pub fn welcome(first_run: bool) -> Result<()> {
         .ok()
         .flatten()
         .is_some();
-    if configured {
-        println!("{}", tr("welcome.configured"));
-        return Ok(());
-    }
-    println!("{}", tr("welcome.next"));
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    if !interactive {
-        println!("{}", tr("welcome.run_setup"));
+    welcome_steps(
+        first_run,
+        (configured, interactive),
+        // lock() を持ち続けると setup の標準入力読み取りが詰まる。read_line ごとにロックする。
+        &mut std::io::BufReader::with_capacity(1, std::io::stdin()),
+        &mut ConsoleOut,
+        crate::local::setup,
+    )
+}
+
+/// 標準出力へ println! 相当で書く。書けなければ println! と同じく panic する。
+struct ConsoleOut;
+
+impl Write for ConsoleOut {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        std::io::stdout()
+            .write_all(buf)
+            .expect("failed printing to stdout");
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::stdout().flush().expect("failed flushing stdout");
+        Ok(())
+    }
+}
+
+/// 案内の続き（接続済みの案内、未接続なら次の手順と対話的な接続設定）。入出力と接続設定は差し替えられる。
+/// `state` は（接続設定が済んでいるか, 端末が対話的か）。対話的でない起動は入力を読まない。
+fn welcome_steps(
+    first_run: bool,
+    state: (bool, bool),
+    input: &mut impl std::io::BufRead,
+    output: &mut impl Write,
+    setup: impl FnOnce(&[String]) -> Result<()>,
+) -> Result<()> {
+    use crate::locale::tr;
+    let (configured, interactive) = state;
+    if configured {
+        writeln!(output, "{}", tr("welcome.configured"))?;
         return Ok(());
     }
-    print!("{}", tr("welcome.prompt_url"));
-    std::io::stdout().flush()?;
+    writeln!(output, "{}", tr("welcome.next"))?;
+    if !interactive {
+        writeln!(output, "{}", tr("welcome.run_setup"))?;
+        return Ok(());
+    }
+    write!(output, "{}", tr("welcome.prompt_url"))?;
+    output.flush()?;
     let mut line = String::new();
-    std::io::stdin().lock().read_line(&mut line)?;
+    input.read_line(&mut line)?;
     let url = line.trim();
     if url.is_empty() {
-        println!("{}", tr("welcome.later"));
+        writeln!(output, "{}", tr("welcome.later"))?;
     } else {
-        crate::local::setup(&["--base-url".to_string(), url.to_string()])?;
+        setup(&["--base-url".to_string(), url.to_string()])?;
     }
     if first_run {
         // 初回起動のコンソールは、閉じると結果が読めなくなる。確認してから閉じる。
-        print!("{}", tr("welcome.press_enter"));
-        std::io::stdout().flush()?;
+        write!(output, "{}", tr("welcome.press_enter"))?;
+        output.flush()?;
         let mut ignored = String::new();
-        let _ = std::io::stdin().lock().read_line(&mut ignored);
+        let _ = input.read_line(&mut ignored);
     }
     Ok(())
 }
@@ -768,5 +806,92 @@ mod tests {
             ApplyOutcome::Applied("9.0.1".into()).to_json()["version"],
             "9.0.1"
         );
+    }
+
+    mod welcome_steps {
+        use super::*;
+        use crate::locale::tr;
+
+        struct Run {
+            output: String,
+            setup_args: Option<Vec<String>>,
+            unread_input: String,
+            result: Result<()>,
+        }
+
+        fn run(first_run: bool, state: (bool, bool), input: &str, setup_ok: bool) -> Run {
+            let mut reader = std::io::Cursor::new(input.as_bytes().to_vec());
+            let mut output = Vec::new();
+            let mut setup_args = None;
+            let result = welcome_steps(first_run, state, &mut reader, &mut output, |args| {
+                setup_args = Some(args.to_vec());
+                ensure!(setup_ok, "SETUP_FAILED");
+                Ok(())
+            });
+            let consumed = reader.position() as usize;
+            Run {
+                output: String::from_utf8(output).unwrap(),
+                setup_args,
+                unread_input: input[consumed..].to_string(),
+                result,
+            }
+        }
+
+        #[test]
+        fn a_configured_install_only_says_so_and_reads_nothing() {
+            let run = run(true, (true, true), "https://example.test\n", true);
+            assert_eq!(run.output, format!("{}\n", tr("welcome.configured")));
+            assert_eq!(run.unread_input, "https://example.test\n");
+            assert!(run.setup_args.is_none() && run.result.is_ok());
+        }
+
+        #[test]
+        fn a_non_interactive_start_points_to_setup_without_reading_input() {
+            let run = run(true, (false, false), "https://example.test\n", true);
+            let expected = format!("{}\n{}\n", tr("welcome.next"), tr("welcome.run_setup"));
+            assert_eq!(run.output, expected);
+            assert_eq!(run.unread_input, "https://example.test\n");
+            assert!(run.setup_args.is_none() && run.result.is_ok());
+        }
+
+        #[test]
+        fn an_empty_answer_postpones_setup() {
+            let run = run(false, (false, true), "  \nrest", true);
+            let expected = format!(
+                "{}\n{}{}\n",
+                tr("welcome.next"),
+                tr("welcome.prompt_url"),
+                tr("welcome.later")
+            );
+            assert_eq!(run.output, expected);
+            assert_eq!(run.unread_input, "rest");
+            assert!(run.setup_args.is_none() && run.result.is_ok());
+        }
+
+        #[test]
+        fn an_entered_url_starts_setup_with_the_trimmed_address() {
+            let run = run(false, (false, true), " https://example.test \n", true);
+            let args = vec!["--base-url".to_string(), "https://example.test".to_string()];
+            assert_eq!(run.setup_args, Some(args));
+            assert!(!run.output.contains(tr("welcome.later")));
+            assert!(run.result.is_ok());
+        }
+
+        #[test]
+        fn a_failed_setup_is_returned_without_the_closing_prompt() {
+            let run = run(true, (false, true), "https://example.test\n\n", false);
+            assert_eq!(run.result.unwrap_err().to_string(), "SETUP_FAILED");
+            assert!(!run.output.contains(tr("welcome.press_enter")));
+        }
+
+        #[test]
+        fn only_the_first_run_waits_for_enter_before_closing() {
+            let first = run(true, (false, true), "\nenter\n", true);
+            assert!(first.output.ends_with(tr("welcome.press_enter")));
+            assert_eq!(first.unread_input, "");
+            let later = run(false, (false, true), "\nenter\n", true);
+            assert!(!later.output.contains(tr("welcome.press_enter")));
+            assert_eq!(later.unread_input, "enter\n");
+        }
     }
 }

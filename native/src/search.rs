@@ -1827,6 +1827,13 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
+    // REMNIFOLD_KEEP_TEST_STATE=1 のときは調査用に残す。
+    fn discard(dir: &std::path::Path) {
+        if std::env::var("REMNIFOLD_KEEP_TEST_STATE").as_deref() != Ok("1") {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
     // 認証済みローカル API の経路を通し、検索・詳細取得の境界を確認する。
     fn fixture(
         responses: Vec<Value>,
@@ -1886,8 +1893,15 @@ mod tests {
                         }
                     }
                 }
+                // 応答の "__status" は HTTP ステータスの指定で、本文には含めない（既定は 200）。
+                let mut response = response;
+                let status = response
+                    .as_object_mut()
+                    .and_then(|o| o.remove("__status"))
+                    .and_then(|s| s.as_u64())
+                    .unwrap_or(200);
                 let body = response.to_string();
-                write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
+                write!(stream,"HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
             }
         });
         (
@@ -2780,5 +2794,1153 @@ mod tests {
     fn expired_deadline_rejects_before_network() {
         assert!(timeout(&json!({"deadlineEpochMs":1})).is_err());
         assert_eq!(timeout(&json!({"timeoutMs":300})).unwrap(), 300);
+    }
+
+    fn offline_config() -> Config {
+        Config {
+            base_url: "http://127.0.0.1:9".into(),
+            api_key: "fixture-key".into(),
+            raw: json!({}),
+            codex_home: std::path::PathBuf::new(),
+            roots: crate::paths::Roots {
+                config: std::path::PathBuf::new(),
+                state: std::path::PathBuf::new(),
+            },
+        }
+    }
+
+    mod date_millis {
+        use super::*;
+
+        const OCT_1_2026_UTC: i64 = 1_790_812_800_000;
+
+        #[test]
+        fn an_rfc3339_timestamp_with_an_offset() {
+            assert_eq!(date_millis("2026-10-01T09:00:00+09:00"), Some(OCT_1_2026_UTC));
+        }
+
+        #[test]
+        fn an_rfc3339_timestamp_with_milliseconds() {
+            assert_eq!(date_millis("2026-10-01T00:00:00.123Z"), Some(OCT_1_2026_UTC + 123));
+        }
+
+        #[test]
+        fn minute_precision_with_an_offset() {
+            assert_eq!(date_millis("2026-10-01T09:00+09:00"), Some(OCT_1_2026_UTC));
+        }
+
+        #[test]
+        fn an_rfc2822_timestamp() {
+            assert_eq!(date_millis("Thu, 01 Oct 2026 00:00:00 +0000"), Some(OCT_1_2026_UTC));
+        }
+
+        #[test]
+        fn a_date_only_is_utc_midnight() {
+            assert_eq!(date_millis("2026-10-01"), Some(OCT_1_2026_UTC));
+        }
+
+        #[test]
+        fn a_time_without_a_zone_is_local() {
+            let local = chrono::Local
+                .with_ymd_and_hms(2026, 10, 1, 12, 30, 0)
+                .earliest()
+                .unwrap()
+                .timestamp_millis();
+            assert_eq!(date_millis("2026-10-01 12:30:00"), Some(local));
+            assert_eq!(date_millis("2026-10-01T12:30"), Some(local));
+        }
+
+        #[test]
+        fn an_impossible_calendar_date() {
+            assert_eq!(date_millis("2026-13-45"), None);
+        }
+
+        #[test]
+        fn an_impossible_zoneless_time() {
+            assert_eq!(date_millis("2026-02-30T10:00:00"), None);
+        }
+
+        #[test]
+        fn text_that_is_not_a_date() {
+            assert_eq!(date_millis("yesterday"), None);
+        }
+
+        #[test]
+        fn an_empty_string() {
+            assert_eq!(date_millis(""), None);
+        }
+    }
+
+    mod meaningful {
+        use super::*;
+
+        fn lines(s: &str) -> Vec<String> {
+            meaningful(s).collect()
+        }
+
+        #[test]
+        fn plain_lines_pass_through() {
+            assert_eq!(lines("first\nsecond"), vec!["first", "second"]);
+        }
+
+        #[test]
+        fn markdown_headings_are_dropped() {
+            assert_eq!(lines("# Title\n### Sub\nbody"), vec!["body"]);
+        }
+
+        #[test]
+        fn fenced_code_is_dropped() {
+            assert_eq!(lines("before\n```rust\nlet x = 1;\n```\nafter"), vec!["before", "after"]);
+        }
+
+        #[test]
+        fn an_unclosed_fence_drops_the_rest() {
+            assert_eq!(lines("before\n```\nhidden\nalso hidden"), vec!["before"]);
+        }
+
+        #[test]
+        fn list_markers_and_emphasis_are_stripped() {
+            assert_eq!(lines("- **bold** item\n1. `code` step"), vec!["bold item", "code step"]);
+        }
+
+        #[test]
+        fn thread_links_alone_on_a_line_are_dropped() {
+            assert_eq!(lines("[task](codex://thread/abc)\nkept"), vec!["kept"]);
+        }
+
+        #[test]
+        fn metadata_lines_are_dropped() {
+            assert_eq!(lines("Session: s1\nupdated_at: 2026-10-01\ncwd: C:/x\nkept"), vec!["kept"]);
+        }
+
+        #[test]
+        fn blank_input() {
+            assert_eq!(lines(" \n\n"), Vec::<String>::new());
+        }
+    }
+
+    mod matching_section {
+        use super::*;
+
+        const DOC: &str = "# Alpha\nalpha body\n## Beta\nbeta body\n## Gamma\ngamma body\n# Delta\ndelta body";
+
+        fn terms(t: &[&str]) -> Vec<String> {
+            t.iter().map(|s| s.to_string()).collect()
+        }
+
+        #[test]
+        fn no_terms_keeps_the_whole_text() {
+            assert_eq!(matching_section(DOC, &[]), DOC);
+        }
+
+        #[test]
+        fn a_term_that_matches_no_heading_keeps_the_whole_text() {
+            assert_eq!(matching_section(DOC, &terms(&["body"])), DOC);
+        }
+
+        #[test]
+        fn a_sub_section_ends_at_the_next_heading_of_the_same_level() {
+            assert_eq!(matching_section(DOC, &terms(&["beta"])), "## Beta\nbeta body\n");
+        }
+
+        #[test]
+        fn the_last_sub_section_ends_at_the_next_higher_heading() {
+            assert_eq!(matching_section(DOC, &terms(&["gamma"])), "## Gamma\ngamma body\n");
+        }
+
+        #[test]
+        fn a_top_section_includes_its_sub_sections() {
+            assert_eq!(
+                matching_section(DOC, &terms(&["alpha"])),
+                "# Alpha\nalpha body\n## Beta\nbeta body\n## Gamma\ngamma body\n"
+            );
+        }
+
+        #[test]
+        fn the_last_section_runs_to_the_end() {
+            assert_eq!(matching_section(DOC, &terms(&["delta"])), "# Delta\ndelta body");
+        }
+
+        #[test]
+        fn the_heading_with_more_matching_terms_wins() {
+            let doc = "# Alpha beta\nx\n# Alpha beta gamma\ny\n";
+            assert_eq!(
+                matching_section(doc, &terms(&["alpha", "beta", "gamma"])),
+                "# Alpha beta gamma\ny\n"
+            );
+        }
+
+        #[test]
+        fn the_import_heading_never_selects() {
+            let doc = "# Codex saved memory import: gamma\nbody";
+            assert_eq!(matching_section(doc, &terms(&["gamma"])), doc);
+        }
+    }
+
+    mod list_topics {
+        use super::*;
+
+        fn valid() -> Value {
+            json!({"topics":[{"topic":"rust","documentCount":3,"extra":1}],"unclassifiedCount":2})
+        }
+
+        #[test]
+        fn a_plain_listing_has_no_query_string() {
+            let (config, handle, requests) = fixture(vec![valid()]);
+            let result = list_topics(&config, &json!({})).unwrap();
+            handle.join().unwrap();
+            assert_eq!(
+                result,
+                json!({"topics":[{"topic":"rust","documentCount":3}],"unclassifiedCount":2})
+            );
+            assert_eq!(requests.lock().unwrap()[0]["path"], "/v4/topics");
+        }
+
+        #[test]
+        fn a_page_request_sends_page_and_limit() {
+            let (config, handle, requests) = fixture(vec![valid()]);
+            list_topics(&config, &json!({"page":2})).unwrap();
+            handle.join().unwrap();
+            assert_eq!(requests.lock().unwrap()[0]["path"], "/v4/topics?page=2&limit=100");
+        }
+
+        #[test]
+        fn pagination_is_passed_through() {
+            let mut response = valid();
+            response["pagination"] = json!({"page":1,"limit":10,"total":1});
+            let (config, handle, _) = fixture(vec![response]);
+            let result = list_topics(&config, &json!({"limit":10})).unwrap();
+            handle.join().unwrap();
+            assert_eq!(result["pagination"], json!({"page":1,"limit":10,"total":1}));
+        }
+
+        fn error_of(response: Value) -> String {
+            let (config, handle, _) = fixture(vec![response]);
+            let error = list_topics(&config, &json!({})).unwrap_err();
+            handle.join().unwrap();
+            error.to_string()
+        }
+
+        #[test]
+        fn topics_that_are_not_a_list() {
+            assert_eq!(
+                error_of(json!({"topics":"x","unclassifiedCount":0})),
+                "Invalid memory topic-list response"
+            );
+        }
+
+        #[test]
+        fn a_missing_unclassified_count() {
+            assert_eq!(
+                error_of(json!({"topics":[]})),
+                "Invalid memory topic-list response"
+            );
+        }
+
+        #[test]
+        fn a_topic_without_a_name() {
+            assert_eq!(
+                error_of(json!({"topics":[{"topic":"","documentCount":1}],"unclassifiedCount":0})),
+                "Invalid memory topic-list response"
+            );
+        }
+
+        #[test]
+        fn a_topic_without_a_count() {
+            assert_eq!(
+                error_of(json!({"topics":[{"topic":"rust"}],"unclassifiedCount":0})),
+                "Invalid memory topic-list response"
+            );
+        }
+    }
+
+    mod latest {
+        use super::*;
+
+        fn candidate(id: &str, index: Value) -> Candidate {
+            let mut index = index;
+            index["id"] = json!(id);
+            Candidate {
+                row: json!({}),
+                index,
+                rank: 0,
+                relevance: 0.,
+                index_relevance: 0.,
+                matches: vec![],
+                project_only: false,
+            }
+        }
+        fn turn(source: &str, created: &str) -> Value {
+            json!({"containerTag":"c","sessionId":"s","turn":1,"part":1,
+                "sourceUpdatedAt":source,"createdAt":created})
+        }
+        fn ids(candidates: Vec<Candidate>) -> Vec<String> {
+            candidates.iter().map(|c| text(&c.index["id"]).to_owned()).collect()
+        }
+
+        #[test]
+        fn the_later_source_date_replaces_the_earlier_revision() {
+            let kept = latest(vec![
+                candidate("old", turn("2026-09-01T00:00:00Z", "")),
+                candidate("new", turn("2026-10-01T00:00:00Z", "")),
+            ]);
+            assert_eq!(ids(kept), vec!["new"]);
+        }
+
+        #[test]
+        fn an_earlier_revision_listed_later_is_dropped() {
+            let kept = latest(vec![
+                candidate("new", turn("2026-10-01T00:00:00Z", "")),
+                candidate("old", turn("2026-09-01T00:00:00Z", "")),
+            ]);
+            assert_eq!(ids(kept), vec!["new"]);
+        }
+
+        #[test]
+        fn equal_source_dates_fall_back_to_the_creation_date() {
+            let kept = latest(vec![
+                candidate("first", turn("2026-10-01T00:00:00Z", "2026-10-02T00:00:00Z")),
+                candidate("second", turn("2026-10-01T00:00:00Z", "2026-10-03T00:00:00Z")),
+            ]);
+            assert_eq!(ids(kept), vec!["second"]);
+        }
+
+        #[test]
+        fn equal_dates_keep_the_first_revision() {
+            let kept = latest(vec![
+                candidate("first", turn("2026-10-01T00:00:00Z", "")),
+                candidate("second", turn("2026-10-01T00:00:00Z", "")),
+            ]);
+            assert_eq!(ids(kept), vec!["first"]);
+        }
+
+        #[test]
+        fn different_parts_are_both_kept() {
+            let mut other = turn("2026-10-01T00:00:00Z", "");
+            other["part"] = json!(2);
+            let kept = latest(vec![candidate("p1", turn("2026-10-01T00:00:00Z", "")), candidate("p2", other)]);
+            assert_eq!(ids(kept), vec!["p1", "p2"]);
+        }
+
+        #[test]
+        fn different_containers_are_both_kept() {
+            let mut other = turn("2026-10-01T00:00:00Z", "");
+            other["containerTag"] = json!("d");
+            let kept = latest(vec![candidate("c", turn("2026-09-01T00:00:00Z", "")), candidate("d", other)]);
+            assert_eq!(ids(kept), vec!["c", "d"]);
+        }
+
+        #[test]
+        fn a_consolidation_is_never_replaced() {
+            let mut checkpoint = turn("2026-09-01T00:00:00Z", "");
+            checkpoint["consolidation"] = json!(true);
+            let kept = latest(vec![
+                candidate("checkpoint", checkpoint),
+                candidate("turn", turn("2026-10-01T00:00:00Z", "")),
+            ]);
+            assert_eq!(ids(kept), vec!["checkpoint", "turn"]);
+        }
+
+        #[test]
+        fn a_record_without_a_session_is_kept() {
+            let kept = latest(vec![
+                candidate("a", json!({"containerTag":"c","turn":1,"part":1})),
+                candidate("b", json!({"containerTag":"c","turn":1,"part":1})),
+            ]);
+            assert_eq!(ids(kept), vec!["a", "b"]);
+        }
+
+        #[test]
+        fn a_record_without_a_turn_number_is_kept() {
+            let kept = latest(vec![
+                candidate("a", json!({"containerTag":"c","sessionId":"s","part":1})),
+                candidate("b", json!({"containerTag":"c","sessionId":"s","part":1})),
+            ]);
+            assert_eq!(ids(kept), vec!["a", "b"]);
+        }
+
+        #[test]
+        fn the_project_id_separates_otherwise_equal_keys() {
+            let mut a = turn("2026-09-01T00:00:00Z", "");
+            a["provenance"] = json!({"projectId":"p1"});
+            let mut b = turn("2026-10-01T00:00:00Z", "");
+            b["provenance"] = json!({"projectId":"p2"});
+            assert_eq!(ids(latest(vec![candidate("a", a), candidate("b", b)])), vec!["a", "b"]);
+        }
+
+        #[test]
+        fn no_candidates() {
+            assert_eq!(ids(latest(vec![])), Vec::<String>::new());
+        }
+    }
+
+    mod format_index_item {
+        use super::*;
+
+        fn lines(v: Value) -> Vec<String> {
+            format_index_item(&v).lines().map(str::to_owned).collect()
+        }
+
+        #[test]
+        fn the_minimum_item() {
+            assert_eq!(
+                lines(json!({"id":"a","title":"T","containerTag":"c","updatedAt":"2020-01-01T00:00:00Z"})),
+                vec!["- ◪ T", "  id=a | container=c | storedDate=2020-01-01T00:00:00Z"]
+            );
+        }
+
+        #[test]
+        fn a_missing_container_reads_unknown() {
+            assert_eq!(lines(json!({"id":"a","title":"T"}))[1].split(" | ").nth(1), Some("container=unknown"));
+        }
+
+        #[test]
+        fn a_source_date_is_labelled_as_such() {
+            assert!(lines(json!({"id":"a","title":"T","sourceUpdatedAt":"2026-10-01T00:00:00Z"}))[1]
+                .ends_with(" | sourceDate=2026-10-01T00:00:00Z"));
+        }
+
+        #[test]
+        fn a_description_equal_to_the_title_is_omitted() {
+            assert_eq!(lines(json!({"id":"a","title":"T","description":"T"}))[0], "- ◪ T");
+        }
+
+        #[test]
+        fn a_different_description_follows_the_title() {
+            assert!(lines(json!({"id":"a","title":"T","description":"D"}))[0].starts_with("- ◪ T — "));
+            assert!(lines(json!({"id":"a","title":"T","description":"D"}))[0].ends_with(": D"));
+        }
+
+        #[test]
+        fn markup_in_the_title_is_stripped_and_ampersands_escaped() {
+            assert_eq!(lines(json!({"id":"a","title":"<b>x</b> & y"}))[0], "- ◪ x &amp; y");
+        }
+
+        #[test]
+        fn only_the_first_three_topics_are_shown() {
+            assert!(lines(json!({"id":"a","title":"T","topics":["t1","t2","t3","t4"]}))[1]
+                .contains(" | topics=t1, t2, t3 | "));
+        }
+
+        #[test]
+        fn only_the_first_two_sections_are_covered() {
+            let line = lines(json!({"id":"a","title":"T","sections":["s1","s2","s3"]}))[0].clone();
+            assert!(line.contains("s1") && line.contains("s2") && !line.contains("s3"));
+        }
+
+        #[test]
+        fn provenance_with_a_project_and_an_id() {
+            assert!(lines(json!({"id":"a","title":"T","provenance":{"project":"P","projectId":"repo_p"}}))[1]
+                .contains(" | provenance=P (repo_p) | "));
+        }
+
+        #[test]
+        fn provenance_falls_back_to_the_container() {
+            assert!(lines(json!({"id":"a","title":"T","provenance":{"containerTag":"box"}}))[1]
+                .contains(" | provenance=box | "));
+        }
+
+        #[test]
+        fn a_multi_part_record_shows_its_part() {
+            assert!(lines(json!({"id":"a","title":"T","part":1,"parts":2}))[1].contains(" | part=1/2"));
+        }
+
+        #[test]
+        fn a_single_part_record_hides_its_part() {
+            assert!(!lines(json!({"id":"a","title":"T","part":1,"parts":1}))[1].contains("part="));
+        }
+
+        #[test]
+        fn a_consolidation_is_a_checkpoint() {
+            assert!(lines(json!({"id":"a","title":"T","consolidation":true}))[1]
+                .ends_with(" | kind=consolidated-checkpoint"));
+        }
+
+        #[test]
+        fn special_source_kinds_are_shown() {
+            for kind in ["compaction-summary", "mid-turn-message", "question-answer"] {
+                assert!(lines(json!({"id":"a","title":"T","sourceKind":kind}))[1]
+                    .ends_with(&format!(" | kind={kind}")));
+            }
+        }
+
+        #[test]
+        fn an_ordinary_source_kind_is_hidden() {
+            assert!(!lines(json!({"id":"a","title":"T","sourceKind":"conversation"}))[1].contains("kind="));
+        }
+
+        #[test]
+        fn a_search_excerpt_adds_a_line() {
+            let all = lines(json!({"id":"a","title":"T","searchExcerpt":"found <i>it</i>"}));
+            assert_eq!(all.len(), 3);
+            assert!(all[2].ends_with(": found it"));
+        }
+    }
+
+    mod build_memory_index {
+        use super::*;
+
+        fn build(title: &str, request: &str, response: &str, at: &str) -> Value {
+            build_memory_index(title, request, response, at, "conversation")
+        }
+
+        #[test]
+        fn a_request_names_the_description() {
+            let index = build("Task", "fix the bug", "", "");
+            assert_eq!((index["title"].clone(), index["description"].clone()), (json!("Task"), json!("fix the bug")));
+        }
+
+        #[test]
+        fn a_placeholder_title_falls_back_to_the_request_line() {
+            assert_eq!(build("s", "fix the bug", "", "")["title"], "fix the bug");
+        }
+
+        #[test]
+        fn no_title_and_no_request_reads_saved_record() {
+            assert_eq!(build("", "", "", "")["title"], "保存された記録");
+        }
+
+        #[test]
+        fn headings_in_the_response_become_unique_sections() {
+            let index = build("T", "r", "# One\n## Two\n## One\ntext", "");
+            assert_eq!(index["sections"], json!(["One", "Two"]));
+        }
+
+        #[test]
+        fn at_most_four_sections_are_kept() {
+            let index = build("T", "r", "# a\n# b\n# c\n# d\n# e", "");
+            assert_eq!(index["sections"], json!(["a", "b", "c", "d"]));
+        }
+
+        #[test]
+        fn a_valid_source_timestamp_is_kept() {
+            assert_eq!(build("T", "r", "", "2026-10-01T00:00:00Z")["sourceUpdatedAt"], "2026-10-01T00:00:00Z");
+        }
+
+        #[test]
+        fn an_invalid_source_timestamp_is_dropped() {
+            assert!(build("T", "r", "", "2026-10-01").get("sourceUpdatedAt").is_none());
+        }
+
+        #[test]
+        fn an_empty_request_is_not_recallable() {
+            assert_eq!(build("T", "", "", "")["recallable"], false);
+        }
+
+        #[test]
+        fn a_bare_invocation_with_a_detailed_answer_is_recallable() {
+            let request = "<skill><name>gogo</name><path>x</path>definition</skill>\n/gogo";
+            assert_eq!(build("T", request, "# 検証\n結果", "")["recallable"], true);
+        }
+
+        #[test]
+        fn a_bare_invocation_without_detail_is_not_recallable() {
+            let request = "<skill><name>gogo</name><path>x</path>definition</skill>\n/gogo";
+            assert_eq!(build("T", request, "", "")["recallable"], false);
+        }
+
+        #[test]
+        fn a_brief_acknowledgement_is_not_recallable() {
+            assert_eq!(build("T", "はい", "", "")["recallable"], false);
+        }
+
+        #[test]
+        fn the_description_without_a_request_comes_from_the_response() {
+            assert_eq!(build("T", "", "first answer line", "")["description"], "first answer line");
+        }
+
+        #[test]
+        fn the_source_kind_is_recorded() {
+            assert_eq!(build_memory_index("T", "r", "", "", "organization")["sourceKind"], "organization");
+        }
+    }
+
+    mod document_index {
+        use super::*;
+
+        fn index(doc: Value) -> Value {
+            document_index(&doc, "fallback", &[])
+        }
+
+        #[test]
+        fn the_container_prefers_the_tag_then_the_first_tag_then_the_fallback() {
+            assert_eq!(index(json!({"id":"a","containerTag":"one","containerTags":["two"]}))["containerTag"], "one");
+            assert_eq!(index(json!({"id":"a","containerTags":["two"]}))["containerTag"], "two");
+            assert_eq!(index(json!({"id":"a"}))["containerTag"], "fallback");
+        }
+
+        #[test]
+        fn topics_come_from_the_array_first() {
+            assert_eq!(index(json!({"id":"a","topics":[" x ","x","y"],"topic":"z"}))["topics"], json!(["x","y"]));
+        }
+
+        #[test]
+        fn a_single_topic_string_is_used() {
+            assert_eq!(index(json!({"id":"a","topic":"z"}))["topics"], json!(["z"]));
+        }
+
+        #[test]
+        fn metadata_topics_are_the_last_resort() {
+            assert_eq!(index(json!({"id":"a","metadata":{"topics":["m"]}}))["topics"], json!(["m"]));
+        }
+
+        #[test]
+        fn a_consolidation_lists_its_source_memories() {
+            let doc = json!({"id":"a","metadata":{"sm_consolidation":true,"sourceMemoryIds":["x"," y ",""]}});
+            let out = index(doc);
+            assert_eq!((out["consolidation"].clone(), out["sourceMemoryIds"].clone()), (json!(true), json!(["x","y"])));
+        }
+
+        #[test]
+        fn source_memory_ids_are_ignored_without_the_flag() {
+            assert_eq!(index(json!({"id":"a","metadata":{"sourceMemoryIds":["x"]}}))["sourceMemoryIds"], json!([]));
+        }
+
+        #[test]
+        fn a_search_excerpt_is_shortened_and_kept() {
+            assert_eq!(index(json!({"id":"a","searchExcerpt":" <b>hit</b> "}))["searchExcerpt"], "hit");
+        }
+
+        #[test]
+        fn a_blank_search_excerpt_is_dropped() {
+            assert!(index(json!({"id":"a","searchExcerpt":"  "})).get("searchExcerpt").is_none());
+        }
+
+        #[test]
+        fn session_fields_are_copied_from_the_metadata() {
+            let out = index(json!({"id":"a","metadata":{"sessionId":"s","sm_source":"codex","turn":3,"part":1,"parts":2}}));
+            assert_eq!(
+                (out["sessionId"].clone(), out["sessionSource"].clone(), out["turn"].clone(), out["part"].clone(), out["parts"].clone()),
+                (json!("s"), json!("codex"), json!(3), json!(1), json!(2))
+            );
+        }
+
+        #[test]
+        fn dates_are_kept_only_when_they_have_the_iso_shape() {
+            let out = index(json!({"id":"a","createdAt":"2026-10-01T00:00:00Z","updatedAt":"2026-10-01"}));
+            assert_eq!(out["createdAt"], "2026-10-01T00:00:00Z");
+            assert!(out.get("updatedAt").is_none());
+        }
+
+        #[test]
+        fn a_saved_index_is_used_as_is() {
+            let saved = build_memory_index("Saved", "request", "", "2026-10-01T00:00:00Z", "conversation");
+            let out = index(json!({"id":"a","metadata":{"memoryIndex":saved}}));
+            assert_eq!((out["title"].clone(), out["description"].clone()), (json!("Saved"), json!("request")));
+        }
+
+        #[test]
+        fn a_degraded_saved_description_is_rebuilt_from_the_request_section() {
+            let saved = json!({"version":1,"title":"Saved","description":"<skill><name>x</name>","sourceKind":"conversation"});
+            let out = index(json!({"id":"a","content":"### User request\nreal request\n### Final assistant response\nok","metadata":{"memoryIndex":saved}}));
+            assert_eq!(out["description"], "real request");
+        }
+
+        #[test]
+        fn saved_sections_are_limited_to_four() {
+            let saved = json!({"version":1,"title":"T","description":"d","sections":["a","b","c","d","e"]});
+            assert_eq!(index(json!({"id":"a","metadata":{"memoryIndex":saved}}))["sections"], json!(["a","b","c","d"]));
+        }
+
+        #[test]
+        fn a_saved_not_recallable_flag_wins() {
+            let saved = json!({"version":1,"title":"T","description":"d","recallable":false});
+            assert_eq!(index(json!({"id":"a","metadata":{"memoryIndex":saved}}))["recallable"], false);
+        }
+
+        #[test]
+        fn an_organization_record_stays_recallable() {
+            let saved = json!({"version":1,"title":"T","description":"はい","recallable":true,"sourceKind":"organization"});
+            assert_eq!(index(json!({"id":"a","metadata":{"memoryIndex":saved}}))["recallable"], true);
+        }
+
+        #[test]
+        fn a_legacy_record_with_nothing_to_show_is_not_recallable() {
+            assert_eq!(index(json!({"id":"a","content":""}))["recallable"], false);
+        }
+
+        #[test]
+        fn a_legacy_title_prefers_the_metadata_title() {
+            assert_eq!(index(json!({"id":"a","title":"doc","metadata":{"title":"meta"},"content":"x"}))["title"], "meta");
+        }
+
+        #[test]
+        fn a_placeholder_document_title_is_skipped() {
+            assert_eq!(index(json!({"id":"a","title":"Memory abc123","content":"# Heading\nbody"}))["title"], "Heading");
+        }
+
+        #[test]
+        fn a_conversation_type_sets_the_source_kind() {
+            let out = index(json!({"id":"a","content":"# H\nbody","metadata":{"type":"conversation"}}));
+            assert_eq!(out["sourceKind"], "conversation");
+        }
+
+        #[test]
+        fn any_other_legacy_record_is_a_historical_document() {
+            assert_eq!(index(json!({"id":"a","content":"# H\nbody"}))["sourceKind"], "historical-document");
+        }
+
+        #[test]
+        fn terms_select_the_matching_section_of_a_legacy_record() {
+            let doc = json!({"id":"a","content":"# Alpha\nx\n# Beta\ny"});
+            let out = document_index(&doc, "", &["beta".to_owned()]);
+            assert_eq!(out["title"], "Beta");
+        }
+
+        #[test]
+        fn provenance_collects_the_non_empty_fields() {
+            let out = index(json!({"id":"a","metadata":{"project":" P ","filepath":"src/a.rs","sm_project_id":"repo_p"}}));
+            assert_eq!(out["provenance"], json!({"project":"P","projectId":"repo_p","containerTag":"fallback","filepath":"src/a.rs"}));
+        }
+    }
+
+    mod query_terms {
+        use super::*;
+
+        #[test]
+        fn an_empty_query() {
+            assert_eq!(query_terms("", false), Vec::<String>::new());
+        }
+
+        #[test]
+        fn words_are_lowercased_and_deduplicated() {
+            assert_eq!(query_terms("Rust rust RUST", false), vec!["rust"]);
+        }
+
+        #[test]
+        fn one_letter_words_are_dropped() {
+            assert_eq!(query_terms("a rust b", false), vec!["rust"]);
+        }
+
+        #[test]
+        fn at_most_thirty_terms_are_returned() {
+            let query = (0..40).map(|i| format!("term{i:02}")).collect::<Vec<_>>().join(" ");
+            assert_eq!(query_terms(&query, false).len(), 30);
+        }
+
+        #[test]
+        fn identifiers_come_first_in_automatic_mode() {
+            assert_eq!(query_terms("fix Rust_api-v2 here", true).first().map(String::as_str), Some("rust_api-v2"));
+        }
+
+        #[test]
+        fn identifiers_are_split_in_manual_mode() {
+            assert_eq!(query_terms("rust_api", false), vec!["rust_api"]);
+        }
+
+        #[test]
+        fn adjacent_japanese_words_make_a_compound() {
+            assert_eq!(query_terms("拡張機能", false), vec!["拡張機能"]);
+        }
+
+        #[test]
+        fn a_path_in_an_automatic_query_is_reduced_to_its_project() {
+            assert_eq!(query_terms(r#""D:\Dev\Remnifold\src" index"#, true), vec!["remnifold", "index"]);
+        }
+    }
+
+    mod organization_source_page {
+        use super::*;
+
+        fn page() -> Value {
+            json!({"protocol":1,"documentId":"doc","revision":"r1","hasMore":false,"nextCursor":null,
+                "sources":[{"id":"s1","containerTag":"c","createdAt":"2026-10-01T00:00:00Z","updatedAt":"2026-10-02T00:00:00Z"}]})
+        }
+        fn source(page: &mut Value) -> &mut Value {
+            &mut page["sources"][0]
+        }
+        fn is_invalid(page: &Value) -> bool {
+            organization_source_page(page, "doc")
+                .is_err_and(|e| e.to_string() == "Invalid organization source page.")
+        }
+
+        #[test]
+        fn a_minimal_page_is_projected() {
+            assert_eq!(organization_source_page(&page(), "doc").unwrap(), page());
+        }
+
+        #[test]
+        fn unknown_fields_are_dropped() {
+            let mut input = page();
+            input["extra"] = json!(1);
+            source(&mut input)["secret"] = json!("x");
+            assert_eq!(organization_source_page(&input, "doc").unwrap(), page());
+        }
+
+        #[test]
+        fn a_capture_part_keeps_its_group_and_part() {
+            let mut input = page();
+            source(&mut input)["sourceKind"] = json!("capturePart");
+            source(&mut input)["groupId"] = json!("g");
+            source(&mut input)["part"] = json!(10000);
+            let out = organization_source_page(&input, "doc").unwrap();
+            assert_eq!(
+                (out["sources"][0]["groupId"].clone(), out["sources"][0]["part"].clone()),
+                (json!("g"), json!(10000))
+            );
+        }
+
+        #[test]
+        fn a_capture_part_without_a_group() {
+            let mut input = page();
+            source(&mut input)["sourceKind"] = json!("capturePart");
+            source(&mut input)["part"] = json!(1);
+            assert!(is_invalid(&input));
+        }
+
+        #[test]
+        fn a_capture_part_number_outside_the_range() {
+            for part in [0, 10001] {
+                let mut input = page();
+                source(&mut input)["sourceKind"] = json!("capturePart");
+                source(&mut input)["groupId"] = json!("g");
+                source(&mut input)["part"] = json!(part);
+                assert!(is_invalid(&input), "part {part}");
+            }
+        }
+
+        #[test]
+        fn an_unknown_source_kind() {
+            let mut input = page();
+            source(&mut input)["sourceKind"] = json!("other");
+            assert!(is_invalid(&input));
+        }
+
+        #[test]
+        fn a_known_source_kind_is_kept() {
+            let mut input = page();
+            source(&mut input)["sourceKind"] = json!("checkpoint");
+            assert_eq!(organization_source_page(&input, "doc").unwrap()["sources"][0]["sourceKind"], "checkpoint");
+        }
+
+        #[test]
+        fn a_wrong_protocol() {
+            let mut input = page();
+            input["protocol"] = json!(2);
+            assert!(is_invalid(&input));
+        }
+
+        #[test]
+        fn a_page_for_another_document() {
+            let mut input = page();
+            input["documentId"] = json!("other");
+            assert!(is_invalid(&input));
+        }
+
+        #[test]
+        fn a_has_more_flag_that_is_not_a_boolean() {
+            let mut input = page();
+            input["hasMore"] = json!("no");
+            assert!(is_invalid(&input));
+        }
+
+        #[test]
+        fn more_pages_need_a_cursor() {
+            let mut input = page();
+            input["hasMore"] = json!(true);
+            assert!(is_invalid(&input));
+        }
+
+        #[test]
+        fn more_pages_keep_their_cursor() {
+            let mut input = page();
+            input["hasMore"] = json!(true);
+            input["nextCursor"] = json!("next");
+            assert_eq!(organization_source_page(&input, "doc").unwrap()["nextCursor"], "next");
+        }
+
+        #[test]
+        fn the_last_page_must_not_have_a_cursor() {
+            let mut input = page();
+            input["nextCursor"] = json!("next");
+            assert!(is_invalid(&input));
+        }
+
+        #[test]
+        fn more_than_fifty_sources() {
+            let mut input = page();
+            input["sources"] = json!(vec![page()["sources"][0].clone(); 51]);
+            assert!(is_invalid(&input));
+        }
+
+        #[test]
+        fn exactly_fifty_sources() {
+            let mut input = page();
+            input["sources"] = json!(vec![page()["sources"][0].clone(); 50]);
+            assert!(organization_source_page(&input, "doc").is_ok());
+        }
+
+        #[test]
+        fn a_source_id_over_sixty_four_bytes() {
+            let mut input = page();
+            source(&mut input)["id"] = json!("x".repeat(65));
+            assert!(is_invalid(&input));
+        }
+
+        #[test]
+        fn an_empty_source_id() {
+            let mut input = page();
+            source(&mut input)["id"] = json!("");
+            assert!(is_invalid(&input));
+        }
+
+        #[test]
+        fn a_blank_file_path() {
+            let mut input = page();
+            source(&mut input)["filepath"] = json!("  ");
+            assert!(is_invalid(&input));
+        }
+
+        #[test]
+        fn a_file_path_over_the_utf16_limit() {
+            let mut input = page();
+            source(&mut input)["filepath"] = json!("あ".repeat(4097));
+            assert!(is_invalid(&input));
+        }
+
+        #[test]
+        fn a_file_path_at_the_utf16_limit() {
+            let mut input = page();
+            source(&mut input)["filepath"] = json!("あ".repeat(4096));
+            assert!(organization_source_page(&input, "doc").is_ok());
+        }
+
+        #[test]
+        fn a_truncated_flag_replaces_the_file_path() {
+            let mut input = page();
+            source(&mut input)["filepathTruncated"] = json!(true);
+            assert_eq!(organization_source_page(&input, "doc").unwrap()["sources"][0]["filepathTruncated"], true);
+        }
+
+        #[test]
+        fn a_truncated_flag_beside_a_file_path() {
+            let mut input = page();
+            source(&mut input)["filepath"] = json!("a.rs");
+            source(&mut input)["filepathTruncated"] = json!(true);
+            assert!(is_invalid(&input));
+        }
+
+        #[test]
+        fn a_false_truncated_flag() {
+            let mut input = page();
+            source(&mut input)["filepathTruncated"] = json!(false);
+            assert!(is_invalid(&input));
+        }
+
+        #[test]
+        fn a_missing_revision() {
+            let mut input = page();
+            input["revision"] = Value::Null;
+            assert!(is_invalid(&input));
+        }
+
+        #[test]
+        fn a_projection_over_sixty_four_kilobytes() {
+            let mut input = page();
+            let mut row = page()["sources"][0].clone();
+            row["containerTag"] = json!("c".repeat(640));
+            row["filepath"] = json!("p".repeat(4096));
+            input["sources"] = json!(vec![row; 50]);
+            assert!(is_invalid(&input));
+        }
+    }
+
+    mod read_document_page {
+        use super::*;
+
+        #[test]
+        fn an_empty_cursor_is_rejected_before_any_request() {
+            let error = read_document_page(&offline_config(), "doc", Some("")).unwrap_err();
+            assert_eq!(error.to_string(), "Invalid organization source cursor.");
+        }
+
+        #[test]
+        fn a_cursor_over_2048_bytes_is_rejected_before_any_request() {
+            let error = read_document_page(&offline_config(), "doc", Some(&"c".repeat(2049))).unwrap_err();
+            assert_eq!(error.to_string(), "Invalid organization source cursor.");
+        }
+
+        #[test]
+        fn a_cursor_is_percent_encoded_into_the_path() {
+            let page = json!({"organizationSources":{"protocol":1,"documentId":"a/b","revision":"r","hasMore":false,"sources":[]}});
+            let (config, handle, requests) = fixture(vec![page]);
+            read_document_page(&config, "a/b", Some("x y")).unwrap();
+            handle.join().unwrap();
+            assert_eq!(requests.lock().unwrap()[0]["path"], "/v3/documents/a%2Fb?sourceCursor=x%20y");
+        }
+
+        #[test]
+        fn a_full_document_in_a_page_response_is_rejected() {
+            let page = json!({"content":"x","organizationSources":{"protocol":1,"documentId":"doc","revision":"r","hasMore":false,"sources":[]}});
+            let (config, handle, _) = fixture(vec![page]);
+            let error = read_document_page(&config, "doc", Some("c")).unwrap_err();
+            handle.join().unwrap();
+            assert!(error.to_string().starts_with("Organization source paging is unavailable"));
+        }
+
+        #[test]
+        fn enrichment_keeps_only_the_status_fields() {
+            let doc = json!({"id":"doc","content":"body","enrichment":{"embeddingStatus":"done","error":null,"secret":"x"}});
+            let (config, handle, _) = fixture(vec![doc]);
+            let read = read_document_page(&config, "doc", None).unwrap();
+            handle.join().unwrap();
+            assert_eq!(read["document"]["enrichment"], json!({"embeddingStatus":"done","error":null}));
+        }
+
+        #[test]
+        fn a_document_without_enrichment_has_no_enrichment_field() {
+            let (config, handle, _) = fixture(vec![json!({"id":"doc","content":"body"})]);
+            let read = read_document_page(&config, "doc", None).unwrap();
+            handle.join().unwrap();
+            assert!(read["document"].get("enrichment").is_none());
+        }
+
+        #[test]
+        fn the_summary_is_used_when_there_is_no_content() {
+            let (config, handle, _) = fixture(vec![json!({"id":"doc","summary":"only summary"})]);
+            let read = read_document_page(&config, "doc", None).unwrap();
+            handle.join().unwrap();
+            assert_eq!(read["document"]["content"], "only summary");
+        }
+    }
+
+    mod search_index {
+        use super::*;
+
+        #[test]
+        fn an_empty_query_returns_nothing_without_a_request() {
+            let result = search_index(&offline_config(), &json!({"query":"  "})).unwrap();
+            assert_eq!(result["total"], 0);
+            assert_eq!(result["searchScope"], "none");
+        }
+
+        #[test]
+        fn an_automatic_query_without_useful_terms_is_cleared() {
+            let result = search_index(&offline_config(), &json!({"query":"修正してください","automatic":true})).unwrap();
+            assert_eq!(result["query"], "");
+        }
+
+        #[test]
+        fn an_explicit_container_is_searched_alone() {
+            let found = json!({"results":[row("hit", "Kiriha 選択")]});
+            let (config, handle, requests) = fixture(vec![found]);
+            let result = search_index(&config, &json!({"query":"Kiriha","containerTag":"memories"})).unwrap();
+            handle.join().unwrap();
+            assert_eq!(result["searchScope"], "explicit-container");
+            assert_eq!(result["results"][0]["id"], "hit");
+            assert_eq!(requests.lock().unwrap()[0]["body"], json!({"containerTag":"memories","q":"Kiriha","limit":20}));
+        }
+
+        #[test]
+        fn every_space_failing_is_an_error() {
+            let (config, handle, _) = fixture(vec![json!({"__status":500,"error":"x"})]);
+            let error = search_index(&config, &json!({"query":"Kiriha","containerTag":"memories"})).unwrap_err();
+            handle.join().unwrap();
+            assert_eq!(error.to_string(), "Remnifold search unavailable for all requested spaces");
+        }
+
+        #[test]
+        fn a_failed_hydration_marks_the_document_and_hides_it_from_automatic_recall() {
+            let legacy = json!({"id":"legacy","containerTag":"memories","semanticSimilarity":0.9});
+            let (config, handle, _) = fixture(vec![
+                json!({"searchScope":"all-containers","searchedContainers":["memories"],"spaceDiscoveryComplete":true,"results":[legacy]}),
+                json!({"__status":500,"error":"x"}),
+            ]);
+            let result = search_index(&config, &json!({"query":"Kiriha"})).unwrap();
+            handle.join().unwrap();
+            assert_eq!(result["failedDocuments"], json!(["legacy"]));
+        }
+
+        #[test]
+        fn the_limit_caps_the_results() {
+            let rows = vec![row("a", "Kiriha one"), row("b", "Kiriha two")];
+            let (config, handle, _) = fixture(vec![
+                json!({"searchScope":"all-containers","searchedContainers":["memories"],"spaceDiscoveryComplete":true,"results":rows}),
+            ]);
+            let result = search_index(&config, &json!({"query":"Kiriha","limit":1})).unwrap();
+            handle.join().unwrap();
+            assert_eq!(result["total"], 1);
+        }
+
+        #[test]
+        fn an_invalid_global_response_is_an_error() {
+            let (config, handle, _) = fixture(vec![json!({"searchScope":"all-containers","results":[]})]);
+            let error = search_index(&config, &json!({"query":"Kiriha"})).unwrap_err();
+            handle.join().unwrap();
+            assert_eq!(error.to_string(), "Invalid global memory search response");
+        }
+    }
+
+    mod request {
+        use super::*;
+
+        fn state_config(config: &mut Config) -> std::path::PathBuf {
+            let dir = std::env::temp_dir().join(format!("remnifold-search-request-{}", uuid::Uuid::new_v4()));
+            config.roots.state = dir.clone();
+            dir
+        }
+        fn deadline() -> Value {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
+            json!({"deadlineEpochMs": now + 9000})
+        }
+
+        #[test]
+        fn a_call_without_a_deadline_sends_once_and_returns_the_error() {
+            let (config, handle, requests) = fixture(vec![json!({"__status":503,"error":"busy"})]);
+            let result = request(&config, "/v3/x", None, &json!({}));
+            handle.join().unwrap();
+            assert!(result.is_err());
+            assert_eq!(requests.lock().unwrap().len(), 1);
+        }
+
+        #[test]
+        fn the_method_follows_the_body() {
+            let (config, handle, requests) = fixture(vec![json!({"ok":true})]);
+            request(&config, "/v3/x", Some(&json!({"a":1})), &json!({})).unwrap();
+            handle.join().unwrap();
+            assert_eq!(requests.lock().unwrap()[0]["body"], json!({"a":1}));
+        }
+
+        #[test]
+        fn a_call_with_a_deadline_returns_the_response() {
+            let (mut config, handle, _) = fixture(vec![json!({"ok":true})]);
+            let dir = state_config(&mut config);
+            let result = request(&config, "/v3/x", None, &deadline()).unwrap();
+            handle.join().unwrap();
+            discard(&dir);
+            assert_eq!(result, json!({"ok":true}));
+        }
+
+        #[test]
+        fn a_temporary_error_is_retried_within_the_deadline() {
+            let (mut config, handle, requests) =
+                fixture(vec![json!({"__status":503,"error":"busy"}), json!({"ok":true})]);
+            let dir = state_config(&mut config);
+            let result = request(&config, "/v3/x", None, &deadline()).unwrap();
+            handle.join().unwrap();
+            discard(&dir);
+            assert_eq!(result, json!({"ok":true}));
+            assert_eq!(requests.lock().unwrap().len(), 2);
+        }
+
+        #[test]
+        fn a_permanent_error_is_not_retried() {
+            let (mut config, handle, requests) = fixture(vec![json!({"__status":400,"error":"bad"})]);
+            let dir = state_config(&mut config);
+            let result = request(&config, "/v3/x", None, &deadline());
+            handle.join().unwrap();
+            discard(&dir);
+            assert!(result.is_err());
+            assert_eq!(requests.lock().unwrap().len(), 1);
+        }
+
+        #[test]
+        fn an_expired_deadline_fails_before_sending() {
+            let result = request(&offline_config(), "/v3/x", None, &json!({"deadlineEpochMs":1}));
+            assert_eq!(result.unwrap_err().to_string(), "Memory request deadline exceeded");
+        }
     }
 }

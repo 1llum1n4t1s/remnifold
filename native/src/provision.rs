@@ -2834,4 +2834,2000 @@ mod tests {
             thread.join().unwrap();
         }
     }
+
+    // Direct tests for the decision logic. `Script` replays canned Cloudflare replies.
+    fn message<T>(result: Result<T>) -> String {
+        match result {
+            Ok(_) => panic!("expected an error"),
+            Err(error) => error.to_string(),
+        }
+    }
+    fn failed(stage: &str) -> String {
+        format!(
+            "Server setup failed while {stage}. No credentials were printed; rerun the same command to resume."
+        )
+    }
+    fn ok(result: Value) -> Value {
+        json!({"success":true,"result":result})
+    }
+    fn scratch() -> PathBuf {
+        env::temp_dir().join(format!("remnifold-provision-{}", uuid::Uuid::new_v4()))
+    }
+    struct Script {
+        queue: RefCell<std::collections::VecDeque<Value>>,
+        routes: Vec<(&'static str, Value)>,
+        calls: RefCell<Vec<(String, String, Option<Value>)>>,
+        sql: RefCell<Vec<(String, String)>>,
+    }
+    impl Script {
+        fn new(queue: Vec<Value>, routes: Vec<(&'static str, Value)>) -> Self {
+            Self {
+                queue: RefCell::new(queue.into()),
+                routes,
+                calls: RefCell::new(vec![]),
+                sql: RefCell::new(vec![]),
+            }
+        }
+        fn queued(queue: Vec<Value>) -> Self {
+            Self::new(queue, vec![])
+        }
+        fn routed(routes: Vec<(&'static str, Value)>) -> Self {
+            Self::new(vec![], routes)
+        }
+        fn requests(&self) -> Vec<String> {
+            self.calls
+                .borrow()
+                .iter()
+                .map(|(m, p, _)| format!("{m} {p}"))
+                .collect()
+        }
+        fn body(&self, index: usize) -> Value {
+            self.calls.borrow()[index].2.clone().expect("request body")
+        }
+    }
+    impl Transport for Script {
+        fn api(&self, m: &str, p: &str, b: Option<Value>) -> Result<Value> {
+            self.calls.borrow_mut().push((m.into(), p.into(), b));
+            if let Some(reply) = self.queue.borrow_mut().pop_front() {
+                return Ok(reply);
+            }
+            let path = p.split('?').next().unwrap();
+            let (_, result) = self
+                .routes
+                .iter()
+                .find(|(suffix, _)| path.ends_with(suffix))
+                .unwrap_or_else(|| panic!("unexpected request {m} {p}"));
+            Ok(ok(result.clone()))
+        }
+        fn upload(&self, _: &str, _: Value) -> Result<()> {
+            Ok(())
+        }
+        fn sql_upload(&self, url: &str, sql: &str) -> Result<()> {
+            self.sql.borrow_mut().push((url.into(), sql.into()));
+            Ok(())
+        }
+        fn verify(&self, _: &str, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    mod parse_arguments {
+        use super::*;
+        fn parsed(xs: &[&str]) -> Options {
+            parse(&args(xs)).expect("arguments should parse")
+        }
+        fn rejected(xs: &[&str]) -> String {
+            message(parse(&args(xs)))
+        }
+        const NAME_RULE: &str =
+            "Resource names must contain 1-63 lowercase letters, digits, or hyphens.";
+        const MISSING: &str = "Missing option value. Use server-setup --help.";
+        const HTTPS: &str = "--base-url must use HTTPS (HTTP is accepted only for localhost), without credentials, query or fragment.";
+
+        #[test]
+        fn no_arguments_use_the_default_key_variable() {
+            let o = parsed(&[]);
+            assert_eq!(
+                (o.apply, o.help, o.token_stdin, o.key_env.as_str()),
+                (false, false, false, "REMNIFOLD_API_KEY")
+            );
+        }
+        #[test]
+        fn flags_without_values() {
+            let o = parsed(&["--apply", "--token-stdin", "-h"]);
+            assert_eq!((o.apply, o.token_stdin, o.help), (true, true, true));
+        }
+        #[test]
+        fn the_long_help_flag() {
+            assert!(parsed(&["--help"]).help);
+        }
+        #[test]
+        fn every_value_option() {
+            let config = env::temp_dir().join("r3-config.json");
+            let state = env::temp_dir().join("r3-state.json");
+            let o = parse(&[
+                "--worker-name".to_owned(),
+                "w".to_owned(),
+                "--database-name".to_owned(),
+                "d".to_owned(),
+                "--vector-index-name".to_owned(),
+                "v".to_owned(),
+                "--account-id".to_owned(),
+                "acct-1".to_owned(),
+                "--config".to_owned(),
+                config.to_string_lossy().into_owned(),
+                "--state".to_owned(),
+                state.to_string_lossy().into_owned(),
+                "--location".to_owned(),
+                "weur".to_owned(),
+                "--api-key-env".to_owned(),
+                "MY_KEY".to_owned(),
+                "--base-url".to_owned(),
+                "https://example.test/".to_owned(),
+            ])
+            .unwrap();
+            assert_eq!(
+                (
+                    o.worker.as_deref(),
+                    o.database.as_deref(),
+                    o.vector.as_deref(),
+                    o.account.as_deref(),
+                    o.config.as_ref(),
+                    o.state.as_ref(),
+                    o.location.as_deref(),
+                    o.key_env.as_str(),
+                    o.base.as_deref(),
+                ),
+                (
+                    Some("w"),
+                    Some("d"),
+                    Some("v"),
+                    Some("acct-1"),
+                    Some(&config),
+                    Some(&state),
+                    Some("weur"),
+                    "MY_KEY",
+                    Some("https://example.test"),
+                )
+            );
+        }
+        #[test]
+        fn a_value_option_at_the_end() {
+            assert_eq!(rejected(&["--worker-name"]), MISSING);
+        }
+        #[test]
+        fn a_value_option_followed_by_a_flag() {
+            assert_eq!(rejected(&["--worker-name", "--apply"]), MISSING);
+        }
+        #[test]
+        fn a_bare_word() {
+            assert_eq!(rejected(&["extra"]), MISSING);
+        }
+        #[test]
+        fn an_unknown_option_with_a_value() {
+            assert_eq!(
+                rejected(&["--profile", "legacy"]),
+                "Unknown server-setup option. Use server-setup --help."
+            );
+        }
+        #[test]
+        fn the_longest_valid_name() {
+            let name = "a".repeat(63);
+            assert_eq!(
+                parsed(&["--worker-name", name.as_str()]).worker.as_deref(),
+                Some(name.as_str())
+            );
+        }
+        #[test]
+        fn a_name_with_digits_and_inner_hyphens() {
+            assert_eq!(
+                parsed(&["--database-name", "a-1-b"]).database.as_deref(),
+                Some("a-1-b")
+            );
+        }
+        #[test]
+        fn names_outside_the_rule_for_each_resource() {
+            let too_long = "a".repeat(64);
+            for flag in ["--worker-name", "--database-name", "--vector-index-name"] {
+                for bad in [
+                    "",
+                    "Upper",
+                    "-lead",
+                    "trail-",
+                    "under_score",
+                    "日本語",
+                    too_long.as_str(),
+                ] {
+                    assert_eq!(rejected(&[flag, bad]), NAME_RULE, "{flag} {bad}");
+                }
+            }
+        }
+        #[test]
+        fn a_key_variable_starting_with_an_underscore_or_containing_digits() {
+            assert_eq!(parsed(&["--api-key-env", "_A1b"]).key_env.as_str(), "_A1b");
+        }
+        #[test]
+        fn key_variables_outside_the_rule() {
+            for bad in ["", "1BAD", "BAD-NAME", "A B"] {
+                assert_eq!(
+                    rejected(&["--api-key-env", bad]),
+                    "--api-key-env must be a valid environment variable name.",
+                    "{bad}"
+                );
+            }
+        }
+        #[test]
+        fn every_supported_location_and_jurisdiction() {
+            for location in ["weur", "eeur", "apac", "oc", "wnam", "enam"] {
+                assert_eq!(
+                    parsed(&["--location", location]).location.as_deref(),
+                    Some(location)
+                );
+            }
+            for jurisdiction in ["eu", "fedramp", "us"] {
+                assert_eq!(
+                    parsed(&["--jurisdiction", jurisdiction])
+                        .jurisdiction
+                        .as_deref(),
+                    Some(jurisdiction)
+                );
+            }
+        }
+        #[test]
+        fn an_unsupported_location() {
+            assert_eq!(
+                rejected(&["--location", "mars"]),
+                "Unsupported D1 location."
+            );
+        }
+        #[test]
+        fn an_unsupported_jurisdiction() {
+            assert_eq!(
+                rejected(&["--jurisdiction", "mars"]),
+                "Unsupported D1 jurisdiction."
+            );
+        }
+        #[test]
+        fn location_and_jurisdiction_together() {
+            assert_eq!(
+                rejected(&["--location", "apac", "--jurisdiction", "eu"]),
+                "Use either --location or --jurisdiction, not both."
+            );
+        }
+        #[test]
+        fn account_ids_outside_the_rule() {
+            for bad in ["", "bad id", "a_b"] {
+                assert_eq!(
+                    rejected(&["--account-id", bad]),
+                    "Invalid Cloudflare account ID.",
+                    "{bad:?}"
+                );
+            }
+        }
+        #[test]
+        fn relative_config_and_state_paths() {
+            for flag in ["--config", "--state"] {
+                assert_eq!(
+                    rejected(&[flag, "relative.json"]),
+                    "Configuration and state paths must be absolute.",
+                    "{flag}"
+                );
+            }
+        }
+        #[test]
+        fn base_urls_that_are_not_absolute() {
+            assert_eq!(
+                rejected(&["--base-url", "example.test"]),
+                "--base-url must be an absolute HTTPS URL."
+            );
+        }
+        #[test]
+        fn base_urls_outside_the_transport_rule() {
+            for bad in [
+                "http://example.com",
+                "ftp://example.com",
+                "https://user@example.com",
+                "https://:secret@example.com",
+                "https://example.com/?q=1",
+                "https://example.com/#frag",
+            ] {
+                assert_eq!(rejected(&["--base-url", bad]), HTTPS, "{bad}");
+            }
+        }
+        #[test]
+        fn plain_http_is_accepted_for_loopback_hosts() {
+            for ok_url in ["http://localhost:9000", "http://127.0.0.1:9000/"] {
+                assert_eq!(
+                    parsed(&["--base-url", ok_url]).base.as_deref(),
+                    Some(ok_url.trim_end_matches('/'))
+                );
+            }
+        }
+    }
+
+    mod list_pages {
+        use super::*;
+        #[test]
+        fn a_reply_without_result_info_is_one_page() {
+            let t = Script::queued(vec![ok(json!([{"id":1}]))]);
+            assert_eq!(list(&t, "/x").unwrap(), vec![json!({"id":1})]);
+            assert_eq!(t.requests(), vec!["GET /x?page=1&per_page=100"]);
+        }
+        #[test]
+        fn a_path_that_already_has_a_query() {
+            let t = Script::queued(vec![ok(json!([]))]);
+            list(&t, "/zones?account.id=a").unwrap();
+            assert_eq!(
+                t.requests(),
+                vec!["GET /zones?account.id=a&page=1&per_page=100"]
+            );
+        }
+        #[test]
+        fn total_pages_drive_the_page_count() {
+            let page =
+                |row: u64| json!({"success":true,"result":[row],"result_info":{"total_pages":2}});
+            let t = Script::queued(vec![page(1), page(2)]);
+            assert_eq!(list(&t, "/x").unwrap(), vec![json!(1), json!(2)]);
+            assert_eq!(
+                t.requests(),
+                vec!["GET /x?page=1&per_page=100", "GET /x?page=2&per_page=100"]
+            );
+        }
+        #[test]
+        fn a_short_page_without_total_pages_is_the_last() {
+            let t = Script::queued(vec![
+                json!({"success":true,"result":[1,2],"result_info":{}}),
+            ]);
+            assert_eq!(list(&t, "/x").unwrap(), vec![json!(1), json!(2)]);
+            assert_eq!(t.requests().len(), 1);
+        }
+        #[test]
+        fn a_full_page_without_total_pages_continues() {
+            let full: Vec<u64> = (0..100).collect();
+            let t = Script::queued(vec![
+                json!({"success":true,"result":full,"result_info":{}}),
+                json!({"success":true,"result":[100],"result_info":{}}),
+            ]);
+            assert_eq!(list(&t, "/x").unwrap().len(), 101);
+            assert_eq!(t.requests().len(), 2);
+        }
+        #[test]
+        fn a_result_that_is_not_an_array() {
+            let t = Script::queued(vec![ok(json!({}))]);
+            assert_eq!(message(list(&t, "/x")), failed("reading resource list"));
+        }
+        #[test]
+        fn endless_pages_stop_at_the_page_limit() {
+            let endless = json!({"success":true,"result":[],"result_info":{"total_pages":5000}});
+            let t = Script::queued(vec![endless; 1000]);
+            assert_eq!(
+                message(list(&t, "/x")),
+                "Cloudflare resource listing exceeded the page limit."
+            );
+            assert_eq!(t.requests().len(), 1000);
+        }
+    }
+
+    mod migration_statements {
+        use super::*;
+        const TABLE: &str = "\"d1_migrations\"";
+        fn rows(names: &[&str]) -> Value {
+            ok(
+                json!([{"success":true,"results":names.iter().map(|n| json!({"name":n})).collect::<Vec<_>>()}]),
+            )
+        }
+        fn inserts(sql: &str, table: &str) -> usize {
+            sql.matches(&format!("INSERT INTO {table}(name) VALUES ('"))
+                .count()
+        }
+        #[test]
+        fn a_missing_ledger_applies_every_migration_after_one_create() {
+            let t = Script::queued(vec![rows(&[])]);
+            let sql = migration_sql_table(&t, "/p", "id", "d1_migrations").unwrap();
+            assert_eq!(
+                (
+                    sql.starts_with(&format!(
+                        "CREATE TABLE IF NOT EXISTS {TABLE} (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL);\n"
+                    )),
+                    sql.matches(&format!("CREATE TABLE IF NOT EXISTS {TABLE} ")).count(),
+                    inserts(&sql, TABLE),
+                ),
+                (true, 1, crate::embedded::MIGRATIONS.len())
+            );
+        }
+        #[test]
+        fn a_missing_ledger_asks_only_for_the_table_name() {
+            let t = Script::queued(vec![rows(&[])]);
+            migration_sql_table(&t, "/p", "id", "d1_migrations").unwrap();
+            assert_eq!(t.requests(), vec!["POST /p/d1/database/id/query"]);
+        }
+        #[test]
+        fn a_ledger_with_every_migration_needs_no_sql() {
+            let names: Vec<&str> = crate::embedded::MIGRATIONS
+                .iter()
+                .map(|(n, _)| *n)
+                .collect();
+            let t = Script::queued(vec![rows(&["d1_migrations"]), rows(&names)]);
+            assert_eq!(
+                migration_sql_table(&t, "/p", "id", "d1_migrations").unwrap(),
+                ""
+            );
+        }
+        #[test]
+        fn a_ledger_with_the_first_migration_skips_only_that_one() {
+            let (first, _) = crate::embedded::MIGRATIONS[0];
+            let t = Script::queued(vec![rows(&["d1_migrations"]), rows(&[first])]);
+            let sql = migration_sql_table(&t, "/p", "id", "d1_migrations").unwrap();
+            assert_eq!(
+                (
+                    inserts(&sql, TABLE),
+                    sql.contains(&format!("VALUES ('{first}')"))
+                ),
+                (crate::embedded::MIGRATIONS.len() - 1, false)
+            );
+        }
+        #[test]
+        fn a_table_name_with_quotes_is_escaped_in_both_statements() {
+            let t = Script::queued(vec![rows(&["we\"ird'name"]), rows(&[])]);
+            let sql = migration_sql_table(&t, "/p", "id", "we\"ird'name").unwrap();
+            assert_eq!(
+                (
+                    t.body(0)["sql"].clone(),
+                    t.body(1)["sql"].clone(),
+                    sql.starts_with("CREATE TABLE IF NOT EXISTS \"we\"\"ird'name\" ("),
+                ),
+                (
+                    json!(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name='we\"ird''name' COLLATE NOCASE"
+                    ),
+                    json!("SELECT name FROM \"we\"\"ird'name\""),
+                    true
+                )
+            );
+        }
+        #[test]
+        fn an_empty_table_name() {
+            let t = Script::queued(vec![]);
+            assert_eq!(
+                message(migration_sql_table(&t, "/p", "id", "")),
+                "Invalid migrations_table setting."
+            );
+        }
+        #[test]
+        fn a_query_reply_with_a_failed_statement() {
+            let t = Script::queued(vec![ok(json!([{"success":false,"results":[]}]))]);
+            assert_eq!(
+                message(migration_sql_table(&t, "/p", "id", "d1_migrations")),
+                failed("executing D1 query")
+            );
+        }
+        #[test]
+        fn a_query_reply_without_statements() {
+            let t = Script::queued(vec![ok(json!([]))]);
+            assert_eq!(
+                message(migration_sql_table(&t, "/p", "id", "d1_migrations")),
+                failed("executing D1 query")
+            );
+        }
+        #[test]
+        fn a_query_reply_that_is_not_an_array() {
+            let t = Script::queued(vec![ok(json!({}))]);
+            assert_eq!(
+                message(migration_sql_table(&t, "/p", "id", "d1_migrations")),
+                failed("reading D1 query")
+            );
+        }
+    }
+
+    mod migration_import {
+        use super::*;
+        fn pending() -> Vec<Value> {
+            vec![ok(json!([{"success":true,"results":[]}]))]
+        }
+        fn script(replies: Vec<Value>) -> Script {
+            let mut queue = pending();
+            queue.extend(replies);
+            Script::queued(queue)
+        }
+        fn is_md5(text: &str) -> bool {
+            text.len() == 32 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        }
+        #[test]
+        fn a_fully_applied_ledger_makes_no_import_request() {
+            let names: Vec<Value> = crate::embedded::MIGRATIONS
+                .iter()
+                .map(|(n, _)| json!({"name":n}))
+                .collect();
+            let t = Script::queued(vec![
+                ok(json!([{"success":true,"results":[{"name":"d1_migrations"}]}])),
+                ok(json!([{"success":true,"results":names}])),
+            ]);
+            migrate_table(&t, "/p", "id", "d1_migrations").unwrap();
+            assert_eq!(t.requests(), vec!["POST /p/d1/database/id/query"; 2]);
+        }
+        #[test]
+        fn an_upload_url_is_followed_by_ingest_with_the_same_etag() {
+            let t = script(vec![
+                ok(json!({"upload_url":"https://x.r2.cloudflarestorage.com/a","filename":"f.sql"})),
+                ok(json!({"status":"complete","success":true})),
+            ]);
+            migrate_table(&t, "/p", "id", "d1_migrations").unwrap();
+            let etag = t.body(1)["etag"].as_str().unwrap().to_owned();
+            assert_eq!(
+                (
+                    is_md5(&etag),
+                    t.body(1)["action"].clone(),
+                    t.body(2),
+                    t.sql.borrow()[0].0.clone(),
+                ),
+                (
+                    true,
+                    json!("init"),
+                    json!({"action":"ingest","etag":etag,"filename":"f.sql"}),
+                    "https://x.r2.cloudflarestorage.com/a".to_owned()
+                )
+            );
+        }
+        #[test]
+        fn the_uploaded_sql_creates_the_ledger_first() {
+            let t = script(vec![
+                ok(json!({"upload_url":"https://x.r2.cloudflarestorage.com/a","filename":"f.sql"})),
+                ok(json!({"status":"complete","success":true})),
+            ]);
+            migrate_table(&t, "/p", "id", "d1_migrations").unwrap();
+            assert!(
+                t.sql.borrow()[0]
+                    .1
+                    .starts_with("CREATE TABLE IF NOT EXISTS \"d1_migrations\"")
+            );
+        }
+        #[test]
+        fn an_init_reply_that_is_already_complete_uploads_nothing() {
+            let t = script(vec![ok(json!({"status":"complete","success":true}))]);
+            migrate_table(&t, "/p", "id", "d1_migrations").unwrap();
+            assert_eq!(t.sql.borrow().len(), 0);
+        }
+        #[test]
+        fn an_upload_url_without_a_filename() {
+            let t = script(vec![ok(
+                json!({"upload_url":"https://x.r2.cloudflarestorage.com/a"}),
+            )]);
+            assert_eq!(
+                message(migrate_table(&t, "/p", "id", "d1_migrations")),
+                failed("initializing D1 import")
+            );
+        }
+        #[test]
+        fn an_error_status() {
+            let t = script(vec![ok(json!({"status":"error"}))]);
+            assert_eq!(
+                message(migrate_table(&t, "/p", "id", "d1_migrations")),
+                failed("applying D1 migrations")
+            );
+        }
+        #[test]
+        fn statuses_that_are_neither_pending_nor_complete() {
+            for reply in [
+                json!({"status":"complete","success":false}),
+                json!({"status":"mystery"}),
+                json!({}),
+            ] {
+                let t = script(vec![ok(reply.clone())]);
+                assert_eq!(
+                    message(migrate_table(&t, "/p", "id", "d1_migrations")),
+                    failed("reading D1 import status"),
+                    "{reply}"
+                );
+            }
+        }
+        #[test]
+        fn a_pending_status_without_a_bookmark() {
+            let t = script(vec![ok(json!({"status":"active"}))]);
+            assert_eq!(
+                message(migrate_table(&t, "/p", "id", "d1_migrations")),
+                failed("reading D1 import bookmark")
+            );
+        }
+        #[test]
+        fn an_empty_table_name_is_rejected_before_any_request() {
+            let t = Script::queued(vec![]);
+            assert_eq!(
+                message(migrate_table(&t, "/p", "id", "")),
+                "Invalid migrations_table setting."
+            );
+        }
+    }
+
+    mod worker_metadata {
+        use super::*;
+        fn build(config: Value, key: Option<&str>, existing: Value) -> Result<Value> {
+            metadata_existing(&config, "d1-id", "vec", key, &existing)
+        }
+        fn built(config: Value) -> Value {
+            build(config, None, json!({})).unwrap()
+        }
+        fn base_bindings() -> Vec<Value> {
+            vec![
+                json!({"name":"DB","type":"d1","id":"d1-id"}),
+                json!({"name":"MEMORY_VECTORS","type":"vectorize","index_name":"vec"}),
+                json!({"name":"AI","type":"ai"}),
+            ]
+        }
+        fn with_default_mode(mut bindings: Vec<Value>) -> Vec<Value> {
+            bindings.push(json!({"name":"AI_ENRICHMENT_MODE","type":"plain_text","text":"on"}));
+            bindings
+        }
+        #[test]
+        fn an_empty_configuration() {
+            assert_eq!(
+                built(json!({})),
+                json!({
+                    "main_module":"worker.js",
+                    "bindings":with_default_mode(base_bindings()),
+                    "keep_bindings":["secret_text","secret_key"],
+                    "compatibility_date":"2026-09-02",
+                    "observability":{"enabled":true,"logs":{"enabled":true,"head_sampling_rate":1}}
+                })
+            );
+        }
+        #[test]
+        fn the_owner_key_is_a_secret_binding() {
+            let m = build(json!({}), Some("k"), json!({})).unwrap();
+            assert_eq!(
+                m["bindings"][3],
+                json!({"name":"MEMORY_API_KEY","type":"secret_text","text":"k"})
+            );
+        }
+        #[test]
+        fn configured_fields_win_over_the_existing_worker() {
+            let m = build(
+                json!({"compatibility_date":"2030-01-01","tags":["a"]}),
+                None,
+                json!({"compatibility_date":"2020-01-01","logpush":true,"tags":["b"]}),
+            )
+            .unwrap();
+            assert_eq!(
+                (
+                    m["compatibility_date"].clone(),
+                    m["logpush"].clone(),
+                    m["tags"].clone()
+                ),
+                (json!("2030-01-01"), json!(true), json!(["a"]))
+            );
+        }
+        #[test]
+        fn existing_observability_replaces_the_default() {
+            let m = build(json!({}), None, json!({"observability":{"enabled":false}})).unwrap();
+            assert_eq!(m["observability"], json!({"enabled":false}));
+        }
+        #[test]
+        fn assets_on_the_existing_worker() {
+            for existing in [json!({"assets":{}}), json!({"has_assets":true})] {
+                assert_eq!(
+                    message(build(json!({}), None, existing.clone())),
+                    "Existing Worker assets are unsupported; setup stopped before changes.",
+                    "{existing}"
+                );
+            }
+        }
+        #[test]
+        fn null_assets_are_not_assets() {
+            assert!(build(json!({}), None, json!({"assets":null,"has_assets":false})).is_ok());
+        }
+        #[test]
+        fn additional_d1_and_vectorize_bindings() {
+            let m = built(json!({
+                "d1_databases":[{"binding":"DB","database_id":"ignored"},{"binding":"AUX","database_id":"aux-id"}],
+                "vectorize":[{"binding":"MEMORY_VECTORS","index_name":"ignored"},{"binding":"AUXV","index_name":"aux-index"}]
+            }));
+            assert_eq!(
+                m["bindings"],
+                json!(with_default_mode({
+                    let mut b = base_bindings();
+                    b.push(json!({"name":"AUX","type":"d1","id":"aux-id"}));
+                    b.push(json!({"name":"AUXV","type":"vectorize","index_name":"aux-index"}));
+                    b
+                }))
+            );
+        }
+        #[test]
+        fn an_additional_d1_binding_without_a_valid_id() {
+            for row in [
+                json!({"binding":"AUX"}),
+                json!({"binding":"AUX","database_id":"bad id"}),
+            ] {
+                assert_eq!(
+                    message(build(json!({"d1_databases":[row]}), None, json!({}))),
+                    failed("validating additional D1 binding")
+                );
+            }
+        }
+        #[test]
+        fn an_additional_vectorize_binding_without_a_valid_name() {
+            for row in [
+                json!({"binding":"AUXV"}),
+                json!({"binding":"AUXV","index_name":"Bad"}),
+            ] {
+                assert_eq!(
+                    message(build(json!({"vectorize":[row]}), None, json!({}))),
+                    failed("validating additional Vectorize binding")
+                );
+            }
+        }
+        #[test]
+        fn a_d1_row_without_a_binding_name() {
+            assert_eq!(
+                message(build(json!({"d1_databases":[{}]}), None, json!({}))),
+                failed("validating binding name")
+            );
+        }
+        #[test]
+        fn kv_r2_and_service_bindings_keep_their_optional_fields() {
+            let m = built(json!({
+                "kv_namespaces":[{"binding":"KV","id":"kv-id"}],
+                "r2_buckets":[{"binding":"BUCKET","bucket_name":"files","jurisdiction":"eu"}],
+                "services":[{"binding":"SVC","service":"other","environment":"staging","entrypoint":"Main"}]
+            }));
+            assert_eq!(
+                m["bindings"].as_array().unwrap()[3..6].to_vec(),
+                vec![
+                    json!({"name":"KV","type":"kv_namespace","namespace_id":"kv-id"}),
+                    json!({"name":"BUCKET","type":"r2_bucket","bucket_name":"files","jurisdiction":"eu"}),
+                    json!({"name":"SVC","type":"service","service":"other","environment":"staging","entrypoint":"Main"}),
+                ]
+            );
+        }
+        #[test]
+        fn a_kv_binding_without_its_target() {
+            assert_eq!(
+                message(build(
+                    json!({"kv_namespaces":[{"binding":"KV"}]}),
+                    None,
+                    json!({})
+                )),
+                failed("validating configured binding")
+            );
+        }
+        #[test]
+        fn a_kv_binding_with_an_empty_target() {
+            assert_eq!(
+                message(build(
+                    json!({"kv_namespaces":[{"binding":"KV","id":""}]}),
+                    None,
+                    json!({})
+                )),
+                failed("validating configured binding")
+            );
+        }
+        #[test]
+        fn a_queue_producer_with_a_delivery_delay() {
+            let m = built(
+                json!({"queues":{"producers":[{"binding":"Q","queue":"jobs","delivery_delay":30}]}}),
+            );
+            assert_eq!(
+                m["bindings"][3],
+                json!({"name":"Q","type":"queue","queue_name":"jobs","delivery_delay":30})
+            );
+        }
+        #[test]
+        fn a_queue_producer_without_a_queue_name() {
+            assert_eq!(
+                message(build(
+                    json!({"queues":{"producers":[{"binding":"Q"}]}}),
+                    None,
+                    json!({})
+                )),
+                failed("validating Queue producer binding")
+            );
+        }
+        #[test]
+        fn string_vars_are_plain_text_and_other_vars_are_json() {
+            let m = built(json!({"vars":{"A":"text","B":{"n":1}}}));
+            assert_eq!(
+                m["bindings"].as_array().unwrap()[3..5].to_vec(),
+                vec![
+                    json!({"name":"A","type":"plain_text","text":"text"}),
+                    json!({"name":"B","type":"json","json":{"n":1}}),
+                ]
+            );
+        }
+        #[test]
+        fn an_existing_enrichment_mode_is_kept() {
+            let m = build(
+                json!({}),
+                None,
+                json!({"bindings":[{"name":"AI_ENRICHMENT_MODE","type":"plain_text","text":"off"}]}),
+            )
+            .unwrap();
+            assert_eq!(
+                m["bindings"][0],
+                json!({"name":"AI_ENRICHMENT_MODE","type":"plain_text","text":"off"})
+            );
+        }
+        #[test]
+        fn existing_secrets_are_not_resent() {
+            let m = build(
+                json!({}),
+                None,
+                json!({"bindings":[{"name":"OLD","type":"secret_text"},{"name":"KEY","type":"secret_key"}]}),
+            )
+            .unwrap();
+            assert_eq!(m["bindings"], json!(with_default_mode(base_bindings())));
+        }
+        #[test]
+        fn a_supplied_binding_replaces_the_existing_one_of_the_same_name() {
+            let m = build(
+                json!({}),
+                None,
+                json!({"bindings":[{"name":"DB","type":"d1","id":"old"},{"name":"X","type":"plain_text","text":"x"}]}),
+            )
+            .unwrap();
+            assert_eq!(
+                m["bindings"].as_array().unwrap()[0],
+                json!({"name":"X","type":"plain_text","text":"x"})
+            );
+        }
+        #[test]
+        fn an_existing_binding_without_a_type() {
+            assert_eq!(
+                message(build(json!({}), None, json!({"bindings":[{"name":"X"}]}))),
+                failed("reading existing binding")
+            );
+        }
+        #[test]
+        fn an_existing_binding_of_an_unsupported_type() {
+            assert_eq!(
+                message(build(
+                    json!({}),
+                    None,
+                    json!({"bindings":[{"name":"X","type":"durable_object_namespace"}]})
+                )),
+                "Existing Worker has an unsupported binding type; setup stopped before changes."
+            );
+        }
+        #[test]
+        fn a_reserved_var_name() {
+            // validate_binding_names rejects this first; the guard inside is a second line of defence.
+            assert_eq!(
+                message(build(json!({"vars":{"DB":"x"}}), None, json!({}))),
+                "Configuration vars conflict with a required or configured binding; setup stopped before changes."
+            );
+        }
+        #[test]
+        fn an_unsupported_top_level_field_stops_before_building() {
+            assert_eq!(
+                message(build(json!({"unknown":1}), None, json!({}))),
+                "Configuration contains an unsupported Worker setting; setup stopped before changes."
+            );
+        }
+    }
+
+    mod binding_names {
+        use super::*;
+        const DUPLICATE: &str =
+            "Configuration has a reserved or duplicate binding name; setup stopped before changes.";
+        fn names(config: Value) -> Result<()> {
+            validate_binding_names(&config, &json!({}))
+        }
+        fn remote(bindings: Value) -> Result<()> {
+            validate_binding_names(&json!({}), &json!({"bindings":bindings}))
+        }
+        #[test]
+        fn an_empty_configuration_and_worker() {
+            assert!(names(json!({})).is_ok());
+        }
+        #[test]
+        fn the_required_primary_bindings_in_their_own_fields() {
+            assert!(
+                names(json!({
+                    "d1_databases":[{"binding":"DB"}],
+                    "vectorize":[{"binding":"MEMORY_VECTORS"}]
+                }))
+                .is_ok()
+            );
+        }
+        #[test]
+        fn a_required_name_in_the_wrong_field() {
+            for config in [
+                json!({"kv_namespaces":[{"binding":"DB"}]}),
+                json!({"d1_databases":[{"binding":"MEMORY_VECTORS"}]}),
+                json!({"vectorize":[{"binding":"DB"}]}),
+                json!({"services":[{"binding":"AI"}]}),
+                json!({"r2_buckets":[{"binding":"MEMORY_API_KEY"}]}),
+            ] {
+                assert_eq!(message(names(config.clone())), DUPLICATE, "{config}");
+            }
+        }
+        #[test]
+        fn the_same_name_in_two_fields() {
+            assert_eq!(
+                message(names(json!({
+                    "kv_namespaces":[{"binding":"X"}],
+                    "r2_buckets":[{"binding":"X"}]
+                }))),
+                DUPLICATE
+            );
+        }
+        #[test]
+        fn the_same_name_twice_in_one_field() {
+            assert_eq!(
+                message(names(
+                    json!({"d1_databases":[{"binding":"DB"},{"binding":"DB"}]})
+                )),
+                DUPLICATE
+            );
+        }
+        #[test]
+        fn rows_without_a_usable_binding_name() {
+            for row in [json!({}), json!({"binding":""}), json!({"binding":5})] {
+                assert_eq!(
+                    message(names(json!({"kv_namespaces":[row]}))),
+                    failed("validating binding name")
+                );
+            }
+        }
+        #[test]
+        fn queue_producers_use_the_same_namespace() {
+            assert_eq!(
+                message(names(json!({
+                    "kv_namespaces":[{"binding":"X"}],
+                    "queues":{"producers":[{"binding":"X"}]}
+                }))),
+                DUPLICATE
+            );
+        }
+        #[test]
+        fn a_reserved_queue_binding() {
+            assert_eq!(
+                message(names(json!({"queues":{"producers":[{"binding":"DB"}]}}))),
+                DUPLICATE
+            );
+        }
+        #[test]
+        fn a_queue_binding_without_a_name() {
+            assert_eq!(
+                message(names(json!({"queues":{"producers":[{}]}}))),
+                failed("validating Queue binding name")
+            );
+        }
+        #[test]
+        fn vars_that_collide_with_bindings_or_secrets() {
+            for config in [
+                json!({"vars":{"MEMORY_API_KEY":"x"}}),
+                json!({"kv_namespaces":[{"binding":"X"}],"vars":{"X":"x"}}),
+            ] {
+                assert_eq!(
+                    message(names(config.clone())),
+                    "Configuration vars conflict with a required or configured binding; setup stopped before changes.",
+                    "{config}"
+                );
+            }
+        }
+        #[test]
+        fn a_renamed_ai_binding() {
+            assert_eq!(
+                message(names(json!({"ai":{"binding":"BRAIN"}}))),
+                "The required AI binding cannot be renamed."
+            );
+        }
+        #[test]
+        fn the_standard_ai_binding_name() {
+            assert!(names(json!({"ai":{"binding":"AI"}})).is_ok());
+        }
+        #[test]
+        fn remote_bindings_without_a_name() {
+            for binding in [json!({"type":"d1"}), json!({"name":"","type":"d1"})] {
+                assert_eq!(
+                    message(remote(json!([binding]))),
+                    failed("validating existing binding name")
+                );
+            }
+        }
+        #[test]
+        fn duplicate_remote_names() {
+            assert_eq!(
+                message(remote(json!([
+                    {"name":"X","type":"plain_text"},
+                    {"name":"X","type":"json"}
+                ]))),
+                "Existing Worker has duplicate binding names; setup stopped before changes."
+            );
+        }
+        #[test]
+        fn required_remote_names_with_the_wrong_type() {
+            for (name, kind) in [
+                ("DB", "vectorize"),
+                ("MEMORY_VECTORS", "d1"),
+                ("AI", "d1"),
+                ("MEMORY_API_KEY", "plain_text"),
+            ] {
+                assert_eq!(
+                    message(remote(json!([{"name":name,"type":kind}]))),
+                    "Existing Worker has a conflicting required binding type; setup stopped before changes.",
+                    "{name}"
+                );
+            }
+        }
+        #[test]
+        fn required_remote_names_with_the_right_type() {
+            assert!(
+                remote(json!([
+                    {"name":"DB","type":"d1"},
+                    {"name":"MEMORY_VECTORS","type":"vectorize"},
+                    {"name":"AI","type":"ai"},
+                    {"name":"MEMORY_API_KEY","type":"secret_text"},
+                    {"name":"OTHER","type":"anything"}
+                ]))
+                .is_ok()
+            );
+        }
+    }
+
+    mod config_fields {
+        use super::*;
+        fn check(config: Value) -> Result<()> {
+            validate_config_fields(&config)
+        }
+        const TOP: &str =
+            "Configuration contains an unsupported Worker setting; setup stopped before changes.";
+        const BINDING: &str =
+            "Configured binding contains an unsupported setting; setup stopped before changes.";
+        const NESTED: &str = "Configuration contains an unsupported nested Worker setting; setup stopped before changes.";
+        #[test]
+        fn an_empty_object() {
+            assert!(check(json!({})).is_ok());
+        }
+        #[test]
+        fn a_configuration_that_is_not_an_object() {
+            for config in [json!([]), json!("text"), Value::Null] {
+                assert_eq!(message(check(config)), failed("reading configuration"));
+            }
+        }
+        #[test]
+        fn an_unknown_top_level_key() {
+            assert_eq!(message(check(json!({"main_module":"x"}))), TOP);
+        }
+        #[test]
+        fn a_fully_populated_configuration() {
+            assert!(
+                check(json!({
+                    "$schema":"s","name":"n","main":"m","account_id":"a","base_url":"https://x.test",
+                    "base_url_source":"explicit","compatibility_date":"d","compatibility_flags":[],
+                    "workers_dev":true,"preview_urls":false,"triggers":{"crons":["* * * * *"]},
+                    "vars":{"A":"b"},"ai":{"binding":"AI","remote":true},
+                    "vectorize":[{"binding":"V","index_name":"i","remote":true}],
+                    "d1_databases":[{"binding":"DB","database_id":"i","database_name":"n","migrations_dir":"m","migrations_table":"t","preview_database_id":"p","remote":true}],
+                    "observability":{},"secrets":{},"routes":[],"route":"x",
+                    "kv_namespaces":[{"binding":"K","id":"i","preview_id":"p","remote":true}],
+                    "r2_buckets":[{"binding":"R","bucket_name":"b","preview_bucket_name":"p","jurisdiction":"eu","remote":true}],
+                    "services":[{"binding":"S","service":"s","environment":"e","entrypoint":"p"}],
+                    "queues":{"producers":[{"binding":"Q","queue":"q","delivery_delay":1}]},
+                    "limits":{},"placement":{},"tail_consumers":[],"tags":[],"logpush":false,"usage_model":"standard"
+                }))
+                .is_ok()
+            );
+        }
+        #[test]
+        fn base_url_sources() {
+            assert_eq!(
+                (
+                    check(json!({"base_url_source":"explicit"})).is_ok(),
+                    check(json!({"base_url_source":"discovered"})).is_ok(),
+                    message(check(json!({"base_url_source":"guessed"}))),
+                ),
+                (true, true, "Invalid base_url_source setting.".to_owned())
+            );
+        }
+        #[test]
+        fn array_fields_that_are_not_arrays() {
+            for field in [
+                "routes",
+                "kv_namespaces",
+                "r2_buckets",
+                "services",
+                "d1_databases",
+                "vectorize",
+                "compatibility_flags",
+                "tail_consumers",
+                "tags",
+            ] {
+                assert_eq!(
+                    message(check(json!({field:{}}))),
+                    failed("validating Worker configuration array"),
+                    "{field}"
+                );
+            }
+        }
+        #[test]
+        fn object_fields_that_are_not_objects() {
+            for field in ["vars", "triggers", "queues", "ai"] {
+                assert_eq!(
+                    message(check(json!({field:[]}))),
+                    failed("validating Worker configuration object"),
+                    "{field}"
+                );
+            }
+        }
+        #[test]
+        fn flag_fields_that_are_not_booleans() {
+            for field in ["workers_dev", "preview_urls", "logpush"] {
+                assert_eq!(
+                    message(check(json!({field:"yes"}))),
+                    failed("validating Worker configuration flag"),
+                    "{field}"
+                );
+            }
+        }
+        #[test]
+        fn crons_that_are_not_nonempty_strings() {
+            for crons in [json!("x"), json!([""]), json!([5]), json!({})] {
+                assert_eq!(
+                    message(check(json!({"triggers":{"crons":crons}}))),
+                    failed("validating Worker cron configuration")
+                );
+            }
+        }
+        #[test]
+        fn queue_consumers() {
+            assert_eq!(
+                message(check(json!({"queues":{"consumers":[]}}))),
+                "Queue consumer configuration is unsupported; setup stopped before changes."
+            );
+        }
+        #[test]
+        fn binding_rows_that_are_not_objects() {
+            assert_eq!(
+                message(check(json!({"kv_namespaces":["KV"]}))),
+                failed("validating binding configuration object")
+            );
+        }
+        #[test]
+        fn unsupported_settings_in_each_binding_type() {
+            for field in [
+                "kv_namespaces",
+                "r2_buckets",
+                "services",
+                "d1_databases",
+                "vectorize",
+            ] {
+                assert_eq!(
+                    message(check(json!({field:[{"binding":"X","surprise":1}]}))),
+                    BINDING,
+                    "{field}"
+                );
+            }
+        }
+        #[test]
+        fn unsupported_nested_settings() {
+            for config in [
+                json!({"triggers":{"other":1}}),
+                json!({"queues":{"other":1}}),
+                json!({"ai":{"other":1}}),
+            ] {
+                assert_eq!(message(check(config.clone())), NESTED, "{config}");
+            }
+        }
+        #[test]
+        fn queue_producers_with_unsupported_settings_or_shape() {
+            for row in [json!({"binding":"Q","surprise":1}), json!("Q")] {
+                assert_eq!(
+                    message(check(json!({"queues":{"producers":[row]}}))),
+                    "Queue producer contains an unsupported setting; setup stopped before changes."
+                );
+            }
+        }
+    }
+
+    mod route_plans {
+        use super::*;
+        const ZONE_ROUTES: &str = "/zones/zone-1/workers/routes";
+        fn zones() -> (&'static str, Value) {
+            (
+                "/zones",
+                json!([{"id":"zone-1","name":"example.test"},{"id":"zone-2","name":"sub.example.test"}]),
+            )
+        }
+        fn plan(config: Value, routes: Vec<(&'static str, Value)>) -> (Result<RoutePlan>, Script) {
+            let t = Script::routed(routes);
+            let result = plan_routes(&t, "/accounts/acc", "acc", "remnifold", &config);
+            (result, t)
+        }
+        fn changes(plan: &RoutePlan) -> Vec<(String, String, Value)> {
+            plan.changes
+                .iter()
+                .map(|c| (c.method.clone(), c.path.clone(), c.body.clone()))
+                .collect()
+        }
+        fn zone_route_plan(route: Value) -> RoutePlan {
+            plan(
+                json!({"routes":[route]}),
+                vec![
+                    zones(),
+                    (ZONE_ROUTES, json!([])),
+                    ("/zones/zone-2/workers/routes", json!([])),
+                ],
+            )
+            .0
+            .unwrap()
+        }
+        fn rejected(route: Value) -> String {
+            message(
+                plan(
+                    json!({"routes":[route]}),
+                    vec![
+                        zones(),
+                        ("/workers/domains", json!([])),
+                        (ZONE_ROUTES, json!([])),
+                    ],
+                )
+                .0,
+            )
+        }
+        fn custom_body(zone: &str, enabled: bool, previews: bool) -> Value {
+            json!({"hostname":"memory.example.test","service":"remnifold","environment":"production","zone_id":zone,"enabled":enabled,"previews_enabled":previews})
+        }
+        fn custom_plan(route: Value, domains: Value) -> (Result<RoutePlan>, Script) {
+            plan(
+                json!({"routes":[route]}),
+                vec![zones(), ("/workers/domains", domains)],
+            )
+        }
+        #[test]
+        fn no_routes_make_no_requests() {
+            let (p, t) = plan(json!({}), vec![]);
+            let p = p.unwrap();
+            assert_eq!(
+                (changes(&p), p.public_endpoint, t.requests()),
+                (vec![], None, Vec::<String>::new())
+            );
+        }
+        #[test]
+        fn a_null_route_is_ignored() {
+            let (p, t) = plan(json!({"route":null}), vec![]);
+            assert_eq!(
+                (changes(&p.unwrap()), t.requests()),
+                (vec![], Vec::<String>::new())
+            );
+        }
+        #[test]
+        fn a_single_route_string_posts_a_route_in_the_matching_zone() {
+            let (p, t) = plan(
+                json!({"route":"api.example.test/*"}),
+                vec![zones(), (ZONE_ROUTES, json!([]))],
+            );
+            let p = p.unwrap();
+            assert_eq!(
+                (changes(&p), p.public_endpoint, t.requests()),
+                (
+                    vec![(
+                        "POST".to_owned(),
+                        ZONE_ROUTES.to_owned(),
+                        json!({"pattern":"api.example.test/*","script":"remnifold"})
+                    )],
+                    None,
+                    vec![
+                        "GET /zones?account.id=acc&page=1&per_page=100".to_owned(),
+                        "GET /zones/zone-1/workers/routes?page=1&per_page=100".to_owned(),
+                    ]
+                )
+            );
+        }
+        #[test]
+        fn an_explicit_zone_id_skips_the_zone_listing() {
+            let (p, t) = plan(
+                json!({"routes":[{"pattern":"api.example.test/*","zone_id":"zone-9"}]}),
+                vec![("/zones/zone-9/workers/routes", json!([]))],
+            );
+            assert_eq!(
+                (changes(&p.unwrap()), t.requests()),
+                (
+                    vec![(
+                        "POST".to_owned(),
+                        "/zones/zone-9/workers/routes".to_owned(),
+                        json!({"pattern":"api.example.test/*","script":"remnifold"})
+                    )],
+                    vec!["GET /zones/zone-9/workers/routes?page=1&per_page=100".to_owned()]
+                )
+            );
+        }
+        #[test]
+        fn the_longest_matching_zone_name_wins() {
+            let p = zone_route_plan(json!("x.sub.example.test/*"));
+            assert_eq!(changes(&p)[0].1, "/zones/zone-2/workers/routes");
+        }
+        #[test]
+        fn a_zone_name_overrides_the_longest_match() {
+            let p = zone_route_plan(
+                json!({"pattern":"x.sub.example.test/*","zone_name":"example.test"}),
+            );
+            assert_eq!(changes(&p)[0].1, "/zones/zone-1/workers/routes");
+        }
+        #[test]
+        fn the_zone_itself_matches_its_apex() {
+            let p = zone_route_plan(json!("example.test/*"));
+            assert_eq!(changes(&p)[0].1, "/zones/zone-1/workers/routes");
+        }
+        #[test]
+        fn a_host_that_only_ends_with_the_zone_name_does_not_match() {
+            assert_eq!(
+                rejected(json!("notexample.test/*")),
+                "No accessible Cloudflare zone matches the Worker route."
+            );
+        }
+        #[test]
+        fn a_scheme_and_leading_wildcard_are_stripped_from_the_host() {
+            let p = zone_route_plan(json!("https://*.example.test/*"));
+            assert_eq!(changes(&p)[0].2["pattern"], "https://*.example.test/*");
+        }
+        #[test]
+        fn routes_share_one_zone_listing_and_one_route_listing_per_zone() {
+            let (p, t) = plan(
+                json!({"routes":["a.example.test/*","b.example.test/*"]}),
+                vec![zones(), (ZONE_ROUTES, json!([]))],
+            );
+            assert_eq!((changes(&p.unwrap()).len(), t.requests().len()), (2, 2));
+        }
+        #[test]
+        fn an_existing_route_for_this_worker_needs_no_change() {
+            let (p, _) = plan(
+                json!({"route":"api.example.test/*"}),
+                vec![
+                    zones(),
+                    (
+                        ZONE_ROUTES,
+                        json!([{"pattern":"api.example.test/*","script":"remnifold"}]),
+                    ),
+                ],
+            );
+            assert_eq!(changes(&p.unwrap()), vec![]);
+        }
+        #[test]
+        fn an_existing_route_for_another_worker() {
+            let (p, _) = plan(
+                json!({"route":"api.example.test/*"}),
+                vec![
+                    zones(),
+                    (
+                        ZONE_ROUTES,
+                        json!([{"pattern":"api.example.test/*","script":"another"}]),
+                    ),
+                ],
+            );
+            assert_eq!(
+                message(p),
+                "Worker route already belongs to a different Worker; setup stopped before changes."
+            );
+        }
+        #[test]
+        fn a_zone_id_that_is_not_an_identifier() {
+            assert_eq!(
+                rejected(json!({"pattern":"api.example.test/*","zone_id":"bad id"})),
+                "Invalid route zone ID."
+            );
+        }
+        #[test]
+        fn a_zone_without_a_usable_id() {
+            for row in [
+                json!({"name":"example.test"}),
+                json!({"id":"bad id","name":"example.test"}),
+            ] {
+                let (p, _) = plan(
+                    json!({"route":"example.test/*"}),
+                    vec![("/zones", json!([row]))],
+                );
+                assert_eq!(message(p), failed("reading route zone"));
+            }
+        }
+        #[test]
+        fn routes_that_are_neither_strings_nor_objects() {
+            for route in [json!(5), json!(true), json!([])] {
+                assert_eq!(rejected(route), "Worker route must be a string or object.");
+            }
+        }
+        #[test]
+        fn an_object_without_a_pattern() {
+            assert_eq!(
+                rejected(json!({"zone_id":"zone-1"})),
+                "Worker route must have a pattern."
+            );
+        }
+        #[test]
+        fn an_unsupported_route_key() {
+            assert_eq!(
+                rejected(json!({"pattern":"api.example.test/*","script":"x"})),
+                "Worker route contains an unsupported setting; setup stopped before changes."
+            );
+        }
+        #[test]
+        fn string_fields_with_the_wrong_type() {
+            for key in ["pattern", "zone_id", "zone_name"] {
+                assert_eq!(
+                    rejected(json!({"pattern":"api.example.test/*",key:5})),
+                    "Worker route string field has an invalid type.",
+                    "{key}"
+                );
+            }
+        }
+        #[test]
+        fn boolean_fields_with_the_wrong_type() {
+            for key in ["custom_domain", "enabled", "previews_enabled"] {
+                assert_eq!(
+                    rejected(json!({"pattern":"api.example.test/*",key:"yes"})),
+                    "Worker route boolean field has an invalid type.",
+                    "{key}"
+                );
+            }
+        }
+        #[test]
+        fn patterns_with_forbidden_characters() {
+            for pattern in [
+                "",
+                "a.example.test/?q",
+                "a.example.test/#x",
+                "u@example.test/*",
+                "a\u{7}.example.test",
+            ] {
+                assert_eq!(
+                    rejected(json!(pattern)),
+                    "Invalid Worker route pattern.",
+                    "{pattern:?}"
+                );
+            }
+        }
+        #[test]
+        fn hostnames_that_are_empty_or_use_other_characters() {
+            for pattern in [
+                "/only-a-path",
+                "bad_host.example.test/*",
+                "https:///x",
+                "*./x",
+            ] {
+                assert_eq!(
+                    rejected(json!(pattern)),
+                    "Worker route hostname is invalid.",
+                    "{pattern}"
+                );
+            }
+        }
+        #[test]
+        fn enable_settings_need_a_custom_domain() {
+            for key in ["enabled", "previews_enabled"] {
+                assert_eq!(
+                    rejected(json!({"pattern":"api.example.test/*",key:true})),
+                    "Domain enable and preview settings require custom_domain: true.",
+                    "{key}"
+                );
+            }
+        }
+        #[test]
+        fn custom_domains_must_be_bare_hostnames() {
+            for pattern in ["*.example.test", "example.test/x", "https://example.test"] {
+                assert_eq!(
+                    rejected(json!({"pattern":pattern,"custom_domain":true})),
+                    "Custom domain patterns must be hostnames without wildcards, paths or schemes.",
+                    "{pattern}"
+                );
+            }
+        }
+        #[test]
+        fn a_new_custom_domain_is_put_and_becomes_the_public_endpoint() {
+            let (p, t) = custom_plan(
+                json!({"pattern":"memory.example.test","custom_domain":true}),
+                json!([]),
+            );
+            let p = p.unwrap();
+            assert_eq!(
+                (changes(&p), p.public_endpoint, t.requests().len()),
+                (
+                    vec![(
+                        "PUT".to_owned(),
+                        "/accounts/acc/workers/domains".to_owned(),
+                        custom_body("zone-1", true, false)
+                    )],
+                    Some("https://memory.example.test".to_owned()),
+                    2
+                )
+            );
+        }
+        #[test]
+        fn a_preview_only_custom_domain_is_not_the_public_endpoint() {
+            let (p, _) = custom_plan(
+                json!({"pattern":"memory.example.test","custom_domain":true,"enabled":false,"previews_enabled":true}),
+                json!([]),
+            );
+            let p = p.unwrap();
+            assert_eq!(
+                (changes(&p)[0].2.clone(), p.public_endpoint),
+                (custom_body("zone-1", false, true), None)
+            );
+        }
+        #[test]
+        fn a_custom_domain_with_neither_hostname_nor_preview_routing() {
+            let (p, _) = custom_plan(
+                json!({"pattern":"memory.example.test","custom_domain":true,"enabled":false}),
+                json!([]),
+            );
+            assert_eq!(
+                message(p),
+                "Custom domain must enable hostname or preview routing."
+            );
+        }
+        #[test]
+        fn an_identical_existing_domain_needs_no_change_but_still_names_the_endpoint() {
+            let (p, _) = custom_plan(
+                json!({"pattern":"memory.example.test","custom_domain":true}),
+                json!([{"hostname":"Memory.Example.Test","service":"remnifold","zone_id":"zone-1","enabled":true,"previews_enabled":false}]),
+            );
+            let p = p.unwrap();
+            assert_eq!(
+                (changes(&p), p.public_endpoint),
+                (vec![], Some("https://memory.example.test".to_owned()))
+            );
+        }
+        #[test]
+        fn an_existing_domain_whose_preview_setting_differs_is_updated() {
+            let (p, _) = custom_plan(
+                json!({"pattern":"memory.example.test","custom_domain":true,"previews_enabled":true}),
+                json!([{"hostname":"memory.example.test","service":"remnifold","environment":"production","zone_id":"zone-1","enabled":true,"previews_enabled":false}]),
+            );
+            assert_eq!(changes(&p.unwrap())[0].2, custom_body("zone-1", true, true));
+        }
+        #[test]
+        fn an_existing_domain_for_another_worker_or_environment() {
+            for found in [
+                json!({"hostname":"memory.example.test","service":"another","zone_id":"zone-1"}),
+                json!({"hostname":"memory.example.test","service":"remnifold","environment":"staging","zone_id":"zone-1"}),
+            ] {
+                let (p, _) = custom_plan(
+                    json!({"pattern":"memory.example.test","custom_domain":true}),
+                    json!([found.clone()]),
+                );
+                assert_eq!(
+                    message(p),
+                    "Custom domain already belongs to a different Worker; setup stopped before changes.",
+                    "{found}"
+                );
+            }
+        }
+        #[test]
+        fn an_existing_domain_in_another_zone() {
+            let (p, _) = custom_plan(
+                json!({"pattern":"memory.example.test","custom_domain":true}),
+                json!([{"hostname":"memory.example.test","service":"remnifold","zone_id":"zone-2"}]),
+            );
+            assert_eq!(
+                message(p),
+                "Custom domain has a conflicting zone; setup stopped before changes."
+            );
+        }
+        #[test]
+        fn an_existing_disabled_domain_keeps_its_state_when_unchanged() {
+            let (p, _) = custom_plan(
+                json!({"pattern":"memory.example.test","custom_domain":true}),
+                json!([{"hostname":"memory.example.test","service":"remnifold","zone_id":"zone-1","enabled":false,"previews_enabled":true}]),
+            );
+            let p = p.unwrap();
+            assert_eq!((changes(&p), p.public_endpoint), (vec![], None));
+        }
+    }
+
+    mod state_location {
+        use super::*;
+        const OUTSIDE: &str = "Server state must be outside the repository and plugin directories.";
+        #[test]
+        fn a_relative_path() {
+            assert_eq!(
+                message(validate_state(Path::new("state/config.json"))),
+                "Server state path must be absolute."
+            );
+        }
+        #[test]
+        fn a_parent_directory_component() {
+            let path = scratch().join("a").join("..").join("config.json");
+            assert_eq!(
+                message(validate_state(&path)),
+                "Server state path must not contain parent or current-directory components."
+            );
+        }
+        #[test]
+        fn a_path_inside_the_repository() {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("state/config.json");
+            assert_eq!(message(validate_state(&path)), OUTSIDE);
+        }
+        #[test]
+        fn plugin_and_marketplace_directories_in_any_case() {
+            for dir in ["plugins", "Plugins", "MARKETPLACES"] {
+                let path = scratch().join(dir).join("config.json");
+                assert_eq!(message(validate_state(&path)), OUTSIDE, "{dir}");
+            }
+        }
+        #[test]
+        fn a_new_file_in_a_fresh_folder() {
+            assert!(validate_state(&scratch().join("state").join("config.json")).is_ok());
+        }
+        #[test]
+        fn a_linked_ancestor() {
+            let root = scratch();
+            let target = root.join("target");
+            let link = root.join("link");
+            fs::create_dir_all(&target).unwrap();
+            #[cfg(windows)]
+            {
+                let status = std::process::Command::new("cmd")
+                    .args(["/D", "/C", "mklink", "/J"])
+                    .arg(&link)
+                    .arg(&target)
+                    .output()
+                    .unwrap()
+                    .status;
+                assert!(status.success());
+            }
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert_eq!(
+                message(validate_state(&link.join("config.json"))),
+                "Server state path has a linked ancestor."
+            );
+        }
+    }
+
+    mod runtime_root_discovery {
+        use super::*;
+        fn mark_git(root: &Path) {
+            fs::create_dir_all(root.join(".git")).unwrap();
+        }
+        #[test]
+        fn the_working_directory_finds_the_repository_root_once() {
+            let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+            let roots = runtime_roots(None).unwrap();
+            assert_eq!(roots.iter().filter(|r| r.as_path() == repo).count(), 1);
+        }
+        #[test]
+        fn nested_markers_are_each_reported_once() {
+            let outer = scratch();
+            let inner = outer.join("inner");
+            mark_git(&outer);
+            fs::create_dir_all(inner.join(".codex-plugin")).unwrap();
+            fs::write(inner.join(".codex-plugin/plugin.json"), "{}").unwrap();
+            let input = inner.join("server/wrangler.jsonc");
+            fs::create_dir_all(input.parent().unwrap()).unwrap();
+            fs::write(&input, "{}").unwrap();
+            let roots = runtime_roots(Some(&input)).unwrap();
+            assert_eq!(
+                (
+                    roots.iter().filter(|r| **r == outer).count(),
+                    roots.iter().filter(|r| **r == inner).count()
+                ),
+                (1, 1)
+            );
+        }
+        #[test]
+        fn a_folder_without_markers_is_not_a_root() {
+            let root = scratch();
+            let input = root.join("config.jsonc");
+            fs::create_dir_all(&root).unwrap();
+            fs::write(&input, "{}").unwrap();
+            assert!(!runtime_roots(Some(&input)).unwrap().contains(&root));
+        }
+        #[test]
+        fn a_native_manifest_marks_a_root_only_next_to_a_server_folder() {
+            let marked = scratch();
+            let unmarked = scratch();
+            for root in [&marked, &unmarked] {
+                fs::create_dir_all(root.join("native")).unwrap();
+                fs::write(root.join("native/Cargo.toml"), "").unwrap();
+            }
+            fs::create_dir_all(marked.join("server")).unwrap();
+            let roots = runtime_roots(Some(&marked.join("native/x.json"))).unwrap();
+            let other = runtime_roots(Some(&unmarked.join("native/x.json"))).unwrap();
+            assert_eq!(
+                (roots.contains(&marked), other.contains(&unmarked)),
+                (true, false)
+            );
+        }
+    }
+
+    mod explicit_urls {
+        use super::*;
+        fn resolve(o: &Options, config: Value) -> Result<Option<String>> {
+            explicit_base_url(o, &config)
+        }
+        fn defaults() -> Options {
+            parse(&[]).unwrap()
+        }
+        fn renamed(previous: &str, base: &str, extra: Value) -> Result<Option<String>> {
+            let mut config = json!({"name":previous,"base_url":base});
+            for (k, v) in extra.as_object().unwrap() {
+                config[k] = v.clone();
+            }
+            resolve(&parse(&args(&["--worker-name", "other"])).unwrap(), config)
+        }
+        #[test]
+        fn the_command_line_value_wins_and_loses_its_trailing_slash() {
+            let o = parse(&args(&["--base-url", "https://flag.example.test/"])).unwrap();
+            assert_eq!(
+                resolve(&o, json!({"base_url":"https://saved.example.test"})).unwrap(),
+                Some("https://flag.example.test".to_owned())
+            );
+        }
+        #[test]
+        fn a_missing_saved_value() {
+            assert_eq!(resolve(&defaults(), json!({})).unwrap(), None);
+        }
+        #[test]
+        fn a_saved_value_that_is_not_a_valid_endpoint() {
+            assert_eq!(
+                message(resolve(
+                    &defaults(),
+                    json!({"base_url":"http://example.com"})
+                )),
+                "--base-url must use HTTPS (HTTP is accepted only for localhost), without credentials, query or fragment."
+            );
+        }
+        #[test]
+        fn a_workers_dev_url_of_the_previous_worker_is_dropped_on_rename() {
+            assert_eq!(
+                renamed(
+                    "old",
+                    "https://old.sub.workers.dev",
+                    json!({"base_url_source":"explicit"})
+                )
+                .unwrap(),
+                None
+            );
+        }
+        #[test]
+        fn a_workers_dev_url_of_another_name_survives_a_rename_when_explicit() {
+            assert_eq!(
+                renamed(
+                    "old",
+                    "https://new.sub.workers.dev",
+                    json!({"base_url_source":"explicit"})
+                )
+                .unwrap(),
+                Some("https://new.sub.workers.dev".to_owned())
+            );
+        }
+        #[test]
+        fn an_external_url_survives_a_rename_when_explicit() {
+            assert_eq!(
+                renamed(
+                    "old",
+                    "https://old.example.test",
+                    json!({"base_url_source":"explicit"})
+                )
+                .unwrap(),
+                Some("https://old.example.test".to_owned())
+            );
+        }
+        #[test]
+        fn the_same_worker_name_keeps_an_explicit_workers_dev_url() {
+            let o = parse(&args(&["--worker-name", "old"])).unwrap();
+            assert_eq!(
+                resolve(
+                    &o,
+                    json!({"name":"old","base_url":"https://old.sub.workers.dev","base_url_source":"explicit"})
+                )
+                .unwrap(),
+                Some("https://old.sub.workers.dev".to_owned())
+            );
+        }
+        #[test]
+        fn a_discovered_source_is_recomputed() {
+            assert_eq!(
+                resolve(
+                    &defaults(),
+                    json!({"base_url":"https://x.example.test","base_url_source":"discovered"})
+                )
+                .unwrap(),
+                None
+            );
+        }
+        #[test]
+        fn an_explicit_source_is_kept() {
+            assert_eq!(
+                resolve(
+                    &defaults(),
+                    json!({"base_url":"https://x.sub.workers.dev","base_url_source":"explicit"})
+                )
+                .unwrap(),
+                Some("https://x.sub.workers.dev".to_owned())
+            );
+        }
+        #[test]
+        fn a_legacy_external_url_without_routes_is_kept() {
+            assert_eq!(
+                resolve(&defaults(), json!({"base_url":"https://x.example.test"})).unwrap(),
+                Some("https://x.example.test".to_owned())
+            );
+        }
+        #[test]
+        fn a_legacy_workers_dev_url_is_recomputed() {
+            assert_eq!(
+                resolve(&defaults(), json!({"base_url":"https://x.sub.workers.dev"})).unwrap(),
+                None
+            );
+        }
+        #[test]
+        fn a_legacy_url_with_a_custom_domain_route_is_recomputed() {
+            for config in [
+                json!({"base_url":"https://x.example.test","routes":[{"pattern":"x.example.test","custom_domain":true}]}),
+                json!({"base_url":"https://x.example.test","route":{"pattern":"x.example.test","custom_domain":true}}),
+            ] {
+                assert_eq!(
+                    resolve(&defaults(), config.clone()).unwrap(),
+                    None,
+                    "{config}"
+                );
+            }
+        }
+        #[test]
+        fn a_legacy_url_with_only_ordinary_routes_is_kept() {
+            assert_eq!(
+                resolve(
+                    &defaults(),
+                    json!({"base_url":"https://x.example.test","routes":[{"pattern":"x.example.test/*"}]})
+                )
+                .unwrap(),
+                Some("https://x.example.test".to_owned())
+            );
+        }
+        #[test]
+        fn an_input_file_makes_a_legacy_workers_dev_url_authoritative() {
+            let mut o = defaults();
+            o.config = Some(env::temp_dir().join("r3-input.json"));
+            assert_eq!(
+                resolve(&o, json!({"base_url":"https://x.sub.workers.dev"})).unwrap(),
+                Some("https://x.sub.workers.dev".to_owned())
+            );
+        }
+        #[test]
+        fn an_unknown_source_falls_back_to_the_legacy_rules() {
+            assert_eq!(
+                resolve(
+                    &defaults(),
+                    json!({"base_url":"https://x.sub.workers.dev","base_url_source":"other"})
+                )
+                .unwrap(),
+                None
+            );
+        }
+    }
+
+    mod execute_inputs {
+        use super::*;
+        fn run_apply(extra: &[&str], config: Value) -> (Result<()>, Script) {
+            let mut all = vec!["--apply"];
+            all.extend_from_slice(extra);
+            let t = Script::routed(vec![
+                ("/accounts", json!([])),
+                ("/d1/database", json!([])),
+                ("/vectorize/v2/indexes", json!([])),
+                ("/workers/scripts", json!([])),
+            ]);
+            let result = execute(
+                &t,
+                &parse(&args(&all)).unwrap(),
+                config,
+                &state(),
+                Some("k"),
+            );
+            (result, t)
+        }
+        #[test]
+        fn no_account_is_reachable() {
+            let (r, _) = run_apply(&[], json!({}));
+            assert_eq!(
+                message(r),
+                "Specify --account-id when the token can access zero or multiple accounts."
+            );
+        }
+        #[test]
+        fn several_accounts_are_ambiguous() {
+            let t = Script::queued(vec![ok(json!([{"id":"a"},{"id":"b"}]))]);
+            let r = execute(&t, &parse(&[]).unwrap(), json!({}), &state(), None);
+            assert_eq!(
+                message(r),
+                "Specify --account-id when the token can access zero or multiple accounts."
+            );
+        }
+        #[test]
+        fn an_account_without_an_id() {
+            let t = Script::queued(vec![ok(json!([{}]))]);
+            let r = execute(&t, &parse(&[]).unwrap(), json!({}), &state(), None);
+            assert_eq!(message(r), failed("selecting account"));
+        }
+        #[test]
+        fn an_invalid_configured_account_stops_before_any_request() {
+            let (r, t) = run_apply(&[], json!({"account_id":"bad id"}));
+            assert_eq!(
+                (message(r), t.requests()),
+                (
+                    "Invalid Cloudflare account ID.".to_owned(),
+                    Vec::<String>::new()
+                )
+            );
+        }
+        #[test]
+        fn the_account_flag_wins_over_the_configured_account() {
+            let (_, t) = run_apply(
+                &["--account-id", "flag-acct"],
+                json!({"account_id":"config-acct","d1_databases":[{"binding":"DB","migrations_table":5}]}),
+            );
+            assert!(t.requests()[0].starts_with("GET /accounts/flag-acct/d1/database"));
+        }
+        #[test]
+        fn a_migrations_table_that_is_not_a_string() {
+            let (r, _) = run_apply(
+                &["--account-id", "acct"],
+                json!({"d1_databases":[{"binding":"DB","migrations_table":5}]}),
+            );
+            assert_eq!(message(r), "migrations_table must be a nonempty string.");
+        }
+        #[test]
+        fn an_empty_migrations_table() {
+            let (r, _) = run_apply(
+                &["--account-id", "acct"],
+                json!({"d1_databases":[{"binding":"DB","migrations_table":""}]}),
+            );
+            assert_eq!(message(r), "Invalid migrations_table setting.");
+        }
+        #[test]
+        fn a_location_hint_is_sent_when_the_database_is_created() {
+            let f = Fixture::new();
+            execute(
+                &f,
+                &parse(&args(&["--apply", "--location", "weur"])).unwrap(),
+                json!({}),
+                &state(),
+                Some("k"),
+            )
+            .unwrap();
+            let calls = f.calls.borrow();
+            let create = calls
+                .iter()
+                .find(|(m, p, _)| m == "POST" && p.ends_with("/d1/database"))
+                .unwrap();
+            assert_eq!(
+                create.2,
+                Some(json!({"name":"remnifold","primary_location_hint":"weur"}))
+            );
+        }
+        #[test]
+        fn a_jurisdiction_is_sent_when_the_database_is_created() {
+            let f = Fixture::new();
+            execute(
+                &f,
+                &parse(&args(&["--apply", "--jurisdiction", "eu"])).unwrap(),
+                json!({}),
+                &state(),
+                Some("k"),
+            )
+            .unwrap();
+            let calls = f.calls.borrow();
+            let create = calls
+                .iter()
+                .find(|(m, p, _)| m == "POST" && p.ends_with("/d1/database"))
+                .unwrap();
+            assert_eq!(
+                create.2,
+                Some(json!({"name":"remnifold","jurisdiction":"eu"}))
+            );
+        }
+    }
+
+    mod command_entry {
+        use super::*;
+        #[test]
+        fn the_help_flag_returns_before_any_state_or_network_access() {
+            assert!(run(&args(&["--help"])).is_ok());
+        }
+        #[test]
+        fn an_argument_error_is_returned_unchanged() {
+            assert_eq!(
+                message(run(&args(&["--bogus", "x"]))),
+                "Unknown server-setup option. Use server-setup --help."
+            );
+        }
+    }
 }

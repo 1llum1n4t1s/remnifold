@@ -15,13 +15,15 @@ const MAX_CONTENT: u64 = 512 * 1024 * 1024;
 
 // 現版の配布ソース。旧版の読み取り契約はnative updater側に残す。
 fn native_source(name: &str) -> bool {
-    if name.contains(".test.")
+    !excluded_source(name) && listed_source(name)
+}
+fn excluded_source(name: &str) -> bool {
+    name.contains(".test.")
         || name
             .split('/')
             .any(|part| ["node_modules", "test", "tests", "__tests__"].contains(&part))
-    {
-        return false;
-    }
+}
+fn listed_source(name: &str) -> bool {
     matches!(
         name,
         ".codex-plugin/plugin.json"
@@ -248,6 +250,28 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn distribution_source_names_are_listed_and_exclude_tests() {
+        for name in [
+            "README.md",
+            "scripts/setup-server.mjs",
+            "server/pnpm-lock.yaml",
+            "skills/guide/SKILL.md",
+            "server/src/index.ts",
+            "server/migrations/0001.sql",
+        ] {
+            assert!(native_source(name), "{name}");
+        }
+        for name in [
+            "native/src/main.rs",
+            "server/src/index.test.ts",
+            "server/src/tests/helper.ts",
+            "server/src/node_modules/x.ts",
+            "skills/guide/notes.txt",
+        ] {
+            assert!(!native_source(name), "{name}");
+        }
+    }
+    #[test]
     fn commit_source_verification_rejects_dirty_untracked_missing_and_changed_sources() -> Result<()>
     {
         let base = std::env::var_os("REMNIFOLD_VALIDATION_DIR")
@@ -257,7 +281,7 @@ mod tests {
                     .canonicalize()
                     .expect("test temporary root required")
             });
-        let root = base.join(format!("source-{}", uuid::Uuid::new_v4()));
+        let root = base.join(format!("remnifold-source-{}", uuid::Uuid::new_v4()));
         crate::package::safe_path(&root)?;
         fs::create_dir_all(&root)?;
         let repo = root.join("repo");

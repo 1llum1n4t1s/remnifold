@@ -318,6 +318,72 @@ mod tests {
         }
     }
 
+    mod parse_boundaries {
+        use super::*;
+        #[test]
+        fn surrounding_whitespace_is_ignored() {
+            assert_eq!(parse("  ja_JP \t"), Some(Language::Japanese));
+        }
+        #[test]
+        fn only_the_part_before_the_first_dot_or_at_sign_counts() {
+            assert_eq!(parse("en.zh_TW"), Some(Language::English));
+            assert_eq!(parse("de@zh_TW"), Some(Language::German));
+        }
+        #[test]
+        fn a_leading_dot_or_at_sign_leaves_nothing_to_match() {
+            assert_eq!(parse(".UTF-8"), None);
+            assert_eq!(parse("@euro"), None);
+        }
+        #[test]
+        fn lowercase_c_and_posix_are_unset() {
+            assert_eq!(parse("c"), None);
+            assert_eq!(parse("posix.UTF-8"), None);
+        }
+        #[test]
+        fn a_name_that_only_starts_with_c_is_a_language() {
+            assert_eq!(parse("cs_CZ"), Some(Language::English));
+        }
+        #[test]
+        fn windows_english_names_for_hong_kong_and_macao_are_traditional() {
+            for value in [
+                "Chinese (Traditional)_Hong Kong SAR.950",
+                "Chinese_Macao.950",
+                "Chinese_Macau.950",
+            ] {
+                assert_eq!(parse(value), Some(Language::ChineseTraditional), "{value}");
+            }
+        }
+        #[test]
+        fn a_windows_english_chinese_name_without_a_traditional_marker_is_simplified() {
+            for value in ["chinese", "Chinese (Simplified)_China.936"] {
+                assert_eq!(parse(value), Some(Language::ChineseSimplified), "{value}");
+            }
+        }
+        #[test]
+        fn a_zh_tag_with_both_scripts_follows_the_first_script_check() {
+            assert_eq!(parse("zh-Hant-Hans"), Some(Language::ChineseTraditional));
+        }
+        #[test]
+        fn a_zh_script_wins_over_a_conflicting_region() {
+            assert_eq!(parse("zh-Hans-TW"), Some(Language::ChineseSimplified));
+            assert_eq!(parse("zh-Hant-SG"), Some(Language::ChineseTraditional));
+        }
+        #[test]
+        fn the_windows_english_primary_names() {
+            for (value, expected) in [
+                ("Spanish_Spain.1252", Language::Spanish),
+                ("French_France.1252", Language::French),
+                ("German_Germany.1252", Language::German),
+            ] {
+                assert_eq!(parse(value), Some(expected), "{value}");
+            }
+        }
+        #[test]
+        fn a_japanese_primary_name_in_any_case() {
+            assert_eq!(parse("JAPANESE"), Some(Language::Japanese));
+        }
+    }
+
     #[test]
     fn maps_windows_language_ids() {
         for (id, expected) in [

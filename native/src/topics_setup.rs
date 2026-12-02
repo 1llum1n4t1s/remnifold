@@ -205,6 +205,121 @@ mod tests {
         assert_eq!(calls, 2);
         assert_eq!(result["selected"], 0);
     }
+
+    mod classification_batch {
+        use super::*;
+        fn message(result: Result<Value>) -> String {
+            match result {
+                Ok(_) => panic!("expected an error"),
+                Err(error) => error.to_string(),
+            }
+        }
+        fn page(documents: Value) -> impl FnMut(&str, Option<Value>) -> Result<Value> {
+            move |path, _| {
+                Ok(if path == "/v4/topics" {
+                    json!({"unclassifiedCount":100})
+                } else {
+                    json!({"documents":documents})
+                })
+            }
+        }
+        #[test]
+        fn an_overview_failure_stops_before_listing() {
+            let mut paths = Vec::new();
+            let result = setup(&options(true, 10), |path, _| {
+                paths.push(path.to_owned());
+                bail!("fixture failure with secret")
+            });
+            assert_eq!(
+                (message(result), paths),
+                (
+                    "Topic overview request failed.".to_owned(),
+                    vec!["/v4/topics".to_owned()]
+                )
+            );
+        }
+        #[test]
+        fn a_listing_failure_stops_before_any_enrichment() {
+            let mut paths = Vec::new();
+            let result = setup(&options(true, 10), |path, _| {
+                paths.push(path.to_owned());
+                if path == "/v4/topics" {
+                    Ok(json!({"unclassifiedCount":3}))
+                } else {
+                    bail!("fixture failure with secret")
+                }
+            });
+            assert_eq!(
+                (message(result), paths),
+                (
+                    "Unclassified document listing failed.".to_owned(),
+                    vec!["/v4/topics".to_owned(), "/v3/documents/list".to_owned()]
+                )
+            );
+        }
+        #[test]
+        fn a_batch_that_is_not_a_list_reports_an_invalid_batch() {
+            assert_eq!(
+                message(setup(&options(false, 10), page(json!({})))),
+                "The server returned an invalid classification batch."
+            );
+        }
+        #[test]
+        fn duplicates_count_once_against_the_limit() {
+            let result = setup(&options(false, 1), page(json!([{"id":"a"},{"id":"a"}]))).unwrap();
+            assert_eq!(result["selected"], 1);
+        }
+        #[test]
+        fn one_more_distinct_id_than_the_limit() {
+            assert_eq!(
+                message(setup(
+                    &options(false, 1),
+                    page(json!([{"id":"a"},{"id":"a"},{"id":"b"}]))
+                )),
+                "The server returned an invalid classification batch."
+            );
+        }
+        #[test]
+        fn an_applied_page_reports_every_field() {
+            let result = setup(&options(true, 5), page(json!([{"id":"a"}]))).unwrap();
+            assert_eq!(
+                result,
+                json!({
+                    "mode":"apply",
+                    "unclassifiedCount":100,
+                    "selected":1,
+                    "accepted":["a"],
+                    "failed":[],
+                    "asynchronous":true
+                })
+            );
+        }
+        #[test]
+        fn a_planned_page_reports_the_selection_without_enriching() {
+            let mut enriched = 0;
+            let result = setup(&options(false, 5), |path, body| {
+                if path == "/v4/enrich" {
+                    enriched += 1;
+                }
+                page(json!([{"id":"a"},{"id":"b"}]))(path, body)
+            })
+            .unwrap();
+            assert_eq!(
+                (result, enriched),
+                (
+                    json!({
+                        "mode":"plan",
+                        "unclassifiedCount":100,
+                        "selected":2,
+                        "accepted":[],
+                        "failed":[],
+                        "asynchronous":true
+                    }),
+                    0
+                )
+            );
+        }
+    }
     #[test]
     fn real_local_api_uses_owner_auth_without_scope_or_policy_override() {
         use std::{

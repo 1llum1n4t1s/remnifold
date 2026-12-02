@@ -109,6 +109,40 @@ fn authorization(
         hex(&mac(&k, &to_sign))
     )
 }
+fn safe_key_part(part: &str) -> bool {
+    !part.is_empty()
+        && part != "."
+        && part != ".."
+        && part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
+}
+/// 既知のバケットと、安全な文字だけで空でない各要素を持つキーだけを許す。
+fn safe_key(bucket: &str, key: &str) -> bool {
+    [STAGING, PUBLIC].contains(&bucket) && key.split('/').all(safe_key_part)
+}
+fn cache_control(immutable: bool) -> &'static str {
+    if immutable {
+        "public,max-age=31536000,immutable"
+    } else {
+        "no-store"
+    }
+}
+/// 本文・キャッシュ制御・条件ヘッダー（既存 ETag との CAS か、新規作成のみ）を付ける。
+fn with_body(
+    request: reqwest::blocking::RequestBuilder,
+    bytes: &[u8],
+    immutable: bool,
+    etag: Option<&str>,
+) -> reqwest::blocking::RequestBuilder {
+    let request = request
+        .header("Cache-Control", cache_control(immutable))
+        .body(bytes.to_vec());
+    match etag {
+        Some(etag) => request.header("If-Match", etag),
+        None => request.header("If-None-Match", "*"),
+    }
+}
 struct Store {
     http: Client,
     host: String,
@@ -150,15 +184,7 @@ impl Store {
         immutable: bool,
         etag: Option<&str>,
     ) -> Result<reqwest::blocking::Response> {
-        ensure!(
-            [STAGING, PUBLIC].contains(&bucket)
-                && key.split('/').all(|p| !p.is_empty()
-                    && p != "."
-                    && p != ".."
-                    && p.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))),
-            "Unsafe R2 key"
-        );
+        ensure!(safe_key(bucket, key), "Unsafe R2 key");
         let path = format!("/{bucket}/{key}").replace('+', "%2B");
         let stamp = timestamp();
         let payload = hash(bytes.unwrap_or_default());
@@ -178,21 +204,7 @@ impl Store {
             .header("x-amz-content-sha256", payload)
             .header("Authorization", auth);
         if let Some(bytes) = bytes {
-            request = request
-                .header(
-                    "Cache-Control",
-                    if immutable {
-                        "public,max-age=31536000,immutable"
-                    } else {
-                        "no-store"
-                    },
-                )
-                .body(bytes.to_vec());
-            request = if let Some(etag) = etag {
-                request.header("If-Match", etag)
-            } else {
-                request.header("If-None-Match", "*")
-            };
+            request = with_body(request, bytes, immutable, etag);
         }
         request
             .send()
@@ -507,25 +519,27 @@ fn native_parts(bytes: &[u8], target: &str) -> Result<(Vec<u8>, Vec<u8>)> {
             "Package expansion limit"
         );
         let name = String::from_utf8(e.path_bytes().into_owned())?;
-        if name == binary_name || name == "remnifold/native-build.json" {
-            ensure!(
-                e.header().entry_type().is_file() && e.size() <= manifest::MAX_ARCHIVE,
-                "Invalid native package entry"
-            );
-            let mut b = Vec::new();
-            e.take(manifest::MAX_ARCHIVE + 1).read_to_end(&mut b)?;
-            let slot = if name == binary_name {
-                &mut binary
-            } else {
-                &mut metadata
-            };
-            ensure!(slot.replace(b).is_none(), "Duplicate package entry");
+        if name == binary_name {
+            store_part(e, &mut binary)?;
+        } else if name == "remnifold/native-build.json" {
+            store_part(e, &mut metadata)?;
         }
     }
     Ok((
         binary.context("Missing package executable")?,
         metadata.context("Missing native manifest")?,
     ))
+}
+/// 通常ファイルの本文を一度だけ `slot` へ読み込む。
+fn store_part<R: Read>(e: tar::Entry<'_, R>, slot: &mut Option<Vec<u8>>) -> Result<()> {
+    ensure!(
+        e.header().entry_type().is_file() && e.size() <= manifest::MAX_ARCHIVE,
+        "Invalid native package entry"
+    );
+    let mut b = Vec::new();
+    e.take(manifest::MAX_ARCHIVE + 1).read_to_end(&mut b)?;
+    ensure!(slot.replace(b).is_none(), "Duplicate package entry");
+    Ok(())
 }
 pub fn stage(args: &[String]) -> Result<()> {
     let (apply, o) = options(
@@ -817,32 +831,43 @@ fn publication_log(http: &GitHub, id: &Identity, success: bool) -> Result<Vec<u8
 fn verify_existing_anchor(http: &GitHub, index: &VersionIndex) -> Result<()> {
     let wanted = manifest::status_url(index.run_id, index.run_attempt);
     for page in 1..=10 {
-        let list = github(
-            http,
-            &format!(
-                "commits/{}/statuses?per_page=100&page={page}",
-                index.source_commit
-            ),
-        )?;
-        let list = list.as_array().context("Invalid GitHub status list")?;
-        for status in list {
-            if status["context"] == manifest::STATUS_CONTEXT && status["target_url"] == wanted {
-                ensure!(
-                    status["state"] == "success"
-                        && status["description"] == format!("sha256:{}", index.manifest_sha256)
-                        && status["creator"]["login"] == "github-actions[bot]"
-                        && status["creator"]["id"] == 41898282u64
-                        && status["creator"]["type"] == "Bot",
-                    "Existing publication anchor mismatch"
-                );
-                return Ok(());
-            }
+        let list = status_page(http, index, page)?;
+        let anchor = list
+            .iter()
+            .find(|s| s["context"] == manifest::STATUS_CONTEXT && s["target_url"] == wanted);
+        if let Some(status) = anchor {
+            return check_anchor(status, index);
         }
         if list.len() < 100 {
             break;
         }
     }
     bail!("Existing publication anchor missing")
+}
+fn status_page(http: &GitHub, index: &VersionIndex, page: u32) -> Result<Vec<serde_json::Value>> {
+    let list = github(
+        http,
+        &format!(
+            "commits/{}/statuses?per_page=100&page={page}",
+            index.source_commit
+        ),
+    )?;
+    Ok(list
+        .as_array()
+        .context("Invalid GitHub status list")?
+        .clone())
+}
+/// 受理済みの公開 anchor が、github-actions の成功 status で index の manifest ダイジェストを指すこと。
+fn check_anchor(status: &serde_json::Value, index: &VersionIndex) -> Result<()> {
+    ensure!(
+        status["state"] == "success"
+            && status["description"] == format!("sha256:{}", index.manifest_sha256)
+            && status["creator"]["login"] == "github-actions[bot]"
+            && status["creator"]["id"] == 41898282u64
+            && status["creator"]["type"] == "Bot",
+        "Existing publication anchor mismatch"
+    );
+    Ok(())
 }
 fn emit_witness(release: &ReleaseManifest, digest: &str) -> Result<()> {
     for line in manifest::witness_lines(release, digest)? {
@@ -1007,6 +1032,37 @@ fn publish_verified(
     archives: &[Vec<u8>],
     verifier: &dyn ArchiveVerifier,
 ) -> Result<PublicationProof> {
+    check_publication_inputs(release, staged)?;
+    let index_key = manifest::index_key(&id.version);
+    // 成功 CI が受理した index は不変。失敗済みの未受理 index だけを CAS で回復する。
+    let selection = match store.get_index(&index_key)? {
+        Some((bytes, etag)) => {
+            match inspect_existing(store, http, id, verifier, &index_key, &bytes, etag)? {
+                Existing::Accepted(proof) => return Ok(proof),
+                Existing::Recoverable {
+                    release,
+                    archives,
+                    etag,
+                } => Selection {
+                    release,
+                    archives: std::borrow::Cow::Owned(archives),
+                    verified: true,
+                    provisional_etag: Some(etag),
+                },
+            }
+        }
+        None => Selection {
+            release: release.clone(),
+            archives: std::borrow::Cow::Borrowed(archives),
+            verified: false,
+            provisional_etag: None,
+        },
+    };
+    verify_selection(&selection, id, verifier)?;
+    put_archives(store, http, &selection)?;
+    finish_publication(store, http, id, selection, &index_key)
+}
+fn check_publication_inputs(release: &ReleaseManifest, staged: &[StageRecord]) -> Result<()> {
     release.validate()?;
     ensure!(
         release.schema == manifest::CURRENT_RELEASE_SCHEMA,
@@ -1022,125 +1078,201 @@ fn publish_verified(
             "Unexpected stage target order"
         );
     }
-    let mut selected = release.clone();
-    let mut selected_archives = std::borrow::Cow::Borrowed(archives);
-    let mut selected_verified = false;
-    let index_key = manifest::index_key(&id.version);
-    let mut provisional_etag = None;
-    // 成功 CI が受理した index は不変。失敗済みの未受理 index だけを CAS で回復する。
-    if let Some((bytes, etag)) = store.get_index(&index_key)? {
-        let index = manifest::parse_index(&bytes)?;
-        ensure!(
-            index.source_commit == id.commit && index.version == id.version,
-            "Version already published from another commit"
-        );
-        verify_existing_anchor(&http, &index)?;
-        let old_identity = Identity {
-            version: index.version.clone(),
-            commit: index.source_commit.clone(),
-            run: index.run_id,
-            attempt: index.run_attempt,
-        };
-        let state = validate_run(http, &old_identity, true)?;
-        let old_bytes = store
-            .get(PUBLIC, &index.manifest_key, manifest::MAX_JSON as u64)?
-            .context("Missing published manifest")?;
-        ensure!(
-            hash(&old_bytes) == index.manifest_sha256,
-            "Published manifest digest mismatch"
-        );
-        let old = manifest::parse_manifest(&old_bytes)?;
-        ensure!(
-            old.schema == index.schema
-                && old.source_commit == id.commit
-                && old.version == id.version
-                && old.run_id == index.run_id
-                && old.run_attempt == index.run_attempt,
-            "Published identity mismatch"
-        );
-        let log = publication_log(http, &old_identity, state == RunState::Accepted)?;
-        if state == RunState::Accepted {
-            manifest::verify_witness(&log, &old, &index.manifest_sha256)?;
-        } else {
-            manifest::verify_candidate(&log, &old, &index.manifest_sha256)?;
-        }
-        let mut original_archives = Vec::new();
-        for target in manifest::targets_for_schema(old.schema)? {
-            let a = &old.targets[*target];
-            let actual = store
-                .get(PUBLIC, &a.key, a.size)?
-                .context("Missing published archive")?;
-            ensure!(
-                actual.len() as u64 == a.size && hash(&actual) == a.sha256,
-                "Published archive changed"
-            );
-            verifier.verify(target, &actual, &a.native_manifest_sha256, &id.commit)?;
-            verify_public(http, &a.key, &actual)?;
-            original_archives.push(actual);
-        }
-        if state == RunState::Accepted {
-            verify_public(http, &index.manifest_key, &old_bytes)?;
-            verify_public(http, &index_key, &bytes)?;
-            return Ok(PublicationProof {
-                release: old,
-                digest: index.manifest_sha256,
-            });
-        }
-        ensure!(
-            index.run_id != id.run || index.run_attempt != id.attempt,
-            "Failed publication requires a new CI attempt"
-        );
-        provisional_etag = Some(etag);
-        selected = old;
-        selected.run_id = id.run;
-        selected.run_attempt = id.attempt;
-        for target in manifest::targets_for_schema(selected.schema)? {
-            let asset = selected.targets.get_mut(*target).unwrap();
-            asset.key = manifest::asset_key(
-                &id.version,
-                &id.commit,
-                id.run,
-                id.attempt,
-                target,
-                &asset.sha256,
-            );
-        }
-        selected.validate()?;
-        selected_archives = std::borrow::Cow::Owned(original_archives);
-        selected_verified = true;
+    Ok(())
+}
+/// 公開するマニフェスト・アーカイブと、その検証状態（`verified` なら既存公開の検証済み）。
+struct Selection<'a> {
+    release: ReleaseManifest,
+    archives: std::borrow::Cow<'a, [Vec<u8>]>,
+    verified: bool,
+    provisional_etag: Option<String>,
+}
+enum Existing {
+    Accepted(PublicationProof),
+    Recoverable {
+        release: ReleaseManifest,
+        archives: Vec<Vec<u8>>,
+        etag: String,
+    },
+}
+fn inspect_existing(
+    store: &Store,
+    http: &GitHub,
+    id: &Identity,
+    verifier: &dyn ArchiveVerifier,
+    index_key: &str,
+    bytes: &[u8],
+    etag: String,
+) -> Result<Existing> {
+    let index = manifest::parse_index(bytes)?;
+    ensure!(
+        index.source_commit == id.commit && index.version == id.version,
+        "Version already published from another commit"
+    );
+    verify_existing_anchor(http, &index)?;
+    let old_identity = Identity {
+        version: index.version.clone(),
+        commit: index.source_commit.clone(),
+        run: index.run_id,
+        attempt: index.run_attempt,
+    };
+    let state = validate_run(http, &old_identity, true)?;
+    let (old, old_bytes) = published_manifest(store, id, &index)?;
+    let log = publication_log(http, &old_identity, state == RunState::Accepted)?;
+    verify_publication_log(&log, state, &old, &index)?;
+    let original_archives = verify_published_archives(store, http, id, verifier, &old)?;
+    if state == RunState::Accepted {
+        verify_public(http, &index.manifest_key, &old_bytes)?;
+        verify_public(http, index_key, bytes)?;
+        return Ok(Existing::Accepted(PublicationProof {
+            release: old,
+            digest: index.manifest_sha256,
+        }));
     }
     ensure!(
-        selected_archives.len() == manifest::targets_for_schema(selected.schema)?.len(),
+        index.run_id != id.run || index.run_attempt != id.attempt,
+        "Failed publication requires a new CI attempt"
+    );
+    Ok(Existing::Recoverable {
+        release: rebased_release(old, id)?,
+        archives: original_archives,
+        etag,
+    })
+}
+fn published_manifest(
+    store: &Store,
+    id: &Identity,
+    index: &VersionIndex,
+) -> Result<(ReleaseManifest, Vec<u8>)> {
+    let old_bytes = store
+        .get(PUBLIC, &index.manifest_key, manifest::MAX_JSON as u64)?
+        .context("Missing published manifest")?;
+    ensure!(
+        hash(&old_bytes) == index.manifest_sha256,
+        "Published manifest digest mismatch"
+    );
+    let old = manifest::parse_manifest(&old_bytes)?;
+    ensure!(
+        old.schema == index.schema
+            && old.source_commit == id.commit
+            && old.version == id.version
+            && old.run_id == index.run_id
+            && old.run_attempt == index.run_attempt,
+        "Published identity mismatch"
+    );
+    Ok((old, old_bytes))
+}
+fn verify_publication_log(
+    log: &[u8],
+    state: RunState,
+    old: &ReleaseManifest,
+    index: &VersionIndex,
+) -> Result<()> {
+    if state == RunState::Accepted {
+        manifest::verify_witness(log, old, &index.manifest_sha256)
+    } else {
+        manifest::verify_candidate(log, old, &index.manifest_sha256)
+    }
+}
+fn verify_published_archives(
+    store: &Store,
+    http: &GitHub,
+    id: &Identity,
+    verifier: &dyn ArchiveVerifier,
+    old: &ReleaseManifest,
+) -> Result<Vec<Vec<u8>>> {
+    let mut original_archives = Vec::new();
+    for target in manifest::targets_for_schema(old.schema)? {
+        let a = &old.targets[*target];
+        let actual = store
+            .get(PUBLIC, &a.key, a.size)?
+            .context("Missing published archive")?;
+        ensure!(
+            actual.len() as u64 == a.size && hash(&actual) == a.sha256,
+            "Published archive changed"
+        );
+        verifier.verify(target, &actual, &a.native_manifest_sha256, &id.commit)?;
+        verify_public(http, &a.key, &actual)?;
+        original_archives.push(actual);
+    }
+    Ok(original_archives)
+}
+/// 失敗済みの旧試行のマニフェストを、今回の試行の資産キーへ付け替える。
+fn rebased_release(old: ReleaseManifest, id: &Identity) -> Result<ReleaseManifest> {
+    let mut selected = old;
+    selected.run_id = id.run;
+    selected.run_attempt = id.attempt;
+    for target in manifest::targets_for_schema(selected.schema)? {
+        let asset = selected.targets.get_mut(*target).unwrap();
+        asset.key = manifest::asset_key(
+            &id.version,
+            &id.commit,
+            id.run,
+            id.attempt,
+            target,
+            &asset.sha256,
+        );
+    }
+    selected.validate()?;
+    Ok(selected)
+}
+fn verify_selection(
+    selection: &Selection,
+    id: &Identity,
+    verifier: &dyn ArchiveVerifier,
+) -> Result<()> {
+    let selected = &selection.release;
+    ensure!(
+        selection.archives.len() == manifest::targets_for_schema(selected.schema)?.len(),
         "Incomplete verified publication archives"
     );
     for (target, bytes) in manifest::targets_for_schema(selected.schema)?
         .iter()
-        .zip(selected_archives.iter())
+        .zip(selection.archives.iter())
     {
         let asset = &selected.targets[*target];
         ensure!(
             asset.size == bytes.len() as u64 && asset.sha256 == hash(bytes),
             "Verified archive changed before publication"
         );
-        if !selected_verified {
+        if !selection.verified {
             verifier.verify(target, bytes, &asset.native_manifest_sha256, &id.commit)?;
         }
     }
+    Ok(())
+}
+fn put_archives(store: &Store, http: &GitHub, selection: &Selection) -> Result<()> {
+    let selected = &selection.release;
     for (target, bytes) in manifest::targets_for_schema(selected.schema)?
         .iter()
-        .zip(selected_archives.iter())
+        .zip(selection.archives.iter())
     {
         store.put(PUBLIC, &selected.targets[*target].key, bytes, true)?;
         verify_public(http, &selected.targets[*target].key, bytes)?;
     }
+    Ok(())
+}
+fn post_success_status(http: &GitHub, id: &Identity, digest: &str) -> Result<()> {
+    let response=http.request(Method::POST,&format!("statuses/{}",id.commit)).json(&serde_json::json!({"state":"success","context":manifest::STATUS_CONTEXT,"description":format!("sha256:{digest}"),"target_url":manifest::status_url(id.run,id.attempt)})).send().map_err(|_|anyhow::anyhow!("GitHub status request failed"))?;
+    ensure!(response.status().is_success(), "GitHub status rejected");
+    Ok(())
+}
+/// マニフェストを置き、成功 status を付け、最後に index を作って公開の可視性を切り替える。
+fn finish_publication(
+    store: &Store,
+    http: &GitHub,
+    id: &Identity,
+    selection: Selection,
+    index_key: &str,
+) -> Result<PublicationProof> {
+    let selected = selection.release;
     let bytes = serde_json::to_vec(&selected)?;
     let manifest_key = manifest::manifest_key(&id.version, &id.commit, id.run, id.attempt);
     let digest = hash(&bytes);
     store.put(PUBLIC, &manifest_key, &bytes, true)?;
-    verify_public(&http, &manifest_key, &bytes)?;
+    verify_public(http, &manifest_key, &bytes)?;
     println!("{}", manifest::candidate_line(&selected, &digest)?);
-    let response=http.request(Method::POST,&format!("statuses/{}",id.commit)).json(&serde_json::json!({"state":"success","context":manifest::STATUS_CONTEXT,"description":format!("sha256:{digest}"),"target_url":manifest::status_url(id.run,id.attempt)})).send().map_err(|_|anyhow::anyhow!("GitHub status request failed"))?;
-    ensure!(response.status().is_success(), "GitHub status rejected");
+    post_success_status(http, id, &digest)?;
     let index = VersionIndex {
         schema: selected.schema,
         repository: manifest::REPOSITORY.into(),
@@ -1152,12 +1284,11 @@ fn publish_verified(
         manifest_sha256: digest,
     };
     let index_bytes = serde_json::to_vec(&index)?;
-    if let Some(etag) = provisional_etag {
-        store.replace_provisional_index(&index_key, &index_bytes, &etag)?;
-    } else {
-        store.put(PUBLIC, &index_key, &index_bytes, false)?;
+    match selection.provisional_etag {
+        Some(etag) => store.replace_provisional_index(index_key, &index_bytes, &etag)?,
+        None => store.put(PUBLIC, index_key, &index_bytes, false)?,
     }
-    verify_public(http, &index_key, &index_bytes)?;
+    verify_public(http, index_key, &index_bytes)?;
     Ok(PublicationProof {
         release: selected,
         digest: index.manifest_sha256,
@@ -1253,6 +1384,282 @@ mod tests {
             self.worker.take().unwrap().join().unwrap();
         }
     }
+    struct Request {
+        header: String,
+        method: String,
+        path: String,
+        payload: Vec<u8>,
+    }
+    type Reply = (u16, Vec<u8>);
+    type Route = fn(&mut State, &Request) -> Option<Reply>;
+    /// 先に当たった経路が応答する。どれにも当たらなければ 404。
+    const ROUTES: [Route; 8] = [
+        route_object_store,
+        route_public_object,
+        route_post_status,
+        route_status_list,
+        route_job_log,
+        route_workflow,
+        route_job_list,
+        route_run,
+    ];
+    fn read_request(stream: &mut std::net::TcpStream) -> Request {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut received = Vec::new();
+        let mut one = [0];
+        while !received.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut one).unwrap();
+            received.push(one[0]);
+            assert!(received.len() < 16384)
+        }
+        let header = String::from_utf8(received).unwrap();
+        let length = header
+            .lines()
+            .find_map(|l| {
+                l.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .map(|v| v.trim().parse::<usize>().unwrap())
+            })
+            .unwrap_or(0);
+        let mut payload = vec![0; length];
+        stream.read_exact(&mut payload).unwrap();
+        let mut first = header.lines().next().unwrap().split_whitespace();
+        let method = first.next().unwrap().to_string();
+        let path = first.next().unwrap().to_string();
+        Request {
+            header,
+            method,
+            path,
+            payload,
+        }
+    }
+    fn serve(listener: std::net::TcpListener, shared: Arc<Mutex<State>>, stopped: Arc<AtomicBool>) {
+        loop {
+            let (mut stream, _) = listener.accept().unwrap();
+            if stopped.load(Ordering::Relaxed) {
+                break;
+            }
+            let request = read_request(&mut stream);
+            let (status, response) = {
+                let mut s = shared.lock().unwrap();
+                ROUTES
+                    .iter()
+                    .find_map(|route| route(&mut s, &request))
+                    .unwrap_or((404, Vec::new()))
+            };
+            write!(
+                stream,
+                "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nETag: \"{}\"\r\nConnection: close\r\n\r\n",
+                response.len(),
+                hash(&response)
+            )
+            .unwrap();
+            stream.write_all(&response).unwrap();
+        }
+    }
+    fn found(value: Option<Vec<u8>>) -> Reply {
+        match value {
+            Some(v) => (200, v),
+            None => (404, Vec::new()),
+        }
+    }
+    /// `/a/b/<segment>/c` の `<segment>` を数値として取り出す。
+    fn number_after(path: &str, marker: &str) -> u64 {
+        path.split(marker)
+            .nth(1)
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+    fn attempt_conclusion(s: &State, attempt: u64) -> &'static str {
+        s.failed_attempt
+            .filter(|(a, _)| *a == attempt)
+            .map(|(_, v)| v)
+            .unwrap_or("success")
+    }
+    /// ログに `marker` がまだなければ、`text` を 1 行として追記する。
+    fn append_once(log: &mut Vec<u8>, marker: &str, text: &str) {
+        if !log.windows(marker.len()).any(|w| w == marker.as_bytes()) {
+            log.extend_from_slice(text.as_bytes());
+            log.push(b'\n');
+        }
+    }
+    fn route_object_store(s: &mut State, r: &Request) -> Option<Reply> {
+        let key = r
+            .path
+            .strip_prefix("/remnifold-updates/")
+            .or_else(|| r.path.strip_prefix("/remnifold-builds/"))?;
+        Some(if r.method == "PUT" {
+            object_put(s, key, r)
+        } else {
+            found(s.files.get(key).cloned())
+        })
+    }
+    fn object_put(s: &mut State, key: &str, r: &Request) -> Reply {
+        s.writes.push(format!("PUT {key}"));
+        let match_etag = r
+            .header
+            .lines()
+            .find_map(|line| line.strip_prefix("if-match: "));
+        assert!(
+            match_etag.is_some()
+                || r.header
+                    .to_ascii_lowercase()
+                    .contains("if-none-match: *\r\n")
+        );
+        let status = if key.ends_with("/index.json") && s.fail_index {
+            500
+        } else if let Some(etag) = match_etag {
+            put_if_match(s, key, etag, &r.payload)
+        } else {
+            put_if_none_match(s, key, &r.payload)
+        };
+        (status, Vec::new())
+    }
+    fn put_if_match(s: &mut State, key: &str, etag: &str, payload: &[u8]) -> u16 {
+        if s.cas_conflict {
+            412
+        } else if s
+            .files
+            .get(key)
+            .is_some_and(|v| format!("\"{}\"", hash(v)) == etag)
+        {
+            s.files.insert(key.into(), payload.to_vec());
+            200
+        } else {
+            412
+        }
+    }
+    fn put_if_none_match(s: &mut State, key: &str, payload: &[u8]) -> u16 {
+        if s.files.contains_key(key) {
+            412
+        } else if key.ends_with("/index.json") && s.cas {
+            s.files.insert(key.into(), payload.to_vec());
+            412
+        } else {
+            s.files.insert(key.into(), payload.to_vec());
+            200
+        }
+    }
+    fn route_public_object(s: &mut State, r: &Request) -> Option<Reply> {
+        let key = r.path.strip_prefix("/public/")?;
+        if s.fail_public_index && key.ends_with("/index.json") {
+            return Some((503, Vec::new()));
+        }
+        let value = s.files.get(key).cloned();
+        if let Some(index) = value.as_ref().filter(|_| key.ends_with("/index.json")) {
+            record_witness(s, index);
+        }
+        Some(found(value))
+    }
+    /// index が公開されたら、その試行の公開 job のログに witness を残す。
+    fn record_witness(s: &mut State, index_bytes: &[u8]) {
+        let index = manifest::parse_index(index_bytes).unwrap();
+        let m = manifest::parse_manifest(&s.files[&index.manifest_key]).unwrap();
+        let text = manifest::witness_lines(&m, &index.manifest_sha256)
+            .unwrap()
+            .join("\n");
+        let log = s.logs.entry(9000 + index.run_attempt).or_default();
+        append_once(log, manifest::MANIFEST_MARKER, &text);
+    }
+    fn route_post_status(s: &mut State, r: &Request) -> Option<Reply> {
+        if !(r.path.contains("/statuses/") && r.method == "POST") {
+            return None;
+        }
+        s.writes.push("STATUS".into());
+        if s.fail_status {
+            return Some((500, Vec::new()));
+        }
+        Some(accept_status(s, &r.payload))
+    }
+    /// 成功 status を受理し、対応する manifest の候補行を公開 job のログへ残す。
+    fn accept_status(s: &mut State, payload: &[u8]) -> Reply {
+        let mut v: serde_json::Value = serde_json::from_slice(payload).unwrap();
+        let digest = v["description"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("sha256:")
+            .unwrap()
+            .to_string();
+        let m = s
+            .files
+            .iter()
+            .find(|(key, bytes)| key.ends_with("manifest.json") && hash(bytes) == digest)
+            .map(|(_, bytes)| manifest::parse_manifest(bytes).unwrap())
+            .unwrap();
+        let text = manifest::candidate_line(&m, &digest).unwrap();
+        let log = s.logs.entry(9000 + m.run_attempt).or_default();
+        append_once(log, manifest::CANDIDATE_MARKER, &text);
+        v["creator"] =
+            serde_json::json!({"login":"github-actions[bot]","id":41898282u64,"type":"Bot"});
+        s.statuses.insert(0, v);
+        (201, b"{}".to_vec())
+    }
+    fn route_status_list(s: &mut State, r: &Request) -> Option<Reply> {
+        if !(r.path.contains("/commits/") && r.path.contains("/statuses?")) {
+            return None;
+        }
+        Some((200, serde_json::to_vec(&s.statuses).unwrap()))
+    }
+    fn route_job_log(s: &mut State, r: &Request) -> Option<Reply> {
+        if !(r.path.contains("/actions/jobs/") && r.path.ends_with("/logs")) {
+            return None;
+        }
+        let id = number_after(&r.path, "/actions/jobs/");
+        Some(found(s.logs.get(&id).cloned()))
+    }
+    fn route_workflow(_: &mut State, r: &Request) -> Option<Reply> {
+        r.path.contains("/actions/workflows/").then(|| {
+            let workflow = serde_json::json!({"id":99,"path":".github/workflows/ci.yml"});
+            (200, serde_json::to_vec(&workflow).unwrap())
+        })
+    }
+    fn route_job_list(s: &mut State, r: &Request) -> Option<Reply> {
+        if !r.path.contains("/jobs?") {
+            return None;
+        }
+        let attempt = number_after(&r.path, "/attempts/");
+        let conclusion = if s.fail_matrix { "failure" } else { "success" };
+        let mut jobs: Vec<_> = manifest::TARGETS
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                s.origin_targets
+                    .get(&attempt)
+                    .is_none_or(|targets| targets.iter().any(|v| v == **t))
+            })
+            .map(|(n, t)| {
+                serde_json::json!({"id":1000+100*attempt+n as u64,"run_id":42,"head_sha":"a".repeat(40),"name":format!("native-package ({t})"),"status":"completed","conclusion":conclusion})
+            })
+            .collect();
+        jobs.push(serde_json::json!({"id":9000+attempt,"run_id":42,"head_sha":"a".repeat(40),"name":"publish-r2","status":"completed","conclusion":attempt_conclusion(s, attempt)}));
+        let list = serde_json::json!({"total_count":jobs.len(),"jobs":jobs});
+        Some((200, serde_json::to_vec(&list).unwrap()))
+    }
+    fn route_run(s: &mut State, r: &Request) -> Option<Reply> {
+        if !r.path.contains("/actions/runs/") {
+            return None;
+        }
+        let attempt = number_after(&r.path, "/attempts/");
+        let conclusion = attempt_conclusion(s, attempt);
+        let event = if s.foreign_run {
+            "pull_request"
+        } else {
+            "push"
+        };
+        let status = if conclusion == "in_progress" {
+            "in_progress"
+        } else {
+            "completed"
+        };
+        let run = serde_json::json!({"id":42,"run_attempt":attempt,"head_sha":"a".repeat(40),"head_branch":"release/1.0.15","event":event,"path":".github/workflows/ci.yml","repository":{"full_name":manifest::REPOSITORY,"id":123},"head_repository":{"full_name":manifest::REPOSITORY},"workflow_id":99,"status":status,"conclusion":conclusion});
+        Some((200, serde_json::to_vec(&run).unwrap()))
+    }
     fn publication_fixture() -> PublicationFixture {
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1262,216 +1669,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let shared = state.clone();
         let stopped = stop.clone();
-        let worker = std::thread::spawn(move || {
-            loop {
-                let (mut stream, _) = listener.accept().unwrap();
-                if stopped.load(Ordering::Relaxed) {
-                    break;
-                }
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                let mut received = Vec::new();
-                let mut one = [0];
-                while !received.ends_with(b"\r\n\r\n") {
-                    stream.read_exact(&mut one).unwrap();
-                    received.push(one[0]);
-                    assert!(received.len() < 16384)
-                }
-                let header = String::from_utf8(received).unwrap();
-                let length = header
-                    .lines()
-                    .find_map(|l| {
-                        l.to_ascii_lowercase()
-                            .strip_prefix("content-length:")
-                            .map(|v| v.trim().parse::<usize>().unwrap())
-                    })
-                    .unwrap_or(0);
-                let mut payload = vec![0; length];
-                stream.read_exact(&mut payload).unwrap();
-                let mut first = header.lines().next().unwrap().split_whitespace();
-                let method = first.next().unwrap();
-                let path = first.next().unwrap();
-                let mut s = shared.lock().unwrap();
-                let mut status = 200u16;
-                let response: Vec<u8> = if let Some(key) = path
-                    .strip_prefix("/remnifold-updates/")
-                    .or_else(|| path.strip_prefix("/remnifold-builds/"))
-                {
-                    if method == "PUT" {
-                        s.writes.push(format!("PUT {key}"));
-                        let match_etag = header
-                            .lines()
-                            .find_map(|line| line.strip_prefix("if-match: "));
-                        assert!(
-                            match_etag.is_some()
-                                || header.to_ascii_lowercase().contains("if-none-match: *\r\n")
-                        );
-                        if key.ends_with("/index.json") && s.fail_index {
-                            status = 500;
-                        } else if let Some(etag) = match_etag {
-                            if s.cas_conflict {
-                                status = 412;
-                            } else if s
-                                .files
-                                .get(key)
-                                .is_some_and(|v| format!("\"{}\"", hash(v)) == etag)
-                            {
-                                s.files.insert(key.into(), payload);
-                            } else {
-                                status = 412;
-                            }
-                        } else if s.files.contains_key(key) {
-                            status = 412;
-                        } else if key.ends_with("/index.json") && s.cas {
-                            s.files.insert(key.into(), payload.clone());
-                            status = 412;
-                        } else {
-                            s.files.insert(key.into(), payload);
-                        }
-                        Vec::new()
-                    } else {
-                        match s.files.get(key) {
-                            Some(v) => v.clone(),
-                            None => {
-                                status = 404;
-                                Vec::new()
-                            }
-                        }
-                    }
-                } else if let Some(key) = path.strip_prefix("/public/") {
-                    if s.fail_public_index && key.ends_with("/index.json") {
-                        status = 503;
-                        Vec::new()
-                    } else {
-                        match s.files.get(key).cloned() {
-                            Some(v) => {
-                                if key.ends_with("/index.json") {
-                                    let index = manifest::parse_index(&v).unwrap();
-                                    let m = manifest::parse_manifest(&s.files[&index.manifest_key])
-                                        .unwrap();
-                                    let log = s.logs.entry(9000 + index.run_attempt).or_default();
-                                    if !log
-                                        .windows(manifest::MANIFEST_MARKER.len())
-                                        .any(|w| w == manifest::MANIFEST_MARKER.as_bytes())
-                                    {
-                                        log.extend_from_slice(
-                                            manifest::witness_lines(&m, &index.manifest_sha256)
-                                                .unwrap()
-                                                .join("\n")
-                                                .as_bytes(),
-                                        );
-                                        log.push(b'\n');
-                                    }
-                                }
-                                v
-                            }
-                            None => {
-                                status = 404;
-                                Vec::new()
-                            }
-                        }
-                    }
-                } else if path.contains("/statuses/") && method == "POST" {
-                    s.writes.push("STATUS".into());
-                    if s.fail_status {
-                        status = 500;
-                        Vec::new()
-                    } else {
-                        let mut v: serde_json::Value = serde_json::from_slice(&payload).unwrap();
-                        let digest = v["description"]
-                            .as_str()
-                            .unwrap()
-                            .strip_prefix("sha256:")
-                            .unwrap();
-                        let m = s
-                            .files
-                            .iter()
-                            .find(|(key, bytes)| {
-                                key.ends_with("manifest.json") && hash(bytes) == digest
-                            })
-                            .map(|(_, bytes)| manifest::parse_manifest(bytes).unwrap())
-                            .unwrap();
-                        let log = s.logs.entry(9000 + m.run_attempt).or_default();
-                        if !log
-                            .windows(manifest::CANDIDATE_MARKER.len())
-                            .any(|w| w == manifest::CANDIDATE_MARKER.as_bytes())
-                        {
-                            log.extend_from_slice(
-                                manifest::candidate_line(&m, digest).unwrap().as_bytes(),
-                            );
-                            log.push(b'\n');
-                        }
-                        v["creator"] = serde_json::json!({"login":"github-actions[bot]","id":41898282u64,"type":"Bot"});
-                        s.statuses.insert(0, v);
-                        status = 201;
-                        b"{}".to_vec()
-                    }
-                } else if path.contains("/commits/") && path.contains("/statuses?") {
-                    serde_json::to_vec(&s.statuses).unwrap()
-                } else if path.contains("/actions/jobs/") && path.ends_with("/logs") {
-                    let id = path
-                        .split("/actions/jobs/")
-                        .nth(1)
-                        .unwrap()
-                        .split('/')
-                        .next()
-                        .unwrap()
-                        .parse::<u64>()
-                        .unwrap();
-                    match s.logs.get(&id) {
-                        Some(log) => log.clone(),
-                        None => {
-                            status = 404;
-                            Vec::new()
-                        }
-                    }
-                } else if path.contains("/actions/workflows/") {
-                    serde_json::to_vec(
-                        &serde_json::json!({"id":99,"path":".github/workflows/ci.yml"}),
-                    )
-                    .unwrap()
-                } else if path.contains("/jobs?") {
-                    let attempt = path
-                        .split("/attempts/")
-                        .nth(1)
-                        .unwrap()
-                        .split('/')
-                        .next()
-                        .unwrap()
-                        .parse::<u64>()
-                        .unwrap();
-                    let mut jobs:Vec<_>=manifest::TARGETS.iter().enumerate().filter(|(_,t)|s.origin_targets.get(&attempt).is_none_or(|targets|targets.iter().any(|v|v==**t))).map(|(n,t)|serde_json::json!({"id":1000+100*attempt+n as u64,"run_id":42,"head_sha":"a".repeat(40),"name":format!("native-package ({t})"),"status":"completed","conclusion":if s.fail_matrix {"failure"}else{"success"}})).collect();
-                    jobs.push(serde_json::json!({"id":9000+attempt,"run_id":42,"head_sha":"a".repeat(40),"name":"publish-r2","status":"completed","conclusion":s.failed_attempt.filter(|(a,_)|*a==attempt).map(|(_,v)|v).unwrap_or("success")}));
-                    serde_json::to_vec(&serde_json::json!({"total_count":jobs.len(),"jobs":jobs}))
-                        .unwrap()
-                } else if path.contains("/actions/runs/") {
-                    let attempt = path
-                        .split("/attempts/")
-                        .nth(1)
-                        .unwrap()
-                        .parse::<u64>()
-                        .unwrap();
-                    let conclusion = s
-                        .failed_attempt
-                        .filter(|(a, _)| *a == attempt)
-                        .map(|(_, v)| v)
-                        .unwrap_or("success");
-                    serde_json::to_vec(&serde_json::json!({"id":42,"run_attempt":attempt,"head_sha":"a".repeat(40),"head_branch":"release/1.0.15","event":if s.foreign_run{"pull_request"}else{"push"},"path":".github/workflows/ci.yml","repository":{"full_name":manifest::REPOSITORY,"id":123},"head_repository":{"full_name":manifest::REPOSITORY},"workflow_id":99,"status":if conclusion=="in_progress"{"in_progress"}else{"completed"},"conclusion":conclusion})).unwrap()
-                } else {
-                    status = 404;
-                    Vec::new()
-                };
-                drop(s);
-                write!(
-                    stream,
-                    "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nETag: \"{}\"\r\nConnection: close\r\n\r\n",
-                    response.len(),hash(&response)
-                )
-                .unwrap();
-                stream.write_all(&response).unwrap();
-            }
-        });
+        let worker = std::thread::spawn(move || serve(listener, shared, stopped));
         PublicationFixture {
             store: Store {
                 http: client().unwrap(),

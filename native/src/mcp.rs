@@ -610,4 +610,56 @@ mod tests {
         assert_eq!(server.context(&config), values[0]);
         assert_eq!(server.roots.lock().unwrap().next, 2);
     }
+
+    mod server_context {
+        use super::*;
+
+        fn config() -> Config {
+            Config {
+                base_url: String::new(),
+                api_key: String::new(),
+                raw: json!({}),
+                codex_home: std::path::PathBuf::new(),
+                roots: crate::paths::Roots {
+                    config: std::path::PathBuf::new(),
+                    state: std::path::PathBuf::new(),
+                },
+            }
+        }
+
+        #[test]
+        fn clients_without_roots_support_send_no_request() {
+            let server = Server::default();
+            assert_eq!(server.context(&config()), None);
+            assert_eq!(server.roots.lock().unwrap().next, 0);
+        }
+
+        #[test]
+        fn a_cached_answer_for_the_current_generation_is_reused() {
+            let server = Server::default();
+            {
+                let mut roots = server.roots.lock().unwrap();
+                roots.supported = true;
+                roots.generation = 4;
+                roots.cached = Some((4, Some(json!({"containerTag":"cached"}))));
+            }
+            assert_eq!(
+                server.context(&config()),
+                Some(json!({"containerTag":"cached"}))
+            );
+            assert_eq!(server.roots.lock().unwrap().next, 0);
+        }
+
+        #[test]
+        fn a_cached_empty_answer_is_reused_too() {
+            let server = Server::default();
+            {
+                let mut roots = server.roots.lock().unwrap();
+                roots.supported = true;
+                roots.cached = Some((0, None));
+            }
+            assert_eq!(server.context(&config()), None);
+            assert_eq!(server.roots.lock().unwrap().next, 0);
+        }
+    }
 }

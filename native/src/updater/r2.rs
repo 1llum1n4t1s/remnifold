@@ -229,13 +229,24 @@ fn publication(context: &Context, index: &protocol::VersionIndex) -> Result<()> 
             && run["conclusion"] == "success",
         "R2_PUBLICATION_CI_MISMATCH"
     );
+    anchor_status(index, |page| {
+        context.api(&format!(
+            "commits/{}/statuses?per_page=100&page={page}",
+            index.source_commit
+        ))
+    })
+}
+
+/// 公開実行のアンカー（bot が付けた commit status）を、新しいページから順に探して検証する。
+/// `fetch` は 1 始まりのページ番号を受け取り、その status 配列を返す。
+fn anchor_status(
+    index: &protocol::VersionIndex,
+    mut fetch: impl FnMut(u32) -> Result<Value>,
+) -> Result<()> {
     // commit status は新しい順。同じ公開実行の最新状態が失敗なら、古い成功で復活させない。
     let wanted_url = protocol::status_url(index.run_id, index.run_attempt);
     for page in 1..=10 {
-        let statuses = context.api(&format!(
-            "commits/{}/statuses?per_page=100&page={page}",
-            index.source_commit
-        ))?;
+        let statuses = fetch(page)?;
         let statuses = statuses
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("R2_ANCHOR_MISSING"))?;
@@ -538,6 +549,132 @@ mod tests {
                 verify_receipt(&invalid, &local, &context, "1.0.15", &commit, "target").is_err(),
                 "{field}"
             );
+        }
+    }
+
+    mod anchor_status {
+        use super::*;
+
+        fn index() -> protocol::VersionIndex {
+            protocol::VersionIndex {
+                schema: 1,
+                repository: protocol::REPOSITORY.into(),
+                version: "1.0.15".into(),
+                source_commit: "a".repeat(40),
+                run_id: 7,
+                run_attempt: 2,
+                manifest_key: "releases/1.0.15/manifest.json".into(),
+                manifest_sha256: "b".repeat(64),
+            }
+        }
+
+        fn status(state: &str, url: &str) -> Value {
+            json!({
+                "context": protocol::STATUS_CONTEXT,
+                "target_url": url,
+                "state": state,
+                "description": format!("sha256:{}", "b".repeat(64)),
+                "creator": {"login": "github-actions[bot]", "id": 41898282u64, "type": "Bot"},
+            })
+        }
+
+        fn wanted() -> String {
+            protocol::status_url(7, 2)
+        }
+
+        fn run(pages: Vec<Value>) -> (Result<()>, Vec<u32>) {
+            let mut requested = Vec::new();
+            let mut pages = pages.into_iter();
+            let result = anchor_status(&index(), |page| {
+                requested.push(page);
+                pages.next().ok_or_else(|| anyhow::anyhow!("FETCH_FAILED"))
+            });
+            (result, requested)
+        }
+
+        fn code(result: Result<()>) -> String {
+            result.unwrap_err().to_string()
+        }
+
+        #[test]
+        fn the_newest_matching_success_status_is_accepted_without_more_requests() {
+            let page = json!([status("success", &wanted()), status("failure", &wanted())]);
+            let (result, requested) = run(vec![page]);
+            assert!(result.is_ok());
+            assert_eq!(requested, vec![1]);
+        }
+
+        #[test]
+        fn a_newer_failure_is_not_overridden_by_an_older_success() {
+            let page = json!([status("failure", &wanted()), status("success", &wanted())]);
+            assert_eq!(code(run(vec![page]).0), "R2_ANCHOR_MISMATCH");
+        }
+
+        #[test]
+        fn other_contexts_and_other_runs_are_skipped() {
+            let mut foreign = status("success", &wanted());
+            foreign["context"] = json!("ci/other");
+            let other_run = status("failure", &protocol::status_url(7, 1));
+            let page = json!([foreign, other_run, status("success", &wanted())]);
+            assert!(run(vec![page]).0.is_ok());
+        }
+
+        #[test]
+        fn a_status_with_a_wrong_description_or_creator_is_a_mismatch() {
+            let edits: [(&str, Value); 4] = [
+                ("description", json!("sha256:other")),
+                (
+                    "creator",
+                    json!({"login":"someone","id":41898282u64,"type":"Bot"}),
+                ),
+                (
+                    "creator",
+                    json!({"login":"github-actions[bot]","id":1,"type":"Bot"}),
+                ),
+                (
+                    "creator",
+                    json!({"login":"github-actions[bot]","id":41898282u64,"type":"User"}),
+                ),
+            ];
+            for (field, value) in edits {
+                let mut bad = status("success", &wanted());
+                bad[field] = value;
+                let result = run(vec![json!([bad])]).0;
+                assert_eq!(code(result), "R2_ANCHOR_MISMATCH", "{field}");
+            }
+        }
+
+        #[test]
+        fn a_short_page_without_the_anchor_means_it_is_missing() {
+            let (result, requested) = run(vec![json!([status("success", "elsewhere")])]);
+            assert_eq!(code(result), "R2_ANCHOR_MISSING");
+            assert_eq!(requested, vec![1]);
+            assert_eq!(
+                code(run(vec![json!({"not":"an array"})]).0),
+                "R2_ANCHOR_MISSING"
+            );
+        }
+
+        #[test]
+        fn a_full_page_continues_to_the_next_page() {
+            let filler = vec![status("success", "elsewhere"); 100];
+            let pages = vec![json!(filler), json!([status("success", &wanted())])];
+            let (result, requested) = run(pages);
+            assert!(result.is_ok());
+            assert_eq!(requested, vec![1, 2]);
+        }
+
+        #[test]
+        fn ten_full_pages_hit_the_discovery_limit() {
+            let filler = json!(vec![status("success", "elsewhere"); 100]);
+            let (result, requested) = run(vec![filler; 10]);
+            assert_eq!(code(result), "R2_ANCHOR_DISCOVERY_LIMIT");
+            assert_eq!(requested, (1..=10).collect::<Vec<u32>>());
+        }
+
+        #[test]
+        fn a_failed_page_request_is_propagated() {
+            assert_eq!(code(run(vec![]).0), "FETCH_FAILED");
         }
     }
 

@@ -1,6 +1,6 @@
 import { assert } from "./support/test.mjs";
 import test from "./support/test.mjs";
-import { parseEnrichmentPayload } from "../src/index.ts";
+import { parseEnrichmentPayload } from "../src/enrichment-rules.ts";
 
 test("parses and normalizes facts and content topics from one enrichment payload", () => {
   const result = parseEnrichmentPayload(JSON.stringify({

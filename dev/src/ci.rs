@@ -222,50 +222,11 @@ mod tests {
             others.len(),
             "publish-r2 needs every other job"
         );
-        for id in &others {
-            assert!(needs.contains(id), "publish-r2 must need {id}");
-            assert!(
-                publisher.contains(&format!("      needs.{id}.result == 'success' &&\n")),
-                "publish-r2 must require {id} success"
-            );
-        }
+        assert_publisher_requires_each_job(publisher, &needs, &others);
 
         // 新しい検証 job は資格情報・Environment を持たず、名前が公開 witness の job 名と重ならない。
         for (id, runner) in FAST_JOBS {
-            let block = job(&blocks, id);
-            assert!(block.contains(&format!("\n    name: {id}\n")));
-            assert!(block.contains(&format!("\n    runs-on: {runner}\n")));
-            // main の push の CI を速い検査だけにするため、これらの job は条件なしで全 event で走る。
-            // job の if を書くと main や feature ブランチで検査が黙って外れるので禁止する。
-            assert!(
-                !block.contains("\n    if:"),
-                "{id} must run for every event without a job condition"
-            );
-            assert!(block.contains("\n    timeout-minutes: 90\n"));
-            assert!(block.contains("\n    permissions:\n      contents: read\n    defaults:"));
-            for forbidden in [
-                "environment:",
-                "secrets.",
-                "vars.",
-                "R2_",
-                "matrix.",
-                "strategy:",
-                "statuses: write",
-                "actions: read",
-                "name: native-package",
-                "name: publish-r2",
-            ] {
-                assert!(
-                    !block.contains(forbidden),
-                    "{id} must not contain {forbidden}"
-                );
-            }
-            assert!(block.contains("remnifold-ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$CI_LABEL"));
-            assert!(block.contains("printf 'REMNIFOLD_NODE_GUARD_READY=1\\n' >> \"$GITHUB_ENV\""));
-            assert!(block.contains(
-                "      - name: Verify no JavaScript runtime was invoked through PATH\n        if: always()\n"
-            ));
-            assert!(block.contains("remnifold-ci-paths.exe\" reports \"$CI_ROOT/validation\""));
+            assert_fast_job_contract(job(&blocks, id), id, runner);
         }
         let server = job(&blocks, "server-contracts");
         assert!(server.contains("run: cargo xtask type-check\n"));
@@ -279,7 +240,57 @@ mod tests {
         let client = job(&blocks, "windows-client-contracts");
         assert!(client.contains("run: cargo xtask client-test "));
         assert!(!client.contains("cargo xtask native-test"));
-        // 各検証コマンドはちょうど1回だけ走る（分割で落としたり重複させたりしない）。
+        assert_each_verification_command_runs_once(workflow);
+    }
+
+    fn assert_publisher_requires_each_job(publisher: &str, needs: &[&str], others: &[&str]) {
+        for id in others {
+            assert!(needs.contains(id), "publish-r2 must need {id}");
+            assert!(
+                publisher.contains(&format!("      needs.{id}.result == 'success' &&\n")),
+                "publish-r2 must require {id} success"
+            );
+        }
+    }
+
+    fn assert_fast_job_contract(block: &str, id: &str, runner: &str) {
+        assert!(block.contains(&format!("\n    name: {id}\n")));
+        assert!(block.contains(&format!("\n    runs-on: {runner}\n")));
+        // main の push の CI を速い検査だけにするため、これらの job は条件なしで全 event で走る。
+        // job の if を書くと main や feature ブランチで検査が黙って外れるので禁止する。
+        assert!(
+            !block.contains("\n    if:"),
+            "{id} must run for every event without a job condition"
+        );
+        assert!(block.contains("\n    timeout-minutes: 90\n"));
+        assert!(block.contains("\n    permissions:\n      contents: read\n    defaults:"));
+        for forbidden in [
+            "environment:",
+            "secrets.",
+            "vars.",
+            "R2_",
+            "matrix.",
+            "strategy:",
+            "statuses: write",
+            "actions: read",
+            "name: native-package",
+            "name: publish-r2",
+        ] {
+            assert!(
+                !block.contains(forbidden),
+                "{id} must not contain {forbidden}"
+            );
+        }
+        assert!(block.contains("remnifold-ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$CI_LABEL"));
+        assert!(block.contains("printf 'REMNIFOLD_NODE_GUARD_READY=1\\n' >> \"$GITHUB_ENV\""));
+        assert!(block.contains(
+            "      - name: Verify no JavaScript runtime was invoked through PATH\n        if: always()\n"
+        ));
+        assert!(block.contains("remnifold-ci-paths.exe\" reports \"$CI_ROOT/validation\""));
+    }
+
+    // 各検証コマンドはちょうど1回だけ走る（分割で落としたり重複させたりしない）。
+    fn assert_each_verification_command_runs_once(workflow: &str) {
         for command in [
             "cargo xtask type-check",
             "cargo xtask native-test",
@@ -327,8 +338,14 @@ mod tests {
         assert!(!workflow.contains("refs/heads/release/"));
         assert!(!workflow.contains("ci-release-branch"));
         assert!(!workflow.contains("publish-r2\n") && !workflow.contains("wait-ci-publication"));
+    }
 
-        let blocks = job_blocks(workflow);
+    const VELOPACK_SCOPE: &str = "github.repository == '1llum1n4t1s/remnifold' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && startsWith(github.ref, 'refs/tags/v')";
+    const VELOPACK_WORKFLOW: &str = include_str!("../../.github/workflows/release-velopack.yml");
+
+    #[test]
+    fn release_velopack_has_the_gate_and_three_installer_jobs_in_order() {
+        let blocks = job_blocks(VELOPACK_WORKFLOW);
         let ids: Vec<&str> = blocks.iter().map(|block| block.0).collect();
         assert_eq!(
             ids,
@@ -339,8 +356,12 @@ mod tests {
                 "linux-installer"
             ]
         );
-        let scope = "github.repository == '1llum1n4t1s/remnifold' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && startsWith(github.ref, 'refs/tags/v')";
+    }
 
+    #[test]
+    fn release_velopack_gate_is_tag_scoped_and_holds_no_credentials() {
+        let blocks = job_blocks(VELOPACK_WORKFLOW);
+        let scope = VELOPACK_SCOPE;
         let gate = job(&blocks, "gate");
         assert!(gate.contains("  gate:\n    name: gate"));
         assert!(gate.contains(&format!("    if: {scope}\n")));
@@ -364,9 +385,13 @@ mod tests {
                 "gate must not contain {forbidden}"
             );
         }
+    }
 
-        // 配信 job: gate だけを needs に持ち（互いに独立）、タグに限り、Secrets を使う step より前に版タグを照合し、
-        // 配信済みのチャネルは飛ばす。concurrency はチャネルごと（同じ group に入れると待機中の job が取り消される）。
+    // 配信 job: gate だけを needs に持ち（互いに独立）、タグに限り、Secrets を使う step より前に版タグを照合し、
+    // 配信済みのチャネルは飛ばす。concurrency はチャネルごと（同じ group に入れると待機中の job が取り消される）。
+    #[test]
+    fn release_velopack_delivery_jobs_need_only_the_gate_and_check_the_tag_before_secrets() {
+        let blocks = job_blocks(VELOPACK_WORKFLOW);
         for (id, group, feed) in [
             (
                 "windows-installer",
@@ -384,50 +409,63 @@ mod tests {
                 "https://remnifold-updates.kagayoi.com/velopack/releases.${{ matrix.channel }}.json",
             ),
         ] {
-            let block = job(&blocks, id);
-            assert!(
-                block.contains("\n    needs: gate\n"),
-                "{id} must need gate only"
-            );
-            assert!(block.contains(&format!("    if: {scope}\n")), "{id} if");
-            assert!(
-                block.contains("\n    environment: r2-release\n"),
-                "{id} environment"
-            );
-            assert!(
-                block.contains(&format!(
-                    "    concurrency:\n      group: {group}\n      cancel-in-progress: false\n"
-                )),
-                "{id} concurrency"
-            );
-            assert!(block.contains(feed), "{id} must check its published feed");
-            assert!(block.contains("A newer version is already published"));
-            let steps = steps(block);
-            let tag_check = steps
-                .iter()
-                .position(|step| step.contains("cargo xtask ci-release-tag"))
-                .unwrap_or_else(|| panic!("{id} must run ci-release-tag"));
-            let skip = steps
-                .iter()
-                .position(|step| step.starts_with("Skip when this version is already published"))
-                .unwrap_or_else(|| panic!("{id} must skip published versions"));
-            assert!(tag_check < skip);
-            for (index, step) in steps.iter().enumerate() {
-                if step.contains("secrets.") {
-                    assert!(index > skip, "{id}: secrets before the tag check");
-                    assert!(
-                        step.contains("if: env.PUBLISHED != 'true'"),
-                        "{id}: a step with secrets must be skipped for published versions"
-                    );
-                }
-            }
-            let publish = steps
-                .iter()
-                .filter(|step| step.contains("scripts/velopack/publish-r2.ps1"))
-                .count();
-            assert_eq!(publish, 1, "{id} publishes once");
+            assert_delivery_job(job(&blocks, id), id, group, feed);
         }
+    }
 
+    fn assert_delivery_job(block: &str, id: &str, group: &str, feed: &str) {
+        let scope = VELOPACK_SCOPE;
+        assert!(
+            block.contains("\n    needs: gate\n"),
+            "{id} must need gate only"
+        );
+        assert!(block.contains(&format!("    if: {scope}\n")), "{id} if");
+        assert!(
+            block.contains("\n    environment: r2-release\n"),
+            "{id} environment"
+        );
+        assert!(
+            block.contains(&format!(
+                "    concurrency:\n      group: {group}\n      cancel-in-progress: false\n"
+            )),
+            "{id} concurrency"
+        );
+        assert!(block.contains(feed), "{id} must check its published feed");
+        assert!(block.contains("A newer version is already published"));
+        let steps = steps(block);
+        let tag_check = steps
+            .iter()
+            .position(|step| step.contains("cargo xtask ci-release-tag"))
+            .unwrap_or_else(|| panic!("{id} must run ci-release-tag"));
+        let skip = steps
+            .iter()
+            .position(|step| step.starts_with("Skip when this version is already published"))
+            .unwrap_or_else(|| panic!("{id} must skip published versions"));
+        assert!(tag_check < skip);
+        assert_secret_steps_follow_the_skip(id, &steps, skip);
+        let publish = steps
+            .iter()
+            .filter(|step| step.contains("scripts/velopack/publish-r2.ps1"))
+            .count();
+        assert_eq!(publish, 1, "{id} publishes once");
+    }
+
+    fn assert_secret_steps_follow_the_skip(id: &str, steps: &[&str], skip: usize) {
+        for (index, step) in steps.iter().enumerate() {
+            if step.contains("secrets.") {
+                assert!(index > skip, "{id}: secrets before the tag check");
+                assert!(
+                    step.contains("if: env.PUBLISHED != 'true'"),
+                    "{id}: a step with secrets must be skipped for published versions"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn release_velopack_windows_job_signs_with_pinned_sigilune() {
+        let blocks = job_blocks(VELOPACK_WORKFLOW);
+        let workflow = VELOPACK_WORKFLOW;
         let windows = job(&blocks, "windows-installer");
         assert!(windows.contains("runs-on: windows-latest"));
         assert!(windows.contains("-Channel win"));
@@ -437,7 +475,11 @@ mod tests {
         assert!(windows.contains("secrets.SIGILUNE_EMAIL"));
         assert!(windows.contains("secrets.R2_RELEASE_ACCESS_KEY_ID"));
         assert!(windows.contains("remnifold-bootstrap-*-x86_64-pc-windows-msvc.exe"));
+    }
 
+    #[test]
+    fn release_velopack_macos_job_gives_apple_secrets_only_to_the_keychain_step() {
+        let blocks = job_blocks(VELOPACK_WORKFLOW);
         let macos = job(&blocks, "macos-installer");
         assert!(macos.contains("runs-on: macos-latest"));
         assert!(macos.contains("test \"$(uname -s)-$(uname -m)\" = 'Darwin-arm64'"));
@@ -450,20 +492,17 @@ mod tests {
         assert!(macos.contains("-Channel osx"));
         assert!(macos.contains("security delete-keychain"));
         // Apple の Secrets はキーチェーンの準備 step にだけ渡す。
-        let macos_steps = steps(macos);
-        for step in &macos_steps {
-            if step.contains("secrets.APPLE_") {
-                assert!(step.starts_with("Prepare the signing keychain\n"));
-            }
-        }
-        assert_eq!(
-            macos_steps
-                .iter()
-                .filter(|step| step.contains("secrets.APPLE_"))
-                .count(),
-            1
-        );
+        let apple_steps: Vec<&str> = steps(macos)
+            .into_iter()
+            .filter(|step| step.contains("secrets.APPLE_"))
+            .collect();
+        assert_eq!(apple_steps.len(), 1);
+        assert!(apple_steps[0].starts_with("Prepare the signing keychain\n"));
+    }
 
+    #[test]
+    fn release_velopack_linux_job_builds_both_architectures_without_signing_secrets() {
+        let blocks = job_blocks(VELOPACK_WORKFLOW);
         let linux = job(&blocks, "linux-installer");
         assert!(linux.contains(
             "          - os: ubuntu-24.04\n            channel: linux-x64\n            machine: x86_64\n"
@@ -477,7 +516,10 @@ mod tests {
         assert!(linux.contains("[[ \"$highest\" == 2.39 ]]"));
         assert!(linux.contains("-Channel '${{ matrix.channel }}'"));
         assert!(!linux.contains("APPLE_") && !linux.contains("SIGILUNE"));
+    }
 
+    #[test]
+    fn ci_workflow_holds_no_signing() {
         // 署名は ci.yml へ入れない。
         let ci = include_str!("../../.github/workflows/ci.yml").to_ascii_lowercase();
         assert!(!ci.contains("sigilune") && !ci.contains("authenticode"));
@@ -576,64 +618,76 @@ mod tests {
     const ALLOWED_ACTIONS: &[&str] = &["Swatinem/rust-cache"];
     const NOT_RELEASE: &str = "!startsWith(github.ref, 'refs/heads/release/')";
 
+    /// Action を使う step なら契約を検査して true を返し、使わない step は false を返す。
+    fn assert_action_step(id: &str, step: &str) -> bool {
+        let uses: Vec<&str> = step
+            .lines()
+            .filter_map(|line| line.trim_start().strip_prefix("uses: "))
+            .collect();
+        if uses.is_empty() {
+            return false;
+        }
+        assert_ne!(id, "publish-r2", "publish-r2 must not run Actions");
+        assert_eq!(uses.len(), 1, "one Action per step");
+        assert!(
+            !step.contains("secrets."),
+            "Actions must not share a step with secrets"
+        );
+        let (action, version) = uses[0].split_once(" # ").expect("version comment");
+        assert_action_is_pinned(action, version);
+        assert_action_step_skips_release(id, step);
+        true
+    }
+
+    fn assert_action_is_pinned(action: &str, version: &str) {
+        let (name, sha) = action.split_once('@').expect("pinned reference");
+        assert!(
+            ALLOWED_ACTIONS.contains(&name),
+            "Action {name} is not allowlisted"
+        );
+        assert!(
+            sha.len() == 40
+                && sha
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "Action {name} must be pinned to a full commit SHA"
+        );
+        let semver = version.strip_prefix('v').expect("vX.Y.Z version comment");
+        assert!(
+            semver.split('.').count() == 3
+                && semver
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())),
+            "Action {name} version comment must be vX.Y.Z"
+        );
+    }
+
+    fn assert_action_step_skips_release(id: &str, step: &str) {
+        let condition = step
+            .lines()
+            .find_map(|line| line.trim_start().strip_prefix("if: "))
+            .expect("Action steps must be conditional");
+        assert!(
+            condition.contains(NOT_RELEASE),
+            "Action must skip release runs"
+        );
+        if id == "native-package" {
+            assert!(condition.contains("matrix.target == 'x86_64-pc-windows-msvc' &&"));
+        }
+        assert!(step.contains("save-if: ${{ github.ref == 'refs/heads/main' }}"));
+    }
+
     // ci.yml の Action は許可リストのものだけを 40 桁のコミット SHA で固定して使う。その step は release 以外の
     // run だけで動き（release の run は R2 の資格情報を持つ）、publish-r2 と secrets を参照する step には置かない。
     #[test]
     fn ci_actions_are_allowlisted_sha_pinned_and_kept_out_of_release_credentials() {
         let workflow = include_str!("../../.github/workflows/ci.yml");
         let blocks = job_blocks(workflow);
-        let mut pinned = 0;
-        for (id, block) in &blocks {
-            for step in block.split("\n      - name: ").skip(1) {
-                let uses: Vec<&str> = step
-                    .lines()
-                    .filter_map(|line| line.trim_start().strip_prefix("uses: "))
-                    .collect();
-                if uses.is_empty() {
-                    continue;
-                }
-                assert_ne!(*id, "publish-r2", "publish-r2 must not run Actions");
-                assert_eq!(uses.len(), 1, "one Action per step");
-                assert!(
-                    !step.contains("secrets."),
-                    "Actions must not share a step with secrets"
-                );
-                let (action, version) = uses[0].split_once(" # ").expect("version comment");
-                let (name, sha) = action.split_once('@').expect("pinned reference");
-                assert!(
-                    ALLOWED_ACTIONS.contains(&name),
-                    "Action {name} is not allowlisted"
-                );
-                assert!(
-                    sha.len() == 40
-                        && sha
-                            .bytes()
-                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-                    "Action {name} must be pinned to a full commit SHA"
-                );
-                let semver = version.strip_prefix('v').expect("vX.Y.Z version comment");
-                assert!(
-                    semver.split('.').count() == 3
-                        && semver.split('.').all(
-                            |part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
-                        ),
-                    "Action {name} version comment must be vX.Y.Z"
-                );
-                let condition = step
-                    .lines()
-                    .find_map(|line| line.trim_start().strip_prefix("if: "))
-                    .expect("Action steps must be conditional");
-                assert!(
-                    condition.contains(NOT_RELEASE),
-                    "Action must skip release runs"
-                );
-                if *id == "native-package" {
-                    assert!(condition.contains("matrix.target == 'x86_64-pc-windows-msvc' &&"));
-                }
-                assert!(step.contains("save-if: ${{ github.ref == 'refs/heads/main' }}"));
-                pinned += 1;
-            }
-        }
+        let pinned = blocks
+            .iter()
+            .flat_map(|(id, block)| steps(block).into_iter().map(move |step| (*id, step)))
+            .filter(|(id, step)| assert_action_step(id, step))
+            .count();
         assert_eq!(
             pinned, 4,
             "rust-cache runs in the Windows package and the three contract jobs"
@@ -817,21 +871,29 @@ mod tests {
             repo.join("native/build.rs"),
         ];
         while let Some(path) = pending.pop() {
-            ensure!(
-                !fs::symlink_metadata(&path)?.file_type().is_symlink(),
-                "Linked Rust source rejected by command audit"
-            );
-            if path.is_dir() {
-                for entry in fs::read_dir(path)? {
-                    pending.push(entry?.path());
-                }
-            } else if path.extension().is_some_and(|extension| extension == "rs") {
-                ensure!(
-                    native_commands(&fs::read_to_string(&path)?),
-                    "Literal JavaScript tool invocation in {}",
-                    path.display()
-                );
+            audit_source_path(&path, &mut pending)?;
+        }
+        Ok(())
+    }
+
+    fn audit_source_path(
+        path: &std::path::Path,
+        pending: &mut Vec<std::path::PathBuf>,
+    ) -> Result<()> {
+        ensure!(
+            !fs::symlink_metadata(path)?.file_type().is_symlink(),
+            "Linked Rust source rejected by command audit"
+        );
+        if path.is_dir() {
+            for entry in fs::read_dir(path)? {
+                pending.push(entry?.path());
             }
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            ensure!(
+                native_commands(&fs::read_to_string(path)?),
+                "Literal JavaScript tool invocation in {}",
+                path.display()
+            );
         }
         Ok(())
     }

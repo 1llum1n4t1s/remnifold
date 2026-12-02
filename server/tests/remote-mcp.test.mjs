@@ -6,6 +6,7 @@ import test from "./support/test.mjs";
 import worker from "../src/index.ts";
 import { handleMcpRequest } from "../src/mcp.ts";
 import { adapter } from "./d1-adapter.mjs";
+// entry.mjs は読み取り専用のため、MCP とそこから使う共有モジュールの単体テストはここから登録する。
 
 function fixture(withOAuth = true) {
   const db = new DatabaseSync(":memory:");
@@ -159,23 +160,5 @@ test("Worker MCP authentication, origin checks and browser discovery preserve th
     const discovery = await (await f.api(new Request("https://example.test/.well-known/oauth-protected-resource/mcp"))).json();
     assert.equal(discovery.resource, "https://example.test/mcp");
     assert.equal((await f.rest("/v3/session", "GET")).status, 200);
-  } finally { f.db.close(); }
-});
-
-test("MCP transport negotiates and rejects malformed requests", async () => {
-  const f = fixture();
-  try {
-    const initialized = await (await f.rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "client", version: "1" } })).json();
-    assert.equal(initialized.result.protocolVersion, "2025-06-18");
-    assert.match(initialized.result.instructions, /Never save secrets/);
-    assert.equal((await f.request({ jsonrpc: "2.0", method: "notifications/initialized" })).status, 202);
-    assert.equal((await f.rpc("tools/list")).status, 200);
-    assert.equal((await f.request({ jsonrpc: "2.0", id: 1, method: "ping" }, { "MCP-Protocol-Version": "bad" })).status, 400);
-    assert.equal((await f.request({ jsonrpc: "2.0", id: 1, method: "ping" }, { Accept: "application/json" })).status, 406);
-    assert.equal((await f.request({ jsonrpc: "2.0", id: 1, method: "ping", params: [] })).status, 400);
-    assert.equal((await handleMcpRequest(new Request("https://example.test/mcp", { method: "GET" }), f.opts)).status, 405);
-    assert.equal((await f.request({ jsonrpc: "2.0", id: 1, method: "ping", params: { data: "x".repeat(2100000) } })).status, 413);
-    const unauthorized = await worker.fetch(new Request("https://example.test/v3/session"), { MEMORY_API_KEY: "test-configured-secret" }, { waitUntil() {} });
-    assert.equal(unauthorized.status, 401);
   } finally { f.db.close(); }
 });

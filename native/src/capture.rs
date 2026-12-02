@@ -1579,4 +1579,1323 @@ mod tests {
         assert!(text(&docs[1]["content"]).starts_with("# Task\n\n😀z"));
         assert!(!text(&docs[0]["content"]).contains('\u{fffd}'));
     }
+
+    // 作業用フォルダー。REMNIFOLD_KEEP_TEST_STATE=1 のときは調査用に残す。
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("remnifold-capture-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn write(&self, name: &str, content: &str) -> PathBuf {
+            let path = self.0.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, content).unwrap();
+            path
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            if std::env::var("REMNIFOLD_KEEP_TEST_STATE").as_deref() != Ok("1") {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+    fn lines(rows: &[Value]) -> String {
+        rows.iter().map(|r| format!("{r}\n")).collect()
+    }
+    fn candidate_with(meta: Value) -> Candidate {
+        Candidate {
+            file_path: PathBuf::new(),
+            meta,
+            size: 0,
+            modified: SystemTime::UNIX_EPOCH,
+            recent: false,
+        }
+    }
+
+    mod clean_user_request {
+        use super::*;
+
+        #[test]
+        fn plain_text_is_trimmed() {
+            assert_eq!(clean_user_request("  fix this \n"), "fix this");
+        }
+
+        #[test]
+        fn crlf_becomes_lf() {
+            assert_eq!(clean_user_request("a\r\nb"), "a\nb");
+        }
+
+        #[test]
+        fn an_empty_request() {
+            assert_eq!(clean_user_request(""), "");
+        }
+
+        #[test]
+        fn an_agents_md_preamble_is_dropped_entirely() {
+            assert_eq!(clean_user_request("# AGENTS.md instructions for repo\nrules"), "");
+        }
+
+        #[test]
+        fn an_agents_md_preamble_without_a_target_is_dropped() {
+            assert_eq!(clean_user_request("# agents.md instructions\nrules"), "");
+        }
+
+        #[test]
+        fn an_agents_md_preamble_that_appears_after_stripping_a_tag_is_dropped() {
+            assert_eq!(
+                clean_user_request("<system-reminder>x</system-reminder>\n# AGENTS.md instructions for repo\nrules"),
+                ""
+            );
+        }
+
+        #[test]
+        fn injected_context_tags_are_stripped() {
+            for tag in ["system-reminder", "remnifold-context", "environment_context", "supermemory-recall"] {
+                assert_eq!(clean_user_request(&format!("<{tag}>private</{tag}>\nfix")), "fix", "{tag}");
+            }
+        }
+
+        #[test]
+        fn a_tag_with_attributes_and_uppercase_is_stripped() {
+            assert_eq!(clean_user_request("<System-Reminder id=1>x\ny</SYSTEM-REMINDER >fix"), "fix");
+        }
+
+        #[test]
+        fn the_bracketed_containers_block_is_stripped() {
+            assert_eq!(
+                clean_user_request("[SUPERMEMORY CONTAINERS]\nx\n[END SUPERMEMORY CONTAINERS]\nfix"),
+                "fix"
+            );
+        }
+
+        #[test]
+        fn image_tags_are_stripped() {
+            assert_eq!(clean_user_request("<image>x</image>hello"), "hello");
+        }
+
+        #[test]
+        fn my_request_marker_is_kept_in_ordinary_text() {
+            assert_eq!(clean_user_request("intro\n## My request:\nfix"), "intro\n## My request:\nfix");
+        }
+
+        #[test]
+        fn my_request_marker_after_referenced_chats_selects_the_request() {
+            assert_eq!(
+                clean_user_request("## Referenced chats with Codex:\nold\n## My request: fix"),
+                "fix"
+            );
+        }
+
+        #[test]
+        fn my_request_marker_after_mentioned_files_selects_the_request() {
+            assert_eq!(
+                clean_user_request("# Files mentioned by the user:\na.rs\n## My request: fix"),
+                "fix"
+            );
+        }
+
+        #[test]
+        fn feedback_with_only_a_comment() {
+            assert_eq!(
+                clean_user_request(r#"<response-annotations>[{"annotation":"fix"}]</response-annotations>"#),
+                "### Feedback on earlier response 1\n\nUser comment:\nfix"
+            );
+        }
+
+        #[test]
+        fn feedback_with_only_a_reference() {
+            assert_eq!(
+                clean_user_request(r#"<response-annotations>[{"text":"old"}]</response-annotations>"#),
+                "### Feedback on earlier response 1\n\nReferenced assistant response:\nold"
+            );
+        }
+
+        #[test]
+        fn feedback_rows_without_text_are_skipped_and_the_rest_renumbered() {
+            assert_eq!(
+                clean_user_request(
+                    r#"<response-annotations>[{"text":" ","annotation":""},{"annotation":"a"},{"annotation":"b"}]</response-annotations>"#
+                ),
+                "### Feedback on earlier response 1\n\nUser comment:\na\n\n### Feedback on earlier response 2\n\nUser comment:\nb"
+            );
+        }
+
+        #[test]
+        fn feedback_with_a_current_request_labels_the_request() {
+            assert_eq!(
+                clean_user_request(r#"<response-annotations>[{"annotation":"a"}]</response-annotations>now"#),
+                "### Feedback on earlier response 1\n\nUser comment:\na\n\n### Current user request\nnow"
+            );
+        }
+
+        #[test]
+        fn feedback_that_is_not_json_is_dropped() {
+            assert_eq!(clean_user_request("<response-annotations>nope</response-annotations>fix"), "fix");
+        }
+
+        #[test]
+        fn feedback_that_is_not_a_list_is_dropped() {
+            assert_eq!(clean_user_request(r#"<response-annotations>{"a":1}</response-annotations>fix"#), "fix");
+        }
+
+        #[test]
+        fn japanese_text_passes_through() {
+            assert_eq!(clean_user_request("  日本語の依頼😀 "), "日本語の依頼😀");
+        }
+    }
+
+    mod sanitize_text {
+        use super::*;
+
+        fn clean(s: &str) -> (String, usize) {
+            let mut count = 0;
+            let out = sanitize_text(s, &[], &mut count);
+            (out, count)
+        }
+
+        #[test]
+        fn ordinary_text_is_unchanged() {
+            assert_eq!(clean("hello tokenizer=x"), ("hello tokenizer=x".to_owned(), 0));
+        }
+
+        #[test]
+        fn private_blocks_are_replaced_without_counting() {
+            assert_eq!(clean("a <private>x\ny</private> b"), ("a [REDACTED] b".to_owned(), 0));
+        }
+
+        #[test]
+        fn system_reminders_are_removed() {
+            assert_eq!(clean("a<system-reminder>x</system-reminder>b"), ("ab".to_owned(), 0));
+        }
+
+        #[test]
+        fn memory_context_blocks_are_removed() {
+            assert_eq!(clean("a<remnifold-context>x</remnifold-context>b"), ("ab".to_owned(), 0));
+        }
+
+        #[test]
+        fn crlf_becomes_lf_and_the_result_is_trimmed() {
+            assert_eq!(clean(" a\r\nb \n"), ("a\nb".to_owned(), 0));
+        }
+
+        #[test]
+        fn a_known_secret_is_replaced_once_per_secret() {
+            let mut count = 0;
+            let out = sanitize_text("k k and j", &["k", "j"], &mut count);
+            assert_eq!((out.as_str(), count), ("[REDACTED] [REDACTED] and [REDACTED]", 2));
+        }
+
+        #[test]
+        fn an_empty_known_secret_is_ignored() {
+            let mut count = 0;
+            assert_eq!(sanitize_text("abc", &[""], &mut count), "abc");
+            assert_eq!(count, 0);
+        }
+
+        #[test]
+        fn a_private_key_block() {
+            let (out, count) = clean("x -----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY----- y");
+            assert_eq!((out.as_str(), count), ("x [REDACTED] y", 1));
+        }
+
+        #[test]
+        fn a_bearer_token() {
+            assert_eq!(clean("see Bearer abcdefghijklmnop"), ("see Bearer [REDACTED]".to_owned(), 1));
+        }
+
+        // 代入の規則が先頭の語（Bearer）だけを伏せ、Bearer の規則が残りを伏せる。漏れはなく、2回数える。
+        #[test]
+        fn a_bearer_token_in_an_authorization_assignment() {
+            assert_eq!(
+                clean("Authorization: Bearer abcdefghijklmnop"),
+                ("Authorization: [REDACTED] [REDACTED]".to_owned(), 2)
+            );
+        }
+
+        #[test]
+        fn a_short_bearer_value_is_kept() {
+            assert_eq!(clean("Bearer short"), ("Bearer short".to_owned(), 0));
+        }
+
+        #[test]
+        fn a_quoted_json_key() {
+            assert_eq!(clean(r#"{"password":"p w"}"#), (r#"{"password":"[REDACTED]"}"#.to_owned(), 1));
+        }
+
+        #[test]
+        fn an_unquoted_assignment() {
+            assert_eq!(clean("token=abc123 next"), ("token=[REDACTED] next".to_owned(), 1));
+        }
+
+        #[test]
+        fn a_colon_assignment_with_spaces() {
+            assert_eq!(clean("secret : value"), ("secret : [REDACTED]".to_owned(), 1));
+        }
+
+        #[test]
+        fn a_prefixed_name() {
+            assert_eq!(clean("my_api_key: v1"), ("my_api_key: [REDACTED]".to_owned(), 1));
+        }
+
+        #[test]
+        fn an_environment_variable_assignment() {
+            assert_eq!(clean("$env:API_KEY=\"a b\""), ("$env:API_KEY=\"[REDACTED]\"".to_owned(), 1));
+        }
+
+        #[test]
+        fn an_already_redacted_value_is_not_counted() {
+            assert_eq!(clean("token=[REDACTED]"), ("token=[REDACTED]".to_owned(), 0));
+        }
+
+        #[test]
+        fn a_query_parameter() {
+            assert_eq!(clean("https://x/?api_key=abc#top"), ("https://x/?api_key=[REDACTED]".to_owned(), 2));
+        }
+
+        // 代入の規則の値が `&` を越えて続くため、後ろのパラメーターも伏せられる（過剰に伏せる向きで、漏れはない）。
+        #[test]
+        fn a_query_parameter_also_hides_the_following_parameters() {
+            assert_eq!(
+                clean("https://x/?api_key=abc&y=1"),
+                ("https://x/?api_key=[REDACTED]".to_owned(), 2)
+            );
+        }
+
+        #[test]
+        fn provider_token_shapes() {
+            for token in [
+                "sk-abcdefghijklmnopqrst",
+                "sk-proj-abcdefghijklmnop",
+                "ghp_abcdefghijklmnop",
+                "github_pat_abcdefghijklmnop",
+                "xoxb-1234567890-abc",
+                "AIzaabcdefghijklmnopqrstu",
+            ] {
+                assert_eq!(clean(&format!("use {token} now")), ("use [REDACTED] now".to_owned(), 1), "{token}");
+            }
+        }
+
+        #[test]
+        fn a_short_provider_prefix_is_kept() {
+            assert_eq!(clean("sk-short"), ("sk-short".to_owned(), 0));
+        }
+    }
+
+    mod add_edit {
+        use super::*;
+
+        fn spans(edits: &[Edit]) -> Vec<(usize, usize, &str)> {
+            edits.iter().map(|e| (e.start, e.end, e.value.as_str())).collect()
+        }
+        fn with(existing: &[(usize, usize, &str)], add: (usize, usize, &str)) -> Vec<(usize, usize, String)> {
+            let mut edits: Vec<Edit> = existing
+                .iter()
+                .map(|&(start, end, value)| Edit { start, end, value: value.into() })
+                .collect();
+            add_edit(&mut edits, add.0, add.1, add.2.into());
+            spans(&edits).into_iter().map(|(a, b, c)| (a, b, c.to_owned())).collect()
+        }
+
+        #[test]
+        fn the_first_edit_is_added() {
+            assert_eq!(with(&[], (1, 3, "x")), vec![(1, 3, "x".to_owned())]);
+        }
+
+        #[test]
+        fn separate_edits_are_both_kept() {
+            assert_eq!(with(&[(0, 2, "a")], (5, 7, "b")), vec![(0, 2, "a".to_owned()), (5, 7, "b".to_owned())]);
+        }
+
+        #[test]
+        fn touching_edits_do_not_overlap() {
+            assert_eq!(with(&[(0, 2, "a")], (2, 4, "")), vec![(0, 2, "a".to_owned()), (2, 4, String::new())]);
+        }
+
+        #[test]
+        fn an_overlapping_replacement_is_ignored() {
+            assert_eq!(with(&[(0, 4, "")], (2, 6, "y")), vec![(0, 4, String::new())]);
+        }
+
+        #[test]
+        fn a_deletion_over_an_existing_replacement_is_ignored() {
+            assert_eq!(with(&[(0, 4, "x")], (2, 6, "")), vec![(0, 4, "x".to_owned())]);
+        }
+
+        #[test]
+        fn overlapping_deletions_merge_into_one() {
+            assert_eq!(with(&[(0, 4, "")], (2, 6, "")), vec![(0, 6, String::new())]);
+        }
+
+        #[test]
+        fn a_deletion_that_spans_two_deletions_merges_all_three() {
+            assert_eq!(with(&[(0, 2, ""), (4, 6, "")], (1, 5, "")), vec![(0, 6, String::new())]);
+        }
+
+        #[test]
+        fn a_merge_leaves_unrelated_edits_alone() {
+            assert_eq!(
+                with(&[(0, 2, ""), (10, 12, "k")], (1, 3, "")),
+                vec![(10, 12, "k".to_owned()), (0, 3, String::new())]
+            );
+        }
+    }
+
+    mod project_slice {
+        use super::*;
+
+        fn edit(start: usize, end: usize, value: &str) -> Edit {
+            Edit { start, end, value: value.into() }
+        }
+
+        #[test]
+        fn no_edits_is_a_plain_slice() {
+            assert_eq!(project_slice("abcdef", 1, 4, &[]), "bcd");
+        }
+
+        #[test]
+        fn an_edit_inside_the_range_is_applied() {
+            assert_eq!(project_slice("abcdefgh", 0, 8, &[edit(2, 4, "X")]), "abXefgh");
+        }
+
+        #[test]
+        fn a_deletion_inside_the_range() {
+            assert_eq!(project_slice("abcdefgh", 0, 8, &[edit(2, 4, "")]), "abefgh");
+        }
+
+        #[test]
+        fn an_edit_that_starts_before_the_range_drops_its_covered_part_and_its_value() {
+            assert_eq!(project_slice("abcdefgh", 3, 8, &[edit(2, 4, "X")]), "efgh");
+        }
+
+        #[test]
+        fn an_edit_that_ends_after_the_range_keeps_its_value_and_stops_at_the_end() {
+            assert_eq!(project_slice("abcdefgh", 0, 4, &[edit(2, 6, "X")]), "abX");
+        }
+
+        #[test]
+        fn edits_outside_the_range_are_ignored() {
+            assert_eq!(project_slice("abcdefgh", 0, 2, &[edit(4, 6, "X")]), "ab");
+            assert_eq!(project_slice("abcdefgh", 6, 8, &[edit(0, 2, "X")]), "gh");
+        }
+
+        #[test]
+        fn several_edits_apply_in_order() {
+            assert_eq!(project_slice("abcdefgh", 0, 8, &[edit(1, 2, "X"), edit(5, 7, "Y")]), "aXcdeYh");
+        }
+
+        #[test]
+        fn multi_byte_text_uses_byte_offsets() {
+            assert_eq!(project_slice("あいう", 0, 9, &[edit(3, 6, "X")]), "あXう");
+        }
+
+        #[test]
+        fn an_empty_range() {
+            assert_eq!(project_slice("abc", 2, 2, &[]), "");
+        }
+    }
+
+    mod projection_edits {
+        use super::*;
+
+        const BLOCK: &str = "<skill><name>gogo</name><path>x</path>d</skill>";
+
+        fn spans(s: &str, keep: bool) -> Vec<(usize, usize, String)> {
+            projection_edits(s, keep).into_iter().map(|e| (e.start, e.end, e.value)).collect()
+        }
+
+        #[test]
+        fn plain_text_has_no_edits() {
+            assert_eq!(spans("hello $HOME", false), vec![]);
+        }
+
+        #[test]
+        fn a_skill_block_is_deleted() {
+            assert_eq!(spans(BLOCK, true), vec![(0, BLOCK.len(), String::new())]);
+        }
+
+        #[test]
+        fn a_skill_link_becomes_its_invocation_when_kept() {
+            let s = "[$gogo](C:/skills/gogo/SKILL.md)";
+            assert_eq!(spans(s, true), vec![(0, s.len(), "$gogo".to_owned())]);
+        }
+
+        #[test]
+        fn a_skill_link_is_deleted_when_not_kept() {
+            let s = "[$gogo](C:/skills/gogo/SKILL.md)";
+            assert_eq!(spans(s, false), vec![(0, s.len(), String::new())]);
+        }
+
+        #[test]
+        fn the_invocation_after_a_skill_block_is_deleted_without_its_trailing_space() {
+            let s = format!("{BLOCK}\n$gogo fix");
+            assert_eq!(
+                spans(&s, false),
+                vec![(0, BLOCK.len(), String::new()), (BLOCK.len() + 1, BLOCK.len() + 6, String::new())]
+            );
+        }
+
+        #[test]
+        fn the_invocation_is_kept_when_keeping() {
+            let s = format!("{BLOCK}\n$gogo fix");
+            assert_eq!(spans(&s, true), vec![(0, BLOCK.len(), String::new())]);
+        }
+
+        #[test]
+        fn a_slash_invocation_is_deleted_too() {
+            let s = format!("{BLOCK}\n/gogo");
+            assert_eq!(spans(&s, false).len(), 2);
+        }
+
+        #[test]
+        fn an_invocation_of_another_skill_is_kept() {
+            let s = format!("{BLOCK}\n$other fix");
+            assert_eq!(spans(&s, false), vec![(0, BLOCK.len(), String::new())]);
+        }
+
+        #[test]
+        fn an_invocation_in_the_middle_of_a_line_is_kept() {
+            let s = format!("{BLOCK}\nplease $gogo");
+            assert_eq!(spans(&s, false), vec![(0, BLOCK.len(), String::new())]);
+        }
+
+        #[test]
+        fn ambient_browser_state_is_deleted() {
+            let s = r#"<in-app-browser-context source="ambient-ui-state">x</in-app-browser-context>"#;
+            assert_eq!(spans(s, true), vec![(0, s.len(), String::new())]);
+        }
+
+        #[test]
+        fn browser_context_from_another_source_is_kept() {
+            let s = r#"<in-app-browser-context source="user">x</in-app-browser-context>"#;
+            assert_eq!(spans(s, true), vec![]);
+        }
+
+        #[test]
+        fn an_open_page_block_is_deleted() {
+            let s = "<external_codex_apps_open_page a=1>x</external_codex_apps_open_page>";
+            assert_eq!(spans(s, true), vec![(0, s.len(), String::new())]);
+        }
+
+        #[test]
+        fn edits_come_back_sorted_by_position() {
+            let s = format!("{BLOCK}[$b](x/SKILL.md)");
+            let edits = spans(&s, false);
+            assert_eq!(edits.iter().map(|e| e.0).collect::<Vec<_>>(), vec![0, BLOCK.len()]);
+        }
+    }
+
+    mod list_jsonl_files {
+        use super::*;
+
+        fn names(dir: &Path, files: Vec<PathBuf>) -> Vec<String> {
+            let mut out: Vec<_> = files
+                .into_iter()
+                .map(|f| f.strip_prefix(dir).unwrap().to_string_lossy().replace('\\', "/"))
+                .collect();
+            out.sort();
+            out
+        }
+
+        #[test]
+        fn a_missing_directory_has_no_files() {
+            let scratch = Scratch::new();
+            assert_eq!(list_jsonl_files(&scratch.0.join("missing")).unwrap(), Vec::<PathBuf>::new());
+        }
+
+        #[test]
+        fn an_empty_directory() {
+            let scratch = Scratch::new();
+            assert_eq!(list_jsonl_files(&scratch.0).unwrap(), Vec::<PathBuf>::new());
+        }
+
+        #[test]
+        fn only_jsonl_files_are_listed() {
+            let scratch = Scratch::new();
+            scratch.write("a.jsonl", "");
+            scratch.write("b.json", "");
+            scratch.write("c.jsonl.bak", "");
+            scratch.write("jsonl", "");
+            assert_eq!(names(&scratch.0, list_jsonl_files(&scratch.0).unwrap()), vec!["a.jsonl"]);
+        }
+
+        #[test]
+        fn nested_directories_are_searched() {
+            let scratch = Scratch::new();
+            scratch.write("2026/11/12/a.jsonl", "");
+            scratch.write("b.jsonl", "");
+            assert_eq!(
+                names(&scratch.0, list_jsonl_files(&scratch.0).unwrap()),
+                vec!["2026/11/12/a.jsonl", "b.jsonl"]
+            );
+        }
+
+        #[test]
+        fn a_directory_named_like_a_jsonl_file_is_searched_not_listed() {
+            let scratch = Scratch::new();
+            scratch.write("dir.jsonl/inner.jsonl", "");
+            assert_eq!(
+                names(&scratch.0, list_jsonl_files(&scratch.0).unwrap()),
+                vec!["dir.jsonl/inner.jsonl"]
+            );
+        }
+
+        #[test]
+        fn a_file_instead_of_a_directory_is_an_error() {
+            let scratch = Scratch::new();
+            let file = scratch.write("a.jsonl", "");
+            assert!(list_jsonl_files(&file).is_err());
+        }
+    }
+
+    mod read_session_meta {
+        use super::*;
+
+        fn meta_row(payload: Value) -> Value {
+            json!({"type":"session_meta","payload":payload})
+        }
+        fn read(rows: &[Value]) -> Option<Value> {
+            let scratch = Scratch::new();
+            let path = scratch.write("t.jsonl", &lines(rows));
+            read_session_meta(&path).unwrap()
+        }
+
+        #[test]
+        fn a_root_session() {
+            assert_eq!(
+                read(&[meta_row(json!({"id":"s","timestamp":"t","cwd":"c"}))]),
+                Some(json!({"id":"s","rootSessionId":"s","parentThreadId":"","agentRole":"","timestamp":"t","isSubagent":false,"cwd":"c"}))
+            );
+        }
+
+        #[test]
+        fn a_different_root_session_id_makes_a_subagent() {
+            let meta = read(&[meta_row(json!({"id":"s","session_id":"root"}))]).unwrap();
+            assert_eq!((meta["rootSessionId"].clone(), meta["isSubagent"].clone()), (json!("root"), json!(true)));
+        }
+
+        #[test]
+        fn the_same_root_session_id_is_not_a_subagent() {
+            assert_eq!(read(&[meta_row(json!({"id":"s","session_id":"s"}))]).unwrap()["isSubagent"], false);
+        }
+
+        #[test]
+        fn a_parent_thread_makes_a_subagent() {
+            let meta = read(&[meta_row(json!({"id":"s","parent_thread_id":" p "}))]).unwrap();
+            assert_eq!((meta["parentThreadId"].clone(), meta["isSubagent"].clone()), (json!("p"), json!(true)));
+        }
+
+        #[test]
+        fn the_root_agent_path_is_not_a_subagent() {
+            assert_eq!(read(&[meta_row(json!({"id":"s","agent_path":"/root"}))]).unwrap()["isSubagent"], false);
+        }
+
+        #[test]
+        fn another_agent_path_is_a_subagent() {
+            assert_eq!(read(&[meta_row(json!({"id":"s","agent_path":"/root/worker"}))]).unwrap()["isSubagent"], true);
+        }
+
+        #[test]
+        fn the_agent_role_is_trimmed() {
+            assert_eq!(read(&[meta_row(json!({"id":"s","agent_role":" worker "}))]).unwrap()["agentRole"], "worker");
+        }
+
+        #[test]
+        fn the_id_is_trimmed() {
+            assert_eq!(read(&[meta_row(json!({"id":" s "}))]).unwrap()["id"], "s");
+        }
+
+        #[test]
+        fn a_blank_id_ends_the_search_without_a_result() {
+            assert_eq!(read(&[meta_row(json!({"id":" "})), meta_row(json!({"id":"later"}))]), None);
+        }
+
+        #[test]
+        fn rows_of_other_types_are_skipped() {
+            let other = json!({"type":"event_msg","payload":{"id":"x"},"note":"session_meta"});
+            assert_eq!(read(&[other, meta_row(json!({"id":"s"}))]).unwrap()["id"], "s");
+        }
+
+        #[test]
+        fn a_payload_that_is_not_an_object_is_skipped() {
+            assert_eq!(read(&[meta_row(json!("x")), meta_row(json!({"id":"s"}))]).unwrap()["id"], "s");
+        }
+
+        #[test]
+        fn a_line_that_is_not_json_is_skipped() {
+            let scratch = Scratch::new();
+            let body = format!("session_meta broken\n{}", lines(&[meta_row(json!({"id":"s"}))]));
+            let path = scratch.write("t.jsonl", &body);
+            assert_eq!(read_session_meta(&path).unwrap().unwrap()["id"], "s");
+        }
+
+        #[test]
+        fn the_first_valid_row_wins() {
+            assert_eq!(
+                read(&[meta_row(json!({"id":"first"})), meta_row(json!({"id":"second"}))]).unwrap()["id"],
+                "first"
+            );
+        }
+
+        #[test]
+        fn a_file_without_session_meta() {
+            assert_eq!(read(&[json!({"type":"event_msg"})]), None);
+        }
+
+        #[test]
+        fn a_missing_file_is_an_error() {
+            let scratch = Scratch::new();
+            assert!(read_session_meta(&scratch.0.join("missing.jsonl")).is_err());
+        }
+    }
+
+    mod choose_candidates {
+        use super::*;
+
+        fn session(scratch: &Scratch, name: &str, id: &str, timestamp: &str, extra: Value, pad: usize) -> PathBuf {
+            let mut payload = json!({"id":id,"timestamp":timestamp});
+            for (k, v) in extra.as_object().into_iter().flatten() {
+                payload[k] = v.clone();
+            }
+            let body = format!("{}{}", lines(&[json!({"type":"session_meta","payload":payload})]), "x".repeat(pad));
+            scratch.write(name, &body)
+        }
+        fn age(path: &Path, seconds: u64) {
+            let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(seconds)).unwrap();
+        }
+        fn ids(rows: &[Candidate]) -> Vec<String> {
+            rows.iter().map(|c| text(&c.meta["id"]).to_owned()).collect()
+        }
+
+        #[test]
+        fn no_files() {
+            let (rows, duplicates, recent) = choose_candidates(&[], false).unwrap();
+            assert_eq!((rows.len(), duplicates, recent), (0, 0, 0));
+        }
+
+        #[test]
+        fn a_file_without_session_meta_is_skipped() {
+            let scratch = Scratch::new();
+            let path = scratch.write("a.jsonl", "{}\n");
+            let (rows, duplicates, _) = choose_candidates(&[path], false).unwrap();
+            assert_eq!((rows.len(), duplicates), (0, 0));
+        }
+
+        #[test]
+        fn root_only_skips_subagents() {
+            let scratch = Scratch::new();
+            let root = session(&scratch, "a.jsonl", "a", "1", json!({}), 0);
+            let sub = session(&scratch, "b.jsonl", "b", "2", json!({"parent_thread_id":"a"}), 0);
+            let (rows, _, _) = choose_candidates(&[root, sub], true).unwrap();
+            assert_eq!(ids(&rows), vec!["a"]);
+        }
+
+        #[test]
+        fn without_root_only_subagents_are_kept() {
+            let scratch = Scratch::new();
+            let root = session(&scratch, "a.jsonl", "a", "1", json!({}), 0);
+            let sub = session(&scratch, "b.jsonl", "b", "2", json!({"parent_thread_id":"a"}), 0);
+            let (rows, _, _) = choose_candidates(&[root, sub], false).unwrap();
+            assert_eq!(ids(&rows), vec!["a", "b"]);
+        }
+
+        #[test]
+        fn rows_are_sorted_by_timestamp_then_id() {
+            let scratch = Scratch::new();
+            let files = [
+                session(&scratch, "1.jsonl", "c", "1", json!({}), 0),
+                session(&scratch, "2.jsonl", "b", "2", json!({}), 0),
+                session(&scratch, "3.jsonl", "a", "2", json!({}), 0),
+            ];
+            let (rows, _, _) = choose_candidates(&files, false).unwrap();
+            assert_eq!(ids(&rows), vec!["c", "a", "b"]);
+        }
+
+        #[test]
+        fn the_larger_copy_of_a_session_wins_and_the_other_counts_as_a_duplicate() {
+            let scratch = Scratch::new();
+            let small = session(&scratch, "small.jsonl", "a", "1", json!({}), 0);
+            let large = session(&scratch, "large.jsonl", "a", "1", json!({}), 50);
+            for order in [[small.clone(), large.clone()], [large.clone(), small.clone()]] {
+                let (rows, duplicates, _) = choose_candidates(&order, false).unwrap();
+                assert_eq!((rows[0].file_path.clone(), duplicates), (large.clone(), 1));
+            }
+        }
+
+        #[test]
+        fn equal_sizes_prefer_the_newer_copy() {
+            let scratch = Scratch::new();
+            let old = session(&scratch, "old.jsonl", "a", "1", json!({}), 0);
+            let new = session(&scratch, "new.jsonl", "a", "1", json!({}), 0);
+            age(&old, 7200);
+            age(&new, 3600);
+            let (rows, _, _) = choose_candidates(&[old, new.clone()], false).unwrap();
+            assert_eq!(rows[0].file_path, new);
+        }
+
+        #[test]
+        fn a_file_changed_within_ten_minutes_is_recent() {
+            let scratch = Scratch::new();
+            let path = session(&scratch, "a.jsonl", "a", "1", json!({}), 0);
+            let (rows, _, recent) = choose_candidates(&[path], false).unwrap();
+            assert_eq!((rows[0].recent, recent), (true, 1));
+        }
+
+        #[test]
+        fn a_file_older_than_ten_minutes_is_not_recent() {
+            let scratch = Scratch::new();
+            let path = session(&scratch, "a.jsonl", "a", "1", json!({}), 0);
+            age(&path, 601 + 5);
+            let (rows, _, recent) = choose_candidates(&[path], false).unwrap();
+            assert_eq!((rows[0].recent, recent), (false, 0));
+        }
+
+        #[test]
+        fn a_recent_copy_makes_the_chosen_larger_copy_recent() {
+            let scratch = Scratch::new();
+            let old_large = session(&scratch, "old.jsonl", "a", "1", json!({}), 50);
+            let fresh_small = session(&scratch, "fresh.jsonl", "a", "1", json!({}), 0);
+            age(&old_large, 7200);
+            let (rows, _, recent) = choose_candidates(&[old_large.clone(), fresh_small], false).unwrap();
+            assert_eq!((rows[0].file_path.clone(), rows[0].recent, recent), (old_large, true, 1));
+        }
+
+        #[test]
+        fn a_missing_file_is_an_error() {
+            let scratch = Scratch::new();
+            assert!(choose_candidates(&[scratch.0.join("missing.jsonl")], false).is_err());
+        }
+    }
+
+    mod receipt_union {
+        use super::*;
+
+        fn kind(error: &anyhow::Error) -> Option<&'static str> {
+            error.downcast_ref::<CaptureFailure>().map(|f| f.0)
+        }
+
+        #[test]
+        fn no_paths() {
+            assert_eq!(receipt_union(&[]).unwrap(), BTreeSet::new());
+        }
+
+        #[test]
+        fn a_missing_file_is_skipped() {
+            let scratch = Scratch::new();
+            assert_eq!(receipt_union(&[scratch.0.join("missing.json")]).unwrap(), BTreeSet::new());
+        }
+
+        #[test]
+        fn receipts_from_several_files_are_merged_without_duplicates() {
+            let scratch = Scratch::new();
+            let a = scratch.write("a.json", r#"["x","y"]"#);
+            let b = scratch.write("b.json", r#"["y","z"]"#);
+            let expected: BTreeSet<String> = ["x", "y", "z"].iter().map(|s| s.to_string()).collect();
+            assert_eq!(receipt_union(&[a, b]).unwrap(), expected);
+        }
+
+        #[test]
+        fn an_empty_list() {
+            let scratch = Scratch::new();
+            let a = scratch.write("a.json", "[]");
+            assert_eq!(receipt_union(&[a]).unwrap(), BTreeSet::new());
+        }
+
+        #[test]
+        fn invalid_json_is_an_invalid_receipt() {
+            let scratch = Scratch::new();
+            let a = scratch.write("a.json", "{");
+            assert_eq!(kind(&receipt_union(&[a]).unwrap_err()), Some("receipt-invalid"));
+        }
+
+        #[test]
+        fn json_that_is_not_a_list_is_an_invalid_receipt() {
+            let scratch = Scratch::new();
+            let a = scratch.write("a.json", r#"{"x":1}"#);
+            assert_eq!(kind(&receipt_union(&[a]).unwrap_err()), Some("receipt-invalid"));
+        }
+
+        #[test]
+        fn an_empty_string_entry_is_an_invalid_receipt() {
+            let scratch = Scratch::new();
+            let a = scratch.write("a.json", r#"["x",""]"#);
+            assert_eq!(kind(&receipt_union(&[a]).unwrap_err()), Some("receipt-invalid"));
+        }
+
+        #[test]
+        fn a_non_string_entry_is_an_invalid_receipt() {
+            let scratch = Scratch::new();
+            let a = scratch.write("a.json", "[1]");
+            assert_eq!(kind(&receipt_union(&[a]).unwrap_err()), Some("receipt-invalid"));
+        }
+
+        #[test]
+        fn an_unreadable_path_is_a_read_failure() {
+            let scratch = Scratch::new();
+            let directory = scratch.0.join("dir.json");
+            fs::create_dir(&directory).unwrap();
+            assert_eq!(kind(&receipt_union(&[directory]).unwrap_err()), Some("receipt-read"));
+        }
+
+        #[test]
+        fn a_bad_file_after_a_good_one_still_fails() {
+            let scratch = Scratch::new();
+            let good = scratch.write("a.json", r#"["x"]"#);
+            let bad = scratch.write("b.json", "nope");
+            assert_eq!(kind(&receipt_union(&[good, bad]).unwrap_err()), Some("receipt-invalid"));
+        }
+    }
+
+    mod parse_transcript_reader {
+        use super::*;
+
+        fn user_msg(text: &str, ts: &str) -> Value {
+            json!({"type":"event_msg","timestamp":ts,"payload":{"type":"user_message","message":text}})
+        }
+        fn assistant_msg(text: &str, ts: &str) -> Value {
+            json!({"type":"event_msg","timestamp":ts,"payload":{"type":"assistant_output_text","text":text}})
+        }
+        fn parse(rows: &[Value]) -> Transcript {
+            parse_transcript_reader(lines(rows).as_bytes(), &[]).unwrap()
+        }
+        fn pairs(t: &Transcript) -> Vec<(&str, &str)> {
+            t.turns.iter().map(|t| (t.user.as_str(), t.assistant.as_str())).collect()
+        }
+
+        #[test]
+        fn a_message_pair() {
+            let t = parse(&[user_msg("依頼", "t1"), assistant_msg("回答", "t2")]);
+            assert_eq!(pairs(&t), vec![("依頼", "回答")]);
+        }
+
+        #[test]
+        fn the_turn_takes_the_user_time() {
+            let t = parse(&[user_msg("依頼", "t1"), assistant_msg("回答", "t2")]);
+            assert_eq!(t.turns[0].source_timestamp, "t1");
+        }
+
+        #[test]
+        fn an_untimed_user_row_takes_the_answer_time() {
+            let t = parse(&[user_msg("依頼", ""), assistant_msg("回答", "t2")]);
+            assert_eq!(t.turns[0].source_timestamp, "t2");
+        }
+
+        #[test]
+        fn response_items_with_blocks() {
+            let t = parse(&[
+                json!({"type":"response_item","payload":{"role":"user","content":[{"type":"input_text","text":"a"},{"type":"input_image"},{"type":"input_text","text":"b"}]}}),
+                json!({"type":"response_item","payload":{"role":"assistant","content":[{"type":"output_text","text":"c"}]}}),
+            ]);
+            assert_eq!(pairs(&t), vec![("a\nb", "c")]);
+        }
+
+        #[test]
+        fn response_items_with_plain_string_content() {
+            let t = parse(&[
+                json!({"type":"response_item","payload":{"role":"user","content":"a"}}),
+                json!({"type":"response_item","payload":{"role":"assistant","content":"c"}}),
+            ]);
+            assert_eq!(pairs(&t), vec![("a", "c")]);
+        }
+
+        #[test]
+        fn output_blocks_of_the_wrong_kind_are_ignored() {
+            let t = parse(&[
+                user_msg("a", ""),
+                json!({"type":"response_item","payload":{"role":"assistant","content":[{"type":"input_text","text":"x"}]}}),
+            ]);
+            assert_eq!(pairs(&t), Vec::<(&str, &str)>::new());
+        }
+
+        #[test]
+        fn commentary_phase_is_not_a_final_answer() {
+            let mut commentary = assistant_msg("途中", "");
+            commentary["payload"]["phase"] = json!("commentary");
+            let t = parse(&[user_msg("a", ""), commentary]);
+            assert_eq!(pairs(&t), Vec::<(&str, &str)>::new());
+        }
+
+        #[test]
+        fn final_answer_phase_is_a_final_answer() {
+            let mut last = assistant_msg("最終", "");
+            last["payload"]["phase"] = json!("final_answer");
+            assert_eq!(pairs(&parse(&[user_msg("a", ""), last])), vec![("a", "最終")]);
+        }
+
+        #[test]
+        fn a_phase_takes_priority_over_the_channel() {
+            let mut last = assistant_msg("最終", "");
+            last["payload"]["phase"] = json!("final_answer");
+            last["payload"]["channel"] = json!("analysis");
+            assert_eq!(pairs(&parse(&[user_msg("a", ""), last])), vec![("a", "最終")]);
+        }
+
+        #[test]
+        fn a_non_final_channel_is_not_a_final_answer() {
+            let mut analysis = assistant_msg("考え", "");
+            analysis["payload"]["channel"] = json!("analysis");
+            assert_eq!(pairs(&parse(&[user_msg("a", ""), analysis])), Vec::<(&str, &str)>::new());
+        }
+
+        #[test]
+        fn the_final_channel_is_a_final_answer() {
+            let mut last = assistant_msg("最終", "");
+            last["payload"]["channel"] = json!("final");
+            assert_eq!(pairs(&parse(&[user_msg("a", ""), last])), vec![("a", "最終")]);
+        }
+
+        #[test]
+        fn requests_before_an_answer_are_joined() {
+            let t = parse(&[user_msg("一", ""), user_msg("二", ""), assistant_msg("回答", "")]);
+            assert_eq!(pairs(&t), vec![("一\n\n二", "回答")]);
+        }
+
+        #[test]
+        fn a_later_answer_replaces_the_earlier_one() {
+            let t = parse(&[user_msg("a", ""), assistant_msg("途中", ""), assistant_msg("最終", "")]);
+            assert_eq!(pairs(&t), vec![("a", "最終")]);
+        }
+
+        #[test]
+        fn a_request_after_an_answer_starts_a_new_turn() {
+            let t = parse(&[user_msg("a", ""), assistant_msg("A", ""), user_msg("b", ""), assistant_msg("B", "")]);
+            assert_eq!(pairs(&t), vec![("a", "A"), ("b", "B")]);
+        }
+
+        #[test]
+        fn an_answer_before_any_request_is_dropped() {
+            let t = parse(&[assistant_msg("先走り", ""), user_msg("a", ""), assistant_msg("A", "")]);
+            assert_eq!(pairs(&t), vec![("a", "A")]);
+        }
+
+        #[test]
+        fn a_turn_without_an_answer_is_dropped() {
+            let t = parse(&[user_msg("a", ""), assistant_msg("A", ""), user_msg("b", "")]);
+            assert_eq!(pairs(&t), vec![("a", "A")]);
+        }
+
+        #[test]
+        fn a_repeat_within_five_lines_is_dropped() {
+            let filler = json!({"type":"noise"});
+            let t = parse(&[user_msg("a", ""), filler.clone(), filler.clone(), filler.clone(), filler.clone(), user_msg("a", ""), assistant_msg("A", "")]);
+            assert_eq!(pairs(&t), vec![("a", "A")]);
+        }
+
+        #[test]
+        fn a_repeat_six_lines_later_is_kept() {
+            let filler = json!({"type":"noise"});
+            let mut rows = vec![user_msg("a", "")];
+            rows.extend(vec![filler; 5]);
+            rows.extend([user_msg("a", ""), assistant_msg("A", "")]);
+            assert_eq!(pairs(&parse(&rows)), vec![("a\n\na", "A")]);
+        }
+
+        #[test]
+        fn lines_that_are_not_json_are_skipped() {
+            let body = format!("nope\n{}", lines(&[user_msg("a", ""), assistant_msg("A", "")]));
+            let t = parse_transcript_reader(body.as_bytes(), &[]).unwrap();
+            assert_eq!(pairs(&t), vec![("a", "A")]);
+        }
+
+        #[test]
+        fn unknown_row_types_are_skipped() {
+            let t = parse(&[json!({"type":"event_msg","payload":{"type":"token_count"}}), user_msg("a", ""), assistant_msg("A", "")]);
+            assert_eq!(pairs(&t), vec![("a", "A")]);
+        }
+
+        #[test]
+        fn an_injected_preamble_is_not_a_request() {
+            let t = parse(&[user_msg("# AGENTS.md instructions for x\nrules", ""), user_msg("a", ""), assistant_msg("A", "")]);
+            assert_eq!(pairs(&t), vec![("a", "A")]);
+        }
+
+        #[test]
+        fn secrets_are_redacted_and_counted() {
+            let t = parse_transcript_reader(
+                lines(&[user_msg("a hush", ""), assistant_msg("b hush", "")]).as_bytes(),
+                &["hush"],
+            )
+            .unwrap();
+            assert_eq!((pairs(&t), t.redactions), (vec![("a [REDACTED]", "b [REDACTED]")], 2));
+        }
+
+        #[test]
+        fn an_empty_input() {
+            let t = parse(&[]);
+            assert_eq!((t.turns.len(), t.redactions), (0, 0));
+        }
+    }
+
+    mod build_turn_documents {
+        use super::*;
+
+        fn transcript(user: &str, assistant: &str) -> Transcript {
+            Transcript {
+                turns: vec![Turn { user: user.into(), assistant: assistant.into(), source_timestamp: String::new() }],
+                redactions: 0,
+            }
+        }
+        fn root() -> Candidate {
+            candidate_with(json!({"id":"s","rootSessionId":"s","isSubagent":false}))
+        }
+        fn build(t: &Transcript, project: Value, container: Option<&str>) -> Vec<Value> {
+            build_turn_documents(&root(), t, &project, "T", 120_000, container).unwrap()
+        }
+
+        #[test]
+        fn a_transcript_without_turns() {
+            assert_eq!(build(&Transcript { turns: vec![], redactions: 0 }, json!({}), None), Vec::<Value>::new());
+        }
+
+        #[test]
+        fn the_smallest_workable_size_is_accepted() {
+            // ヘッダー 25 + 余白 80 + 最小の分割幅 100
+            assert!(build_turn_documents(&root(), &transcript("a", "b"), &json!({}), "T", 205, None).is_ok());
+        }
+
+        #[test]
+        fn one_below_the_smallest_workable_size_is_rejected() {
+            let error = build_turn_documents(&root(), &transcript("a", "b"), &json!({}), "T", 204, None).unwrap_err();
+            assert_eq!(error.to_string(), "Document size limit is too small.");
+        }
+
+        #[test]
+        fn the_document_body_has_the_request_and_the_answer() {
+            let docs = build(&transcript("依頼", "回答"), json!({}), None);
+            assert_eq!(docs[0]["content"], "# T\n\n### User request\n依頼\n\n### Final assistant response\n回答");
+        }
+
+        #[test]
+        fn a_long_turn_is_split_into_numbered_parts() {
+            let docs = build_turn_documents(&root(), &transcript(&"a".repeat(250), "R"), &json!({}), "T", 205, None).unwrap();
+            let numbers: Vec<_> = docs.iter().map(|d| (d["metadata"]["part"].clone(), d["metadata"]["parts"].clone())).collect();
+            assert_eq!(numbers, vec![(json!(1), json!(3)), (json!(2), json!(3)), (json!(3), json!(3))]);
+        }
+
+        #[test]
+        fn every_part_repeats_the_title() {
+            let docs = build_turn_documents(&root(), &transcript(&"a".repeat(250), "R"), &json!({}), "T", 205, None).unwrap();
+            assert!(docs.iter().all(|d| text(&d["content"]).starts_with("# T\n\n")));
+        }
+
+        #[test]
+        fn turns_are_numbered_from_one() {
+            let t = Transcript {
+                turns: vec![
+                    Turn { user: "a".into(), assistant: "A".into(), source_timestamp: String::new() },
+                    Turn { user: "b".into(), assistant: "B".into(), source_timestamp: String::new() },
+                ],
+                redactions: 0,
+            };
+            let docs = build(&t, json!({}), None);
+            assert_eq!(docs.iter().map(|d| d["metadata"]["turn"].clone()).collect::<Vec<_>>(), vec![json!(1), json!(2)]);
+        }
+
+        #[test]
+        fn a_project_reuses_an_existing_capture_in_the_default_container() {
+            let doc = &build(&transcript("a", "b"), json!({"containerTag":"proj","projectName":"demo"}), None)[0];
+            assert_eq!(
+                (doc["containerTag"].clone(), doc["reuseExistingCapture"].clone(), doc["metadata"]["sm_scope"].clone()),
+                (json!("memories"), json!(true), json!("project"))
+            );
+            assert_eq!(
+                (doc["metadata"]["sm_project_id"].clone(), doc["metadata"]["project"].clone()),
+                (json!("proj"), json!("demo"))
+            );
+        }
+
+        #[test]
+        fn an_explicit_container_does_not_reuse_captures() {
+            let doc = &build(&transcript("a", "b"), json!({"containerTag":"proj"}), Some("box"))[0];
+            assert_eq!(doc["containerTag"], "box");
+            assert!(doc.get("reuseExistingCapture").is_none());
+        }
+
+        #[test]
+        fn a_blank_container_is_the_default_without_reuse() {
+            let doc = &build(&transcript("a", "b"), json!({"containerTag":"proj"}), Some(""))[0];
+            assert_eq!(doc["containerTag"], "memories");
+            assert!(doc.get("reuseExistingCapture").is_none());
+        }
+
+        #[test]
+        fn no_project_is_shared_and_has_no_project_fields() {
+            let doc = &build(&transcript("a", "b"), json!({}), None)[0];
+            assert_eq!(doc["metadata"]["sm_scope"], "shared");
+            for absent in ["sm_project_id", "project", "sourceTimestamp"] {
+                assert!(doc["metadata"].get(absent).is_none(), "{absent}");
+            }
+            assert!(doc.get("reuseExistingCapture").is_none());
+        }
+
+        #[test]
+        fn a_subagent_session_is_labelled() {
+            let c = candidate_with(json!({"id":"s","rootSessionId":"r","isSubagent":true}));
+            let docs = build_turn_documents(&c, &transcript("a", "b"), &json!({}), "T", 120_000, None).unwrap();
+            assert_eq!(
+                (docs[0]["metadata"]["sessionKind"].clone(), docs[0]["metadata"]["rootSessionId"].clone()),
+                (json!("subagent"), json!("r"))
+            );
+        }
+
+        #[test]
+        fn the_source_time_is_recorded() {
+            let mut t = transcript("a", "b");
+            t.turns[0].source_timestamp = "2026-11-12T00:00:00Z".into();
+            assert_eq!(build(&t, json!({}), None)[0]["metadata"]["sourceTimestamp"], "2026-11-12T00:00:00Z");
+        }
+
+        #[test]
+        fn an_empty_title_comes_from_the_first_request_line() {
+            let docs = build_turn_documents(&root(), &transcript("first line\nsecond", "b"), &json!({}), "", 120_000, None).unwrap();
+            assert_eq!(docs[0]["metadata"]["title"], "first line");
+        }
+
+        #[test]
+        fn skill_markup_is_removed_from_the_stored_request() {
+            let user = "<skill><name>gogo</name><path>x</path>d</skill>\n$gogo fix";
+            let docs = build(&transcript(user, "b"), json!({}), None);
+            assert!(text(&docs[0]["content"]).contains("### User request\n\n$gogo fix\n\n"));
+        }
+
+        #[test]
+        fn the_capture_key_ends_the_custom_id() {
+            let doc = &build(&transcript("a", "b"), json!({}), None)[0];
+            assert_eq!(doc["customId"], format!("codex-turn-v2:{}", text(&doc["metadata"]["captureKey"])));
+        }
+    }
+
+    mod capture_failures_before_any_request {
+        use super::*;
+
+        fn config(scratch: &Scratch) -> Config {
+            Config {
+                base_url: "http://127.0.0.1:9".into(),
+                api_key: "key".into(),
+                raw: json!({}),
+                codex_home: scratch.0.join("home"),
+                roots: crate::paths::Roots { config: scratch.0.join("config"), state: scratch.0.join("state") },
+            }
+        }
+        fn stage_of(error: &anyhow::Error) -> String {
+            let message = failure_message(error);
+            message.split("stage=").nth(1).unwrap().split(';').next().unwrap().to_owned()
+        }
+
+        #[test]
+        fn a_payload_without_a_session_id() {
+            let scratch = Scratch::new();
+            let error = capture(&json!({}), &config(&scratch)).unwrap_err();
+            assert_eq!(stage_of(&error), "transcript");
+        }
+
+        #[test]
+        fn a_session_that_cannot_be_found() {
+            let scratch = Scratch::new();
+            let error = capture(&json!({"session_id":"nope"}), &config(&scratch)).unwrap_err();
+            assert_eq!(stage_of(&error), "transcript");
+        }
+
+        #[test]
+        fn an_explicit_transcript_of_another_session() {
+            let scratch = Scratch::new();
+            let path = scratch.write(
+                "t.jsonl",
+                &lines(&[json!({"type":"session_meta","payload":{"id":"other","cwd":"C:/x"}})]),
+            );
+            let error = capture(&json!({"session_id":"mine","transcript_path":path}), &config(&scratch)).unwrap_err();
+            assert_eq!(stage_of(&error), "transcript");
+        }
+
+        #[test]
+        fn a_transcript_with_no_working_directory_anywhere() {
+            let scratch = Scratch::new();
+            let path = scratch.write("t.jsonl", &lines(&[json!({"type":"session_meta","payload":{"id":"mine"}})]));
+            let error = capture(&json!({"session_id":"mine","transcript_path":path}), &config(&scratch)).unwrap_err();
+            assert_eq!(stage_of(&error), "transcript");
+        }
+    }
+
+    mod run_import_arguments {
+        use super::*;
+
+        fn error_of(args: &[&str]) -> String {
+            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            run_import(&args).unwrap_err().to_string()
+        }
+
+        #[test]
+        fn an_unknown_argument() {
+            assert_eq!(error_of(&["--bogus"]), "Unknown argument: --bogus");
+        }
+
+        #[test]
+        fn a_value_option_without_a_value() {
+            assert_eq!(error_of(&["--limit"]), "--limit requires a value.");
+        }
+
+        #[test]
+        fn a_value_option_followed_by_another_option() {
+            assert_eq!(error_of(&["--container-tag", "--apply"]), "--container-tag requires a value.");
+        }
+
+        #[test]
+        fn a_limit_that_is_not_a_number() {
+            assert_eq!(error_of(&["--limit", "abc"]), "--limit must be a non-negative integer.");
+        }
+
+        #[test]
+        fn a_negative_limit() {
+            assert_eq!(error_of(&["--limit", "-1"]), "--limit must be a non-negative integer.");
+        }
+
+        #[test]
+        fn a_document_size_below_the_range() {
+            assert_eq!(
+                error_of(&["--max-document-chars", "9999"]),
+                "--max-document-chars must be an integer from 10000 through 180000."
+            );
+        }
+
+        #[test]
+        fn a_document_size_above_the_range() {
+            assert_eq!(
+                error_of(&["--max-document-chars", "180001"]),
+                "--max-document-chars must be an integer from 10000 through 180000."
+            );
+        }
+
+        #[test]
+        fn a_document_size_that_is_not_a_number() {
+            assert_eq!(
+                error_of(&["--max-document-chars", "abc"]),
+                "--max-document-chars must be an integer from 10000 through 180000."
+            );
+        }
+
+        #[test]
+        fn document_sizes_at_both_edges_pass_the_range_check() {
+            let missing = std::env::temp_dir().join(format!("remnifold-capture-missing-{}", uuid::Uuid::new_v4()));
+            let home = missing.to_string_lossy().into_owned();
+            for size in ["10000", "180000"] {
+                assert_eq!(
+                    error_of(&["--max-document-chars", size, "--codex-home", &home]),
+                    "Codex home directory was not found.",
+                    "{size}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_missing_codex_home() {
+            let missing = std::env::temp_dir().join(format!("remnifold-capture-missing-{}", uuid::Uuid::new_v4()));
+            assert_eq!(
+                error_of(&["--codex-home", &missing.to_string_lossy()]),
+                "Codex home directory was not found."
+            );
+        }
+    }
 }

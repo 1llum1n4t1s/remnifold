@@ -100,6 +100,13 @@ pub fn retry_delay(attempt: u32, retry_after_ms: Option<u64>, remaining_ms: u64)
 mod tests {
     use super::*;
 
+    // REMNIFOLD_KEEP_TEST_STATE=1 のときは調査用に残す。
+    fn discard(dir: &std::path::Path) {
+        if std::env::var("REMNIFOLD_KEEP_TEST_STATE").as_deref() != Ok("1") {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
     fn dir() -> std::path::PathBuf {
         std::env::temp_dir().join(format!("remnifold-throttle-{}", uuid::Uuid::new_v4()))
     }
@@ -116,7 +123,7 @@ mod tests {
         // 解放されたスロットはすぐ取得できる。
         let c = acquire(&dir, 2, soon()).unwrap().unwrap();
         drop((b, c));
-        let _ = fs::remove_dir_all(&dir);
+        discard(&dir);
     }
 
     #[test]
@@ -146,6 +153,77 @@ mod tests {
         // 待った後に最低限の試行時間が残らないなら再試行しない。
         assert!(retry_delay(0, None, 1500).is_none());
         assert!(retry_delay(0, None, 100).is_none());
+    }
+
+    mod acquire {
+        use super::*;
+
+        fn soon() -> Instant {
+            Instant::now() + Duration::from_millis(60)
+        }
+
+        #[test]
+        fn zero_slots_behave_as_one() {
+            let dir = dir();
+            let held = acquire(&dir, 0, soon()).unwrap().unwrap();
+            assert!(acquire(&dir, 0, soon()).is_err());
+            drop(held);
+            discard(&dir);
+        }
+
+        #[test]
+        fn one_lock_file_per_slot() {
+            let dir = dir();
+            let held = acquire(&dir, 3, soon()).unwrap().unwrap();
+            let mut names: Vec<String> = fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            assert_eq!(
+                names,
+                [
+                    "recall-api-0.lock",
+                    "recall-api-1.lock",
+                    "recall-api-2.lock"
+                ]
+            );
+            drop(held);
+            discard(&dir);
+        }
+
+        #[test]
+        fn a_free_slot_is_taken_even_when_the_deadline_has_passed() {
+            let dir = dir();
+            let held = acquire(&dir, 1, Instant::now()).unwrap();
+            assert!(held.is_some());
+            drop(held);
+            discard(&dir);
+        }
+
+        #[test]
+        fn a_busy_slot_gives_up_at_a_passed_deadline() {
+            let dir = dir();
+            let held = acquire(&dir, 1, soon()).unwrap().unwrap();
+            assert!(acquire(&dir, 1, Instant::now()).is_err());
+            drop(held);
+            discard(&dir);
+        }
+
+        #[test]
+        fn a_slot_freed_while_waiting_is_taken() {
+            let dir = dir();
+            let held = acquire(&dir, 1, soon()).unwrap().unwrap();
+            let releaser = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(60));
+                drop(held);
+            });
+            let taken = acquire(&dir, 1, Instant::now() + Duration::from_secs(5)).unwrap();
+            assert!(taken.is_some());
+            releaser.join().unwrap();
+            drop(taken);
+            discard(&dir);
+        }
     }
 
     #[test]
