@@ -74,6 +74,12 @@ test("indexRequestText: ambient browser state is projected away", () => {
   assert.equal(indexRequestText(text), "a  b");
 });
 
+// 先に別の投影で外側の開始タグが整うブロックは、indexRequestText の2段目だけが除く（デッドコードではない）。
+test("indexRequestText: ambient browser state exposed only after a skill block is projected away", () => {
+  const text = 'a <in-app-browser-context <skill x><name>n</name><path>p</path>z</skill> source="ambient-ui-state">x</in-app-browser-context> b';
+  assert.equal(indexRequestText(text), "a \n b");
+});
+
 // ---- matchingTopicTerms ----
 
 test("matchingTopicTerms: no terms", () => {

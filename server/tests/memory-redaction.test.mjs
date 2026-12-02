@@ -16,7 +16,11 @@ test("sanitizeText: surrounding whitespace and CRLF line breaks", () => {
 });
 
 test("sanitizeText: a private block, including a multi-line one in any case", () => {
-  assert.deepEqual(redact("x <PRIVATE>one\ntwo</Private> y"), { text: "x [REDACTED] y", count: 0 });
+  assert.deepEqual(redact("x <PRIVATE>one\ntwo</Private> y"), { text: "x [REDACTED] y", count: 1 });
+});
+
+test("sanitizeText: each private block is counted", () => {
+  assert.deepEqual(redact("<private>a</private> <private>b</private>"), { text: "[REDACTED] [REDACTED]", count: 2 });
 });
 
 test("sanitizeText: a system reminder is removed", () => {
@@ -101,16 +105,61 @@ test("sanitizeText: a PowerShell environment assignment honours the backtick esc
   assert.deepEqual(redact('$env:API_KEY="a`"b" x'), { text: '$env:API_KEY="[REDACTED]" x', count: 1 });
 });
 
-test("sanitizeText: an Authorization header with a bearer token is redacted twice", () => {
-  assert.deepEqual(redact("Authorization: Bearer abcdefghijklmnop"), { text: "Authorization: [REDACTED] [REDACTED]", count: 2 });
+test("sanitizeText: an Authorization header with a bearer token counts once and keeps the scheme", () => {
+  assert.deepEqual(redact("Authorization: Bearer abcdefghijklmnop"), { text: "Authorization: Bearer [REDACTED]", count: 1 });
+});
+
+// native の sanitize_text と共有する入力・出力・件数の表。
+const sharedCases = [
+  ["https://x/?api_key=abc&y=1", "https://x/?api_key=[REDACTED]&y=1", 1],
+  ["https://x/?api_key=abc#top", "https://x/?api_key=[REDACTED]", 1],
+  ["curl -d 'user=u&password=pa#ss'", "curl -d 'user=u&password=[REDACTED]", 1],
+  ["https://x/?token='secretvalue", "https://x/?token=[REDACTED]", 1],
+  ['https://x/?token="secretvalue', "https://x/?token=[REDACTED]", 1],
+  ["https://x/?token=`secretvalue", "https://x/?token=[REDACTED]", 1],
+  ["https://x/?token='sec ret'&y=1", "https://x/?token='[REDACTED]'&y=1", 1],
+  ["https://x/?authorization=Bearer abcdefghijklmnop&y=1", "https://x/?authorization=Bearer [REDACTED]&y=1", 1],
+  ["https://x/?token=\"[REDACTED]\"&y=1", "https://x/?token=\"[REDACTED]\"&y=1", 0],
+  ["https://x/?token='[REDACTED]'&y=1", "https://x/?token='[REDACTED]'&y=1", 0],
+  ["https://x/?a=1&token=t1&password=p2&b=2", "https://x/?a=1&token=[REDACTED]&password=[REDACTED]&b=2", 2],
+  ["https://x/?x_api_key=abc&y=1", "https://x/?x_api_key=[REDACTED]&y=1", 1],
+  ['https://x/?token="ab cd"&y=1', 'https://x/?token="[REDACTED]"&y=1', 1],
+  ["password=ab&cd x", "password=[REDACTED] x", 1],
+  ["Authorization: Bearer abcdefghijklmnop", "Authorization: Bearer [REDACTED]", 1],
+  ['{"authorization":"Bearer abcdefghijklmnop"}', '{"authorization":"Bearer [REDACTED]"}', 1],
+  ["Authorization: Bearer shorttok", "Authorization: [REDACTED]", 1],
+  ["authorization: Basic dXNlcjpwYXNz", "authorization: [REDACTED]", 1],
+  ["token: basic\nnext line", "token: [REDACTED]\nnext line", 1],
+  ["token=[REDACTED]", "token=[REDACTED]", 0],
+  ["https://x/?token=[REDACTED]&y=1", "https://x/?token=[REDACTED]&y=1", 0],
+];
+for (const [input, text, count] of sharedCases) {
+  test(`sanitizeText: shared case ${JSON.stringify(input)}`, () => {
+    assert.deepEqual(redact(input), { text, count });
+  });
+}
+
+test("sanitizeText: a query secret never survives next to a separator", () => {
+  assert.equal(redact("?a=1&api_key=SECRETVALUE&b=2").text.includes("SECRETVALUE"), false);
+});
+
+test("sanitizeText: a quoted query secret with a space leaks neither half", () => {
+  const { text } = redact('?token="ab cd"&y=1');
+  assert.equal(/ab|cd/.test(text), false);
 });
 
 test("sanitizeText: a query parameter whose value the assignment rule cannot read", () => {
   assert.deepEqual(redact("https://h/p?token=,abc&x=1"), { text: "https://h/p?token=[REDACTED]&x=1", count: 1 });
 });
 
-test("sanitizeText: a query parameter value ends at a fragment", () => {
-  assert.deepEqual(redact("https://h/p?x=1&password=,abc#top"), { text: "https://h/p?x=1&password=[REDACTED]#top", count: 1 });
+test("sanitizeText: a query parameter value does not end at a fragment", () => {
+  assert.deepEqual(redact("https://h/p?x=1&password=,abc#top"), { text: "https://h/p?x=1&password=[REDACTED]", count: 1 });
+});
+
+test("sanitizeText: an unclosed quoted query secret does not leak", () => {
+  for (const input of ["?token='secretvalue", '?token="secretvalue', "?token=`secretvalue", "curl -d 'u=1&password=pa#ss'"]) {
+    assert.equal(/secretvalue|#ss/.test(redact(input).text), false, input);
+  }
 });
 
 test("sanitizeText: an OpenAI-style key", () => {

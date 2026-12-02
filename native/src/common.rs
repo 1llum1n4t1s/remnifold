@@ -258,7 +258,18 @@ pub fn absolute_path(path: &Path) -> Result<PathBuf> {
     Ok(normalized)
 }
 
+// `C:\repo`・`C:/repo` は scp 形式ではなくローカルのドライブパス。
+fn is_windows_drive_path(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/')
+}
+
 fn normalize_remote(raw: &str) -> String {
+    normalize_remote_with(raw, cfg!(windows))
+}
+
+// ドライブパスの判定を入れる前の正規化（`C:\Repo` を `c/\repo` にしていた）。旧 containerTag の復元だけに使う。
+fn normalize_remote_with(raw: &str, drive_paths_are_local: bool) -> String {
     let raw = raw.trim();
     if raw.is_empty() {
         return String::new();
@@ -274,7 +285,10 @@ fn normalize_remote(raw: &str) -> String {
                 )
             })
             .unwrap_or_else(|_| raw.to_owned())
-    } else if let Some((host, path)) = raw.split_once(':') {
+    } else if let Some((host, path)) = raw
+        .split_once(':')
+        .filter(|_| !(drive_paths_are_local && is_windows_drive_path(raw)))
+    {
         format!(
             "{}/{}",
             host.rsplit('@').next().unwrap_or(host).to_lowercase(),
@@ -316,6 +330,18 @@ pub fn get_project_context(cwd: &Path) -> Result<Value> {
 fn project_context_at(root: &Path) -> Value {
     let remote = normalize_remote(&git(&["remote", "get-url", "origin"], root));
     project_context_for(root, remote)
+}
+
+// origin がドライブパス（`C:\Repo`）のリポジトリが、ドライブパスの判定を入れる前に使っていた containerTag。
+// 識別が変わり過去の記憶を想起できなくなるのを避けるため、読み取りのタグにだけ加える。
+// 判定の対象外（Windows 以外、ドライブパス以外、識別が変わらない）なら None。
+fn legacy_container_tag(root: &Path, raw_origin: &str) -> Option<String> {
+    let raw = raw_origin.trim();
+    if !cfg!(windows) || !is_windows_drive_path(raw) {
+        return None;
+    }
+    let legacy = project_context_for(root, normalize_remote_with(raw, false));
+    legacy["containerTag"].as_str().map(str::to_owned)
 }
 
 // `remote` は normalize_remote 済みの origin（無ければ空）。git を起動しない判断だけの部分。
@@ -376,7 +402,9 @@ fn project_context_for(root: &Path, remote: String) -> Value {
 
 pub fn get_read_context(cwd: &Path, settings: &Value) -> Result<Value> {
     let root = project_root(cwd)?;
-    let mut project = project_context_at(&root);
+    let raw_origin = git(&["remote", "get-url", "origin"], &root);
+    let mut project = project_context_for(&root, normalize_remote(&raw_origin));
+    let legacy_tag = legacy_container_tag(&root, &raw_origin);
     let hash = &sha256(root.to_string_lossy().as_bytes())[..16];
     let mut identity = git(&["config", "user.email"], &root);
     if identity.is_empty() {
@@ -404,6 +432,7 @@ pub fn get_read_context(cwd: &Path, settings: &Value) -> Result<Value> {
         format!("opencode_project_{hash}"),
         format!("cursor_project_{hash}"),
     ];
+    tags.extend(legacy_tag);
     tags.extend(
         settings["readContainerTags"]
             .as_array()
@@ -810,6 +839,31 @@ mod tests {
                 (true, true)
             );
         }
+        #[cfg(windows)]
+        #[test]
+        fn a_windows_drive_path_is_a_local_file_identity() {
+            for raw in ["C:\\Repo", "C:/Repo", "d:\\work\\Repo.git"] {
+                let identity = normalize_remote(raw);
+                assert!(identity.starts_with("file:"), "{raw}: {identity}");
+                assert!(!identity.starts_with("c/") && !identity.starts_with("d/"), "{raw}: {identity}");
+            }
+        }
+        #[cfg(not(windows))]
+        #[test]
+        fn a_drive_like_scp_address_stays_remote_off_windows() {
+            assert_eq!(normalize_remote("h:/srv/repo.git"), "h/srv/repo");
+            assert_eq!(normalize_remote("C:\\Repo"), "c/\\repo");
+        }
+        #[cfg(windows)]
+        #[test]
+        fn a_windows_drive_path_keeps_its_drive_on_windows() {
+            assert_eq!(normalize_remote("C:\\Repo"), "file:c:\\repo");
+            assert_eq!(normalize_remote("C:/Repo"), "file:c:\\repo");
+        }
+        #[test]
+        fn a_single_letter_host_scp_address_is_still_remote() {
+            assert_eq!(normalize_remote("a:org/repo"), "a/org/repo");
+        }
         #[test]
         fn an_unparsable_url_keeps_its_text_with_slashes_collapsed() {
             assert_eq!(normalize_remote("http://[::1"), "http:/[::1");
@@ -893,6 +947,45 @@ mod tests {
                     "{name}"
                 );
             }
+        }
+        #[test]
+        fn a_drive_path_origin_has_no_legacy_tag_outside_windows_and_for_other_remotes() {
+            let root = Path::new("/work/proj");
+            assert_eq!(legacy_container_tag(root, "github.com/acme/widget"), None);
+            assert_eq!(legacy_container_tag(root, "git@host.example:org/repo.git"), None);
+            if !cfg!(windows) {
+                assert_eq!(legacy_container_tag(root, "h:/srv/repo.git"), None);
+                assert_eq!(legacy_container_tag(root, "C:\\Repo"), None);
+            }
+        }
+        #[cfg(windows)]
+        #[test]
+        fn a_drive_path_origin_keeps_its_old_tag_for_reading() {
+            let root = Path::new("/work/proj");
+            for (raw, old_identity) in [("C:\\Repo", "c/\\repo"), ("C:/Repo", "c/repo")] {
+                assert_eq!(
+                    legacy_container_tag(root, raw),
+                    Some(tag("repo", old_identity)),
+                    "{raw}"
+                );
+                assert_ne!(legacy_container_tag(root, raw).unwrap(), tag("repo", &normalize_remote(raw)));
+            }
+        }
+        #[cfg(windows)]
+        #[test]
+        fn the_read_context_writes_the_new_tag_and_also_reads_the_old_one() {
+            let dir = std::env::temp_dir().join(format!("remnifold-legacy-tag-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&dir).unwrap();
+            for args in [&["init", "-q"][..], &["remote", "add", "origin", "C:\\Repo"][..]] {
+                assert!(Command::new("git").args(args).current_dir(&dir).status().unwrap().success());
+            }
+            let context = get_read_context(&dir, &json!({})).unwrap();
+            fs::remove_dir_all(&dir).unwrap();
+            let new_tag = tag("repo", &normalize_remote("C:\\Repo"));
+            let old_tag = tag("repo", "c/\\repo");
+            assert_eq!(context["containerTag"], new_tag);
+            let read: Vec<&str> = context["readTags"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+            assert!(read.contains(&new_tag.as_str()) && read.contains(&old_tag.as_str()), "{read:?}");
         }
         #[test]
         fn a_dot_git_folder_without_a_remote_is_named_git() {

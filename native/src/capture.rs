@@ -277,9 +277,40 @@ pub fn project_document_content(value: &str) -> String {
     )
 }
 
+// 伏せ済みの値（`[REDACTED]`、`Bearer [REDACTED]`、`Basic [REDACTED]`）。再び数えない。
+fn is_redacted_value(value: &str) -> bool {
+    let rest = value
+        .split_once([' ', '\t'])
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("basic"))
+        .map_or(value, |(_, rest)| rest.trim_start_matches([' ', '\t']));
+    matches!(rest, "[REDACTED]" | "\"[REDACTED]\"" | "'[REDACTED]'")
+}
+
+// クエリの秘密値。`#` を区切りにせず（`password=pa#ss` の `#ss` も値）、`&` と空白だけで終える。
+// 先頭の Bearer・Basic（同一行）は値に含める。`include_quoted` が偽なら、引用符・バッククォートで
+// 始まる値は代入の規則に任せる。真なら補助として、代入の規則が取りこぼした値（閉じない引用など）も伏せる。
+fn redact_query_values(s: &str, include_quoted: bool, count: &mut usize) -> String {
+    let re = if !include_quoted {
+        re!(r#"(?i)([?&](?:[a-z0-9]+[_-])*(?:api[_-]?key|api[_-]?token|access[_-]?key|access[_-]?token|refresh[_-]?token|authorization|auth[_-]?token|client[_-]?secret|secret|password|private[_-]?key|token)=)((?:(?:Bearer|Basic)[ \t]+)?[^&\s"'`][^&\s]*)"#)
+    } else {
+        re!(r#"(?i)([?&](?:[a-z0-9]+[_-])*(?:api[_-]?key|api[_-]?token|access[_-]?key|access[_-]?token|refresh[_-]?token|authorization|auth[_-]?token|client[_-]?secret|secret|password|private[_-]?key|token)=)((?:(?:Bearer|Basic)[ \t]+)?[^&\s]+)"#)
+    };
+    re.replace_all(s, |c: &regex::Captures| {
+        if is_redacted_value(&c[2]) {
+            return c[0].to_string();
+        }
+        *count += 1;
+        format!("{}[REDACTED]", &c[1])
+    })
+    .into_owned()
+}
+
 pub fn sanitize_text(value: &str, secrets: &[&str], count: &mut usize) -> String {
     let mut s = re!(r"(?is)<private>.*?</private>")
-        .replace_all(value, "[REDACTED]")
+        .replace_all(value, |_: &regex::Captures| {
+            *count += 1;
+            "[REDACTED]"
+        })
         .into_owned();
     s = strip_tag(&s, "system-reminder");
     s=re!(r"(?is)<(?:remnifold|kagayoi-memory|supermemory)-context>.*?</(?:remnifold|kagayoi-memory|supermemory)-context>").replace_all(&s,"").into_owned();
@@ -314,8 +345,9 @@ pub fn sanitize_text(value: &str, secrets: &[&str], count: &mut usize) -> String
     }
     static ASSIGNMENTS: LazyLock<[fancy_regex::Regex; 3]> = LazyLock::new(|| {
         let name = r"(?:[a-z0-9]+[_-])*(?:api[_-]?key|api[_-]?token|access[_-]?key|access[_-]?token|refresh[_-]?token|authorization|auth[_-]?token|client[_-]?secret|secret|password|private[_-]?key|token)";
-        let quoted = r#"(?:"((?:\\[\s\S]|[^"\\])*)"|'((?:\\[\s\S]|''|[^'\\])*)'|(\[REDACTED\]|[^\s,"'`}\]\)]+))"#;
-        let shell = r#"(?:"((?:\\[\s\S]|\x60[\s\S]|[^"\\\x60])*)"|'((?:\\[\s\S]|''|[^'\\])*)'|(\[REDACTED\]|[^\s,"'`}\]\)]+))"#;
+        // 非引用の値は、先頭の認証方式（Bearer・Basic）を含めて 1 つの値として伏せる。
+        let quoted = r#"(?:"((?:\\[\s\S]|[^"\\])*)"|'((?:\\[\s\S]|''|[^'\\])*)'|((?:(?:Bearer|Basic)[ \t]+)?(?:\[REDACTED\]|[^\s,"'`}\]\)]+)))"#;
+        let shell = r#"(?:"((?:\\[\s\S]|\x60[\s\S]|[^"\\\x60])*)"|'((?:\\[\s\S]|''|[^'\\])*)'|((?:(?:Bearer|Basic)[ \t]+)?(?:\[REDACTED\]|[^\s,"'`}\]\)]+)))"#;
         [
             (format!(r#"(?<![A-Za-z0-9_-])(["'])({name})\1"#), quoted),
             (
@@ -328,6 +360,9 @@ pub fn sanitize_text(value: &str, secrets: &[&str], count: &mut usize) -> String
             fancy_regex::Regex::new(&format!("(?i){prefix}(\\s*[:=]\\s*){val}")).unwrap()
         })
     });
+    // URL のクエリは代入より先に処理し、秘密値だけを伏せて後続のパラメーターを残す。
+    // 値が引用符で始まるものは、引用を扱う代入の規則に任せる（取りこぼしは下の補助の規則が伏せる）。
+    s = redact_query_values(&s, false, count);
     for pattern in ASSIGNMENTS.iter() {
         s = pattern
             .replace_all(&s, |c: &fancy_regex::Captures<str>| {
@@ -339,7 +374,7 @@ pub fn sanitize_text(value: &str, secrets: &[&str], count: &mut usize) -> String
                     ""
                 };
                 let value = c.get(4).or(c.get(5)).or(c.get(6)).unwrap().as_str();
-                if value == "[REDACTED]" {
+                if is_redacted_value(value) {
                     return c.get(0).unwrap().as_str().to_string();
                 }
                 *count += 1;
@@ -347,7 +382,8 @@ pub fn sanitize_text(value: &str, secrets: &[&str], count: &mut usize) -> String
             })
             .into_owned();
     }
-    s=re!(r"(?i)([?&](?:api[_-]?key|api[_-]?token|access[_-]?token|refresh[_-]?token|authorization|auth[_-]?token|client[_-]?secret|secret|password|token)=)[^&#\s]+").replace_all(&s,|c:&regex::Captures|{*count+=1;format!("{}[REDACTED]",&c[1])}).into_owned();
+    // 補助: 閉じない引用やバッククォートで始まる値など、代入の規則に当たらなかったクエリ値を伏せる。
+    s = redact_query_values(&s, true, count);
     s=re!(r"\b(?:sk-(?:proj-)?[A-Za-z0-9_-]{16,}|sm_[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_-]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{20,})\b").replace_all(&s,|_:&regex::Captures|{*count+=1;"[REDACTED]"}).into_owned();
     s.trim().to_string()
 }
@@ -1762,8 +1798,16 @@ mod tests {
         }
 
         #[test]
-        fn private_blocks_are_replaced_without_counting() {
-            assert_eq!(clean("a <private>x\ny</private> b"), ("a [REDACTED] b".to_owned(), 0));
+        fn private_blocks_are_replaced_and_counted() {
+            assert_eq!(clean("a <private>x\ny</private> b"), ("a [REDACTED] b".to_owned(), 1));
+        }
+
+        #[test]
+        fn each_private_block_is_counted() {
+            assert_eq!(
+                clean("<private>a</private> and <PRIVATE>b</PRIVATE>"),
+                ("[REDACTED] and [REDACTED]".to_owned(), 2)
+            );
         }
 
         #[test]
@@ -1806,12 +1850,40 @@ mod tests {
             assert_eq!(clean("see Bearer abcdefghijklmnop"), ("see Bearer [REDACTED]".to_owned(), 1));
         }
 
-        // 代入の規則が先頭の語（Bearer）だけを伏せ、Bearer の規則が残りを伏せる。漏れはなく、2回数える。
         #[test]
         fn a_bearer_token_in_an_authorization_assignment() {
             assert_eq!(
                 clean("Authorization: Bearer abcdefghijklmnop"),
-                ("Authorization: [REDACTED] [REDACTED]".to_owned(), 2)
+                ("Authorization: Bearer [REDACTED]".to_owned(), 1)
+            );
+        }
+
+        #[test]
+        fn a_quoted_authorization_bearer_value_is_counted_once() {
+            assert_eq!(
+                clean(r#"{"authorization":"Bearer abcdefghijklmnop"}"#),
+                (r#"{"authorization":"Bearer [REDACTED]"}"#.to_owned(), 1)
+            );
+        }
+
+        // 12 文字未満の Bearer 値は Bearer の規則に当たらないため、代入の規則が方式ごと伏せる（漏れない）。
+        #[test]
+        fn a_short_bearer_token_in_an_authorization_assignment_does_not_leak() {
+            let (out, count) = clean("Authorization: Bearer shorttok");
+            assert_eq!((out.as_str(), count), ("Authorization: [REDACTED]", 1));
+        }
+
+        #[test]
+        fn a_basic_credential_in_an_authorization_assignment_does_not_leak() {
+            let (out, count) = clean("authorization: Basic dXNlcjpwYXNz");
+            assert_eq!((out.as_str(), count), ("authorization: [REDACTED]", 1));
+        }
+
+        #[test]
+        fn a_scheme_word_does_not_swallow_the_next_line() {
+            assert_eq!(
+                clean("token: basic\nnext line"),
+                ("token: [REDACTED]\nnext line".to_owned(), 1)
             );
         }
 
@@ -1852,16 +1924,77 @@ mod tests {
 
         #[test]
         fn a_query_parameter() {
-            assert_eq!(clean("https://x/?api_key=abc#top"), ("https://x/?api_key=[REDACTED]".to_owned(), 2));
+            assert_eq!(clean("https://x/?api_key=abc#top"), ("https://x/?api_key=[REDACTED]".to_owned(), 1));
         }
 
-        // 代入の規則の値が `&` を越えて続くため、後ろのパラメーターも伏せられる（過剰に伏せる向きで、漏れはない）。
+        // server/tests/memory-redaction.test.mjs の sharedCases と同じ表（入力・出力・件数）。
         #[test]
-        fn a_query_parameter_also_hides_the_following_parameters() {
+        fn the_shared_redaction_table_matches_the_server() {
+            let cases: [(&str, &str, usize); 21] = [
+                ("https://x/?api_key=abc&y=1", "https://x/?api_key=[REDACTED]&y=1", 1),
+                ("https://x/?api_key=abc#top", "https://x/?api_key=[REDACTED]", 1),
+                ("curl -d 'user=u&password=pa#ss'", "curl -d 'user=u&password=[REDACTED]", 1),
+                ("https://x/?token='secretvalue", "https://x/?token=[REDACTED]", 1),
+                ("https://x/?token=\"secretvalue", "https://x/?token=[REDACTED]", 1),
+                ("https://x/?token=`secretvalue", "https://x/?token=[REDACTED]", 1),
+                ("https://x/?token='sec ret'&y=1", "https://x/?token='[REDACTED]'&y=1", 1),
+                ("https://x/?authorization=Bearer abcdefghijklmnop&y=1", "https://x/?authorization=Bearer [REDACTED]&y=1", 1),
+                ("https://x/?token=\"[REDACTED]\"&y=1", "https://x/?token=\"[REDACTED]\"&y=1", 0),
+                ("https://x/?token='[REDACTED]'&y=1", "https://x/?token='[REDACTED]'&y=1", 0),
+                ("https://x/?a=1&token=t1&password=p2&b=2", "https://x/?a=1&token=[REDACTED]&password=[REDACTED]&b=2", 2),
+                ("https://x/?x_api_key=abc&y=1", "https://x/?x_api_key=[REDACTED]&y=1", 1),
+                ("https://x/?token=\"ab cd\"&y=1", "https://x/?token=\"[REDACTED]\"&y=1", 1),
+                ("password=ab&cd x", "password=[REDACTED] x", 1),
+                ("Authorization: Bearer abcdefghijklmnop", "Authorization: Bearer [REDACTED]", 1),
+                ("{\"authorization\":\"Bearer abcdefghijklmnop\"}", "{\"authorization\":\"Bearer [REDACTED]\"}", 1),
+                ("Authorization: Bearer shorttok", "Authorization: [REDACTED]", 1),
+                ("authorization: Basic dXNlcjpwYXNz", "authorization: [REDACTED]", 1),
+                ("token: basic\nnext line", "token: [REDACTED]\nnext line", 1),
+                ("token=[REDACTED]", "token=[REDACTED]", 0),
+                ("https://x/?token=[REDACTED]&y=1", "https://x/?token=[REDACTED]&y=1", 0),
+            ];
+            for (input, text, count) in cases {
+                assert_eq!(clean(input), (text.to_owned(), count), "{input}");
+            }
+        }
+
+        #[test]
+        fn a_query_parameter_keeps_the_following_parameters() {
             assert_eq!(
                 clean("https://x/?api_key=abc&y=1"),
-                ("https://x/?api_key=[REDACTED]".to_owned(), 2)
+                ("https://x/?api_key=[REDACTED]&y=1".to_owned(), 1)
             );
+        }
+
+        #[test]
+        fn each_secret_query_parameter_is_hidden_and_counted() {
+            assert_eq!(
+                clean("https://x/?a=1&token=t1&password=p2&b=2"),
+                ("https://x/?a=1&token=[REDACTED]&password=[REDACTED]&b=2".to_owned(), 2)
+            );
+        }
+
+        #[test]
+        fn a_prefixed_query_parameter_name_is_hidden() {
+            assert_eq!(
+                clean("https://x/?x_api_key=abc&y=1"),
+                ("https://x/?x_api_key=[REDACTED]&y=1".to_owned(), 1)
+            );
+        }
+
+        // 引用符で始まる値は代入の規則が閉じ引用符まで伏せる（空白を含む秘密も漏れない）。
+        #[test]
+        fn a_quoted_query_value_with_a_space_does_not_leak() {
+            assert_eq!(
+                clean(r#"https://x/?token="ab cd"&y=1"#),
+                (r#"https://x/?token="[REDACTED]"&y=1"#.to_owned(), 1)
+            );
+        }
+
+        // 代入の形（`?`・`&` が前に無い）は従来どおり、空白まで伏せる（漏れない側）。
+        #[test]
+        fn a_bare_assignment_with_ampersand_hides_the_whole_value() {
+            assert_eq!(clean("password=ab&cd x"), ("password=[REDACTED] x".to_owned(), 1));
         }
 
         #[test]

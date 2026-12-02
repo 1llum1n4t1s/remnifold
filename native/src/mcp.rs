@@ -496,10 +496,11 @@ fn safe_error(error: &anyhow::Error) -> String {
             "projectId",
             "topic",
             "sessionId",
+            "sourceCursor",
         ]
         .iter()
         .any(|key| {
-            [64, 80, 160, 1000, 200000].iter().any(|limit| {
+            [64, 80, 160, 1000, 2048, 200000].iter().any(|limit| {
                 message == format!("{key} must be a nonempty string of at most {limit} characters.")
             })
         })
@@ -552,6 +553,21 @@ mod tests {
                 "query must be a nonempty string of at most secret-value characters."
             ))
             .contains("secret-value")
+        );
+    }
+
+    #[test]
+    fn an_overlong_source_cursor_reports_its_reason() {
+        let error = validate_string(
+            &json!({"sourceCursor":"x".repeat(2049)}),
+            "sourceCursor",
+            2048,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            safe_error(&error),
+            "sourceCursor must be a nonempty string of at most 2048 characters."
         );
     }
 
