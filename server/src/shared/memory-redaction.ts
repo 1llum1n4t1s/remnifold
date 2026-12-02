@@ -5,8 +5,10 @@ const secretName = /(?:[a-z0-9]+[_-])*(?:api[_-]?key|api[_-]?token|access[_-]?ke
 // 引用符なしの値の `&` は秘密値の一部として伏せる。クエリ文字列は代入より前に専用の規則で処理する。
 // 先頭の Bearer/Basic（同一行）は認証方式の語として値に含める。伏せ済みの `Bearer [REDACTED]` はそのまま残す。
 const bareValue = /((?:(?:Bearer|Basic)[ \t]+)?(?:\[REDACTED\]|[^\s,"'`}\]\)]+))/.source;
-const quotedValue = String.raw`(?:"((?:\\[\s\S]|[^"\\])*)"|'((?:\\[\s\S]|''|[^'\\])*)'|${bareValue})`;
-const shellValue = String.raw`(?:"((?:\\[\s\S]|\x60[\s\S]|[^"\\\x60])*)"|'((?:\\[\s\S]|''|[^'\\])*)'|${bareValue})`;
+// 引用符で始まり閉じない値は、行末まで（改行の手前まで）を 1 つの値として伏せる（最後の選択肢）。
+const unclosedValue = String.raw`(["'\x60][^\n]+)`;
+const quotedValue = String.raw`(?:"((?:\\[\s\S]|[^"\\])*)"|'((?:\\[\s\S]|''|[^'\\])*)'|${bareValue}|${unclosedValue})`;
+const shellValue = String.raw`(?:"((?:\\[\s\S]|\x60[\s\S]|[^"\\\x60])*)"|'((?:\\[\s\S]|''|[^'\\])*)'|${bareValue}|${unclosedValue})`;
 // backtick escapeは明示されたPowerShell環境変数だけ。JSONや通常記述では通常文字。
 const assignmentPatterns = [
   [String.raw`(?<![\w-])(["'])(${secretName})\1`, quotedValue],
@@ -70,9 +72,9 @@ export function sanitizeText(value: unknown, knownSecrets: Iterable<string>, cou
   text = redactQueryValues(text, queryPattern, counter);
   for (const pattern of assignmentPatterns) text = text.replace(
     pattern,
-    (match, nameQuote, name, separator, doubleQuoted, singleQuoted, unquoted) => {
+    (match, nameQuote, name, separator, doubleQuoted, singleQuoted, unquoted, unclosed) => {
       const valueQuote = doubleQuoted !== undefined ? '"' : singleQuoted !== undefined ? "'" : "";
-      const value = doubleQuoted ?? singleQuoted ?? unquoted;
+      const value = doubleQuoted ?? singleQuoted ?? unquoted ?? unclosed;
       if (isRedactedValue(value)) return match;
       counter.count += 1;
       return `${nameQuote}${name}${nameQuote}${separator}${valueQuote}${REDACTED}${valueQuote}`;

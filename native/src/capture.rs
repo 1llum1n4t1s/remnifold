@@ -346,8 +346,9 @@ pub fn sanitize_text(value: &str, secrets: &[&str], count: &mut usize) -> String
     static ASSIGNMENTS: LazyLock<[fancy_regex::Regex; 3]> = LazyLock::new(|| {
         let name = r"(?:[a-z0-9]+[_-])*(?:api[_-]?key|api[_-]?token|access[_-]?key|access[_-]?token|refresh[_-]?token|authorization|auth[_-]?token|client[_-]?secret|secret|password|private[_-]?key|token)";
         // 非引用の値は、先頭の認証方式（Bearer・Basic）を含めて 1 つの値として伏せる。
-        let quoted = r#"(?:"((?:\\[\s\S]|[^"\\])*)"|'((?:\\[\s\S]|''|[^'\\])*)'|((?:(?:Bearer|Basic)[ \t]+)?(?:\[REDACTED\]|[^\s,"'`}\]\)]+)))"#;
-        let shell = r#"(?:"((?:\\[\s\S]|\x60[\s\S]|[^"\\\x60])*)"|'((?:\\[\s\S]|''|[^'\\])*)'|((?:(?:Bearer|Basic)[ \t]+)?(?:\[REDACTED\]|[^\s,"'`}\]\)]+)))"#;
+        // 引用符で始まり閉じない値は、行末まで（改行の手前まで）を 1 つの値として伏せる（最後の選択肢）。
+        let quoted = r#"(?:"((?:\\[\s\S]|[^"\\])*)"|'((?:\\[\s\S]|''|[^'\\])*)'|((?:(?:Bearer|Basic)[ \t]+)?(?:\[REDACTED\]|[^\s,"'`}\]\)]+))|(["'`][^\n]+))"#;
+        let shell = r#"(?:"((?:\\[\s\S]|\x60[\s\S]|[^"\\\x60])*)"|'((?:\\[\s\S]|''|[^'\\])*)'|((?:(?:Bearer|Basic)[ \t]+)?(?:\[REDACTED\]|[^\s,"'`}\]\)]+))|(["'`][^\n]+))"#;
         [
             (format!(r#"(?<![A-Za-z0-9_-])(["'])({name})\1"#), quoted),
             (
@@ -373,7 +374,7 @@ pub fn sanitize_text(value: &str, secrets: &[&str], count: &mut usize) -> String
                 } else {
                     ""
                 };
-                let value = c.get(4).or(c.get(5)).or(c.get(6)).unwrap().as_str();
+                let value = c.get(4).or(c.get(5)).or(c.get(6)).or(c.get(7)).unwrap().as_str();
                 if is_redacted_value(value) {
                     return c.get(0).unwrap().as_str().to_string();
                 }
@@ -1930,7 +1931,7 @@ mod tests {
         // server/tests/memory-redaction.test.mjs の sharedCases と同じ表（入力・出力・件数）。
         #[test]
         fn the_shared_redaction_table_matches_the_server() {
-            let cases: [(&str, &str, usize); 21] = [
+            let cases: [(&str, &str, usize); 27] = [
                 ("https://x/?api_key=abc&y=1", "https://x/?api_key=[REDACTED]&y=1", 1),
                 ("https://x/?api_key=abc#top", "https://x/?api_key=[REDACTED]", 1),
                 ("curl -d 'user=u&password=pa#ss'", "curl -d 'user=u&password=[REDACTED]", 1),
@@ -1952,6 +1953,12 @@ mod tests {
                 ("token: basic\nnext line", "token: [REDACTED]\nnext line", 1),
                 ("token=[REDACTED]", "token=[REDACTED]", 0),
                 ("https://x/?token=[REDACTED]&y=1", "https://x/?token=[REDACTED]&y=1", 0),
+                ("https://x/?token='secret value", "https://x/?token=[REDACTED]", 1),
+                ("https://x/?token='secret value&y=1", "https://x/?token=[REDACTED]", 1),
+                ("password=\"secret value", "password=[REDACTED]", 1),
+                ("token=`secret value", "token=[REDACTED]", 1),
+                ("Authorization: \"Bearer abc def", "Authorization: [REDACTED]", 1),
+                ("password=\"secret value\nnext line", "password=[REDACTED]\nnext line", 1),
             ];
             for (input, text, count) in cases {
                 assert_eq!(clean(input), (text.to_owned(), count), "{input}");
@@ -1992,6 +1999,16 @@ mod tests {
         }
 
         // 代入の形（`?`・`&` が前に無い）は従来どおり、空白まで伏せる（漏れない側）。
+        // 閉じない引用符の値は、空白の後ろも含めて行末まで伏せる。
+        #[test]
+        fn an_unclosed_quoted_value_with_a_space_does_not_leak() {
+            for input in ["?token='secret value", "password=\"secret value", "token=`secret value", "Authorization: \"Bearer abc def"] {
+                let (text, count) = clean(input);
+                assert!(!["secret", "value", "abc", "def"].iter().any(|w| text.contains(w)), "{input}");
+                assert_eq!(count, 1, "{input}");
+            }
+        }
+
         #[test]
         fn a_bare_assignment_with_ampersand_hides_the_whole_value() {
             assert_eq!(clean("password=ab&cd x"), ("password=[REDACTED] x".to_owned(), 1));

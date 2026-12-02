@@ -132,6 +132,12 @@ const sharedCases = [
   ["token: basic\nnext line", "token: [REDACTED]\nnext line", 1],
   ["token=[REDACTED]", "token=[REDACTED]", 0],
   ["https://x/?token=[REDACTED]&y=1", "https://x/?token=[REDACTED]&y=1", 0],
+  ["https://x/?token='secret value", "https://x/?token=[REDACTED]", 1],
+  ["https://x/?token='secret value&y=1", "https://x/?token=[REDACTED]", 1],
+  ['password="secret value', "password=[REDACTED]", 1],
+  ["token=`secret value", "token=[REDACTED]", 1],
+  ['Authorization: "Bearer abc def', "Authorization: [REDACTED]", 1],
+  ['password="secret value\nnext line', "password=[REDACTED]\nnext line", 1],
 ];
 for (const [input, text, count] of sharedCases) {
   test(`sanitizeText: shared case ${JSON.stringify(input)}`, () => {
@@ -159,6 +165,12 @@ test("sanitizeText: a query parameter value does not end at a fragment", () => {
 test("sanitizeText: an unclosed quoted query secret does not leak", () => {
   for (const input of ["?token='secretvalue", '?token="secretvalue', "?token=`secretvalue", "curl -d 'u=1&password=pa#ss'"]) {
     assert.equal(/secretvalue|#ss/.test(redact(input).text), false, input);
+  }
+});
+
+test("sanitizeText: an unclosed quoted secret with a space leaks no later word", () => {
+  for (const input of ["?token='secret value", 'password="secret value', "token=`secret value", 'Authorization: "Bearer abc def']) {
+    assert.equal(/secret|value|abc|def/.test(redact(input).text), false, input);
   }
 });
 
