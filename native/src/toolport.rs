@@ -407,6 +407,7 @@ fn managed_command(client: ClientId, env: &Env) -> Option<String> {
 }
 
 /// クライアント設定のゲートウェイ候補（env は呼び出し側が読む registry の場所の解決にだけ使う）
+#[derive(Debug, PartialEq)]
 struct Candidate {
     command: String,
     args: Vec<String>,
@@ -513,6 +514,7 @@ enum Val {
     Other,
 }
 
+#[derive(Debug, PartialEq)]
 enum Section {
     Root,
     Other,
@@ -520,7 +522,7 @@ enum Section {
     ServerEnv(String),
 }
 
-#[derive(Default)]
+#[derive(Default, Debug, PartialEq)]
 struct RawServer {
     command: Option<String>,
     args: Option<Val>,
@@ -1218,6 +1220,7 @@ mod tests {
     const GATEWAY: &str = r"C:\tp\toolport-gateway.exe";
     const REGISTRY: &str = r"C:\data\registry.json";
     const DEFAULT_REGISTRY: &str = r"C:\Users\u\AppData\Roaming\Toolport\registry.json";
+    const CONDUIT_REGISTRY_FILE: &str = r"C:\Users\u\AppData\Roaming\Conduit\registry.json";
     const PRODUCT_EXE: &str = r"C:\app\current\edictora.exe";
     const LINUX_HOME: &str = "/home/u";
     const MAC_HOME: &str = "/Users/u";
@@ -1231,6 +1234,35 @@ mod tests {
         binary_stem: "edictora",
         mode_arg: "mcp",
     };
+
+    // 失敗の理由（呼び出し側のログに出る文言。秘密値は含まない）
+    const NO_HOME: &str = "ホームフォルダーを決められません";
+    const CLAUDE_BROKEN: &str = "Claude Code の設定の JSON が壊れています";
+    const SERVERS_NOT_OBJECT: &str = "mcpServers がオブジェクトではありません";
+    const TYPE_NOT_STRING: &str = "ゲートウェイ項目の type が文字列ではありません";
+    const ARGS_NOT_STRINGS: &str = "ゲートウェイ項目の args が文字列の配列ではありません";
+    const ENV_NOT_STRINGS: &str = "ゲートウェイ項目の env が文字列の組ではありません";
+    const CODEX_NOT_UTF8: &str = "Codex の設定が UTF-8 ではありません";
+    const GATEWAY_HAS_ARGS: &str = "ゲートウェイに引数が指定されています";
+    const ENV_MISMATCH: &str = "複数のゲートウェイ項目で env が食い違っています";
+    const CONDUIT_VARS_FOUND: &str = "Toolport ではなく Conduit の環境変数があります";
+    const RELATIVE_LOCATION: &str = "ゲートウェイの env の Toolport の場所が相対パスです";
+    const NO_DEFAULT_LOCATION: &str = "Toolport の registry の既定の場所を決められません";
+    const CONDUIT_ONLY: &str = "Toolport の registry が無く、Conduit の registry だけがあります";
+    const NO_REGISTRY: &str = "Toolport の registry が見つかりません";
+    const REGISTRY_UNREADABLE: &str = "registry を読めません（permission denied）";
+    const REGISTRY_BROKEN: &str = "registry の JSON が壊れています";
+    const BAD_VERSION: &str = "registry の version が整数の 3 ではありません";
+    const BAD_SERVERS: &str = "registry の servers が配列ではありません";
+    const BAD_PROFILES: &str = "registry の profiles が配列ではありません";
+    const SCOPES_NOT_OBJECT: &str = "clientScopes がオブジェクトではありません";
+    const SCOPED: &str = "クライアントに範囲（clientScopes）が設定されています";
+    const ACTIVE_NOT_STRING: &str = "activeProfileId が文字列ではありません";
+    const FOLDERS_NOT_ARRAY: &str = "folderProfiles が配列ではありません";
+    const FOLDER_WITHOUT_PROFILE: &str = "folderProfiles の profile を読めません";
+    const NO_PROFILE: &str = "使われるプロファイルを決められません";
+    const PROFILE_NOT_FOUND: &str = "使われるプロファイルを registry で引けません";
+    const BAD_ENABLED_IDS: &str = "プロファイルの enabledServerIds を読めません";
 
     fn key(path: &str) -> String {
         path.replace('/', "\\").to_lowercase()
@@ -1309,6 +1341,13 @@ mod tests {
                 "args": ["mcp"], "enabled": true, "env": {"SECRET": "hunter2"}
             }]
         })
+    }
+
+    /// 標準の registry を `edit` で書き換えた値
+    fn edited(edit: impl FnOnce(&mut Value)) -> Value {
+        let mut value = registry();
+        edit(&mut value);
+        value
     }
 
     fn gateway_entry() -> Value {
@@ -1493,749 +1532,6 @@ mod tests {
         }
     }
 
-    fn is_unknown(detection: &Detection) -> bool {
-        matches!(detection, Detection::Unknown(_))
-    }
-
-    #[test]
-    fn 標準の状態ではservedになる() {
-        assert_eq!(World::new().detect(), served());
-    }
-
-    #[test]
-    fn r1_対応外のosは何も読まずunknown() {
-        let env = Env {
-            os: Os::Other,
-            home: Some(HOME.to_string()),
-            appdata: None,
-            vars: BTreeMap::new(),
-            files: Box::new(PanicFiles),
-        };
-        for client in [ClientId::ClaudeCode, ClientId::Codex] {
-            assert_eq!(
-                detect(&PRODUCT, client, &env, PRODUCT_EXE),
-                Detection::Unknown("unsupported-os".to_string())
-            );
-        }
-        assert_eq!(product_server_ids(&PRODUCT, &env), Vec::<String>::new());
-    }
-
-    #[test]
-    fn r1_macosとlinuxでも判定する() {
-        for os in [Os::MacOs, Os::Linux] {
-            assert_eq!(World::unix(os).detect(), unix_served(), "{os:?}");
-        }
-    }
-
-    #[test]
-    fn r2_unixのホームはhomeの絶対パスだけ() {
-        for os in [Os::MacOs, Os::Linux] {
-            let mut w = World::unix(os);
-            w.home = None;
-            assert!(is_unknown(&w.detect()), "{os:?} none");
-            w.home = Some("relative".to_string());
-            assert!(is_unknown(&w.detect()), "{os:?} relative");
-            // Windows 形式のパスは Unix では絶対パスではない
-            w.home = Some(HOME.to_string());
-            assert!(is_unknown(&w.detect()), "{os:?} windows path");
-        }
-    }
-
-    #[test]
-    fn r4_unixのclaude_jsonの場所() {
-        for os in [Os::MacOs, Os::Linux] {
-            let mut w = World::unix(os);
-            let home = w.home.clone().expect("home");
-            let entry = json!({"mcpServers": {"toolport": {
-                "command": UNIX_GATEWAY, "env": {"TOOLPORT_REGISTRY": UNIX_REGISTRY}
-            }}});
-            w.remove(&format!("{home}/.claude.json"));
-            assert_eq!(w.detect(), Detection::NotConnected, "{os:?} 無い");
-            w.put_json("/cfg/.claude.json", &entry);
-            w.var("CLAUDE_CONFIG_DIR", "/cfg/");
-            assert_eq!(w.detect(), unix_served(), "{os:?} CLAUDE_CONFIG_DIR");
-            w.var("CLAUDE_CONFIG_DIR", "cfg");
-            assert_eq!(w.detect(), Detection::NotConnected, "{os:?} 相対");
-            // 大文字小文字は区別する
-            w.var("CLAUDE_CONFIG_DIR", "/CFG");
-            assert_eq!(w.detect(), Detection::NotConnected, "{os:?} case");
-        }
-    }
-
-    #[test]
-    fn r5_unixのcodexのconfig_tomlの場所() {
-        let toml = format!(
-            "[mcp_servers.toolport]\ncommand = '{UNIX_GATEWAY}'\nargs = []\n[mcp_servers.toolport.env]\nTOOLPORT_REGISTRY = '{UNIX_REGISTRY}'\n"
-        );
-        for os in [Os::MacOs, Os::Linux] {
-            let mut w = World::unix(os);
-            let home = w.home.clone().expect("home");
-            assert_eq!(w.detect_codex(), Detection::NotConnected, "{os:?} 無い");
-            w.put(&format!("{home}/.codex/config.toml"), &toml);
-            assert_eq!(w.detect_codex(), unix_served(), "{os:?} HOME");
-            w.put("/codex/config.toml", &toml);
-            w.remove(&format!("{home}/.codex/config.toml"));
-            w.var("CODEX_HOME", "/codex");
-            assert_eq!(w.detect_codex(), unix_served(), "{os:?} CODEX_HOME");
-            w.var("CODEX_HOME", "codex");
-            assert_eq!(w.detect_codex(), Detection::NotConnected, "{os:?} 相対");
-        }
-    }
-
-    #[test]
-    fn r6_unixのゲートウェイ候補は名前と実在で決める() {
-        let mac_helper = "/Applications/Toolport.app/Contents/Helpers/ToolportGateway.app/Contents/MacOS/toolport-gateway";
-        let cases = [
-            (Os::Linux, "/opt/tp/toolport-gateway"),
-            (Os::Linux, "/opt/tp/bin/toolport-gateway-1.2.3"),
-            (Os::MacOs, "/opt/tp/toolport-gateway"),
-            (Os::MacOs, mac_helper),
-        ];
-        for (os, gateway) in cases {
-            let mut w = World::unix(os);
-            w.put(gateway, "");
-            w.gateway_unix(gateway);
-            assert_eq!(w.detect(), unix_served(), "{os:?} {gateway}");
-            // 実行ファイルが無い・相対パスは有効な候補ではない
-            w.remove(gateway);
-            assert_eq!(w.detect(), Detection::NotConnected, "{os:?} 実在しない");
-        }
-        let mut w = World::unix(Os::Linux);
-        w.gateway_unix("toolport-gateway");
-        assert_eq!(w.detect(), Detection::NotConnected);
-        // Unix では実在の照合が大文字小文字を区別する
-        w.gateway_unix("/opt/tp/Toolport-Gateway");
-        assert_eq!(w.detect(), Detection::NotConnected);
-    }
-
-    #[test]
-    fn r6_unixのclientmanagedentriesの正規化は大小を区別する() {
-        let mut w = World::unix(Os::Linux);
-        let home = w.home.clone().expect("home");
-        w.put("/opt/Tools/My Gate", "");
-        w.put_json(
-            &format!("{home}/.claude.json"),
-            &json!({"mcpServers": {"x": {"command": "/opt/Tools/My Gate", "env": {"TOOLPORT_REGISTRY": UNIX_REGISTRY}}}}),
-        );
-        w.var("TOOLPORT_REGISTRY", UNIX_REGISTRY);
-        w.registry_unix(|r| {
-            r["clientManagedEntries"] =
-                json!({"claude-code": {"command": r#" "/opt/Tools/My Gate" "#}})
-        });
-        assert_eq!(w.detect(), unix_served());
-        w.registry_unix(|r| {
-            r["clientManagedEntries"] = json!({"claude-code": {"command": "/opt/tools/my gate"}})
-        });
-        assert_eq!(w.detect(), Detection::NotConnected);
-    }
-
-    #[test]
-    fn r7_linuxの既定のregistryはxdg_config_home_無ければ_config() {
-        let xdg_registry = "/xdg/Toolport/registry.json";
-        let mut w = World::unix(Os::Linux);
-        w.unix_default_registry(LINUX_DEFAULT_REGISTRY);
-        assert_eq!(w.detect(), unix_served());
-        // 絶対パスの XDG_CONFIG_HOME が優先。置いていなければ見つからない
-        w.var("XDG_CONFIG_HOME", "/xdg");
-        assert!(is_unknown(&w.detect()));
-        let mut value = registry();
-        value["servers"][0]["command"] = json!(UNIX_PRODUCT_EXE);
-        w.put_json(xdg_registry, &value);
-        assert_eq!(w.detect(), unix_served());
-        // 相対パスと空文字は無視して ~/.config
-        for ignored in ["xdg", ""] {
-            w.var("XDG_CONFIG_HOME", ignored);
-            assert_eq!(w.detect(), unix_served(), "{ignored:?}");
-        }
-        assert_eq!(
-            product_server_ids(&PRODUCT, &w.env()),
-            vec!["s1".to_string()]
-        );
-        // ホームを決められなければ既定の場所も決められない
-        w.var("XDG_CONFIG_HOME", "");
-        w.home = None;
-        assert!(product_server_ids(&PRODUCT, &w.env()).is_empty());
-    }
-
-    #[test]
-    fn r7_macosの既定のregistryはapplication_support() {
-        let mut w = World::unix(Os::MacOs);
-        w.unix_default_registry(MAC_DEFAULT_REGISTRY);
-        assert_eq!(w.detect(), unix_served());
-        assert_eq!(
-            product_server_ids(&PRODUCT, &w.env()),
-            vec!["s1".to_string()]
-        );
-        // macOS は XDG_CONFIG_HOME を見ない
-        w.var("XDG_CONFIG_HOME", "/xdg");
-        assert_eq!(w.detect(), unix_served());
-        // Linux の既定の場所には読みに行かない
-        w.remove(MAC_DEFAULT_REGISTRY);
-        w.put_json(LINUX_DEFAULT_REGISTRY, &registry());
-        assert!(is_unknown(&w.detect()));
-    }
-
-    #[test]
-    fn r7_unixでconduitの登録だけがあればunknown() {
-        for (os, conduit) in [
-            (
-                Os::MacOs,
-                "/Users/u/Library/Application Support/Conduit/registry.json",
-            ),
-            (Os::Linux, "/home/u/.config/Conduit/registry.json"),
-        ] {
-            let mut w = World::unix(os);
-            let home = w.home.clone().expect("home");
-            w.put_json(
-                &format!("{home}/.claude.json"),
-                &json!({"mcpServers": {"toolport": {"command": UNIX_GATEWAY, "env": {}}}}),
-            );
-            w.remove(UNIX_REGISTRY);
-            w.put_json(conduit, &registry());
-            assert!(is_unknown(&w.detect()), "{os:?}");
-            assert!(product_server_ids(&PRODUCT, &w.env()).is_empty(), "{os:?}");
-            // どこにも無い
-            w.remove(conduit);
-            assert!(is_unknown(&w.detect()), "{os:?} 無い");
-        }
-    }
-
-    #[test]
-    fn r2_ホームを決められなければunknown() {
-        let mut w = World::new();
-        w.home = None;
-        assert!(is_unknown(&w.detect()));
-        w.home = Some("relative".to_string());
-        assert!(is_unknown(&w.detect()));
-    }
-
-    #[test]
-    fn r3_読めなければunknown_無ければnotconnected() {
-        let mut w = World::new();
-        w.unreadable.insert(key(CLAUDE_JSON));
-        assert!(is_unknown(&w.detect()));
-        w.unreadable.clear();
-        w.remove(CLAUDE_JSON);
-        assert_eq!(w.detect(), Detection::NotConnected);
-        // registry が読めない・無い（無いのは R7 の「どこにも無い」）
-        let mut w = World::new();
-        w.unreadable.insert(key(REGISTRY));
-        assert!(is_unknown(&w.detect()));
-        w.unreadable.clear();
-        w.remove(REGISTRY);
-        assert!(is_unknown(&w.detect()));
-    }
-
-    #[test]
-    fn r3_utf8のbomつきでも読める() {
-        let mut w = World::new();
-        let mut bytes = vec![0xEF, 0xBB, 0xBF];
-        bytes.extend_from_slice(registry().to_string().as_bytes());
-        w.files.insert(key(REGISTRY), bytes);
-        assert_eq!(w.detect(), served());
-    }
-
-    #[test]
-    fn r4_ゲートウェイ候補でない項目は形が壊れていても無視する() {
-        let mut w = World::new();
-        w.put_json(
-            CLAUDE_JSON,
-            &json!({"mcpServers": {
-                "a": {"command": "node", "args": 5, "env": "x", "type": 7},
-                "b": {"command": "node", "args": [1], "env": {"K": 1}},
-                "c": "not an object",
-                "d": {"type": "http", "url": "https://x"},
-                "toolport": gateway_entry()
-            }}),
-        );
-        assert_eq!(w.detect(), served());
-    }
-
-    #[test]
-    fn r4_ゲートウェイ候補の形が想定外ならunknown() {
-        let cases = [
-            json!({"type": 7, "command": GATEWAY}),
-            json!({"command": GATEWAY, "args": "x"}),
-            json!({"command": GATEWAY, "args": [1]}),
-            json!({"command": GATEWAY, "env": {"TOOLPORT_REGISTRY": 1}}),
-            json!({"command": GATEWAY, "env": []}),
-        ];
-        for entry in cases {
-            let mut w = World::new();
-            w.put_json(CLAUDE_JSON, &json!({"mcpServers": {"toolport": entry}}));
-            assert!(is_unknown(&w.detect()), "{entry}");
-        }
-        let mut w = World::new();
-        w.put_json(CLAUDE_JSON, &json!({"mcpServers": []}));
-        assert!(is_unknown(&w.detect()));
-        w.put(CLAUDE_JSON, "{ broken");
-        assert!(is_unknown(&w.detect()));
-    }
-
-    #[test]
-    fn r4_typeが無いかstdio以外の扱い() {
-        let mut w = World::new();
-        w.put_json(
-            CLAUDE_JSON,
-            &json!({"mcpServers": {"toolport": {"command": GATEWAY, "env": {"TOOLPORT_REGISTRY": REGISTRY}}}}),
-        );
-        assert_eq!(w.detect(), served());
-        w.gateway(|e| e["type"] = json!("http"));
-        assert_eq!(w.detect(), Detection::NotConnected);
-    }
-
-    #[test]
-    fn r4_claude_config_dirは絶対パスのときだけ使う() {
-        let mut w = World::new();
-        w.put_json(
-            r"D:\cfg\.claude.json",
-            &json!({"mcpServers": {"toolport": gateway_entry()}}),
-        );
-        w.remove(CLAUDE_JSON);
-        assert_eq!(w.detect(), Detection::NotConnected);
-        w.var("CLAUDE_CONFIG_DIR", r"D:\cfg");
-        assert_eq!(w.detect(), served());
-        w.var("CLAUDE_CONFIG_DIR", "cfg");
-        assert_eq!(w.detect(), Detection::NotConnected);
-    }
-
-    #[test]
-    fn r5_codexのgateway() {
-        let mut w = World::new();
-        w.codex(CODEX_GATEWAY);
-        assert_eq!(w.detect_codex(), served());
-        // CODEX_HOME（絶対パスのときだけ）
-        w.put(r"D:\ch\config.toml", CODEX_GATEWAY);
-        w.remove(CODEX_TOML);
-        assert_eq!(w.detect_codex(), Detection::NotConnected);
-        w.var("CODEX_HOME", r"D:\ch");
-        assert_eq!(w.detect_codex(), served());
-    }
-
-    #[test]
-    fn r5_基本文字列とbomと見出し内の空白と引用符つきの名前() {
-        let mut w = World::new();
-        w.codex(
-            "\u{feff}# c\n[ mcp_servers . \"my gate\" ] # x\ncommand = \"C:\\\\tp\\\\toolport-gateway.exe\" # y\nargs = [ ]\n[mcp_servers.\"my gate\".env]\nTOOLPORT_REGISTRY = \"C:\\\\data\\\\registry.json\"\n",
-        );
-        assert_eq!(w.detect_codex(), served());
-    }
-
-    #[test]
-    fn r5_対応外のmcp_servers系はunknown() {
-        let bad = [
-            // 別の見出し
-            "[mcp_servers]\n",
-            "[mcp_servers.toolport.tools.x]\napprove = true\n",
-            "[[mcp_servers.toolport]]\n",
-            // ドット付きキー・インラインテーブル
-            "[mcp_servers.toolport]\ncommand = 'C:\\tp\\toolport-gateway.exe'\nenv.A = \"b\"\n",
-            "[mcp_servers.toolport]\ncommand = 'C:\\tp\\toolport-gateway.exe'\nenv = { A = \"b\" }\n",
-            // 複数行の文字列・配列
-            "[mcp_servers.toolport]\ncommand = 'C:\\tp\\toolport-gateway.exe'\nnote = \"\"\"\nx\n\"\"\"\n",
-            "[mcp_servers.toolport]\ncommand = 'C:\\tp\\toolport-gateway.exe'\nargs = [\n]\n",
-            // ルートでの書き方
-            "mcp_servers.toolport.command = 'x'\n",
-            "mcp_servers = { }\n",
-        ];
-        for toml in bad {
-            let mut w = World::new();
-            w.codex(toml);
-            assert!(is_unknown(&w.detect_codex()), "{toml}");
-        }
-    }
-
-    #[test]
-    fn r5_節の外の複数行文字列は正しく読み飛ばす() {
-        let mut w = World::new();
-        w.codex(&format!(
-            "[profile]\nnote = \"\"\"\n[mcp_servers.evil.tools.x]\nmcp_servers.a = 1\n\"\"\"\nlit = '''\n[[mcp_servers.z]]\n'''\nlist = [\n  [\"a\"],\n  \"[mcp_servers.q]\",\n]\ninline = {{ a = \"\"\"x\"\"\" }}\n{CODEX_GATEWAY}"
-        ));
-        assert_eq!(w.detect_codex(), served());
-        // 閉じられない複数行文字列は壊れている
-        w.codex("[p]\nnote = \"\"\"\nx\n");
-        assert!(is_unknown(&w.detect_codex()));
-    }
-
-    #[test]
-    fn r5_urlのある項目とenabledがfalseの項目は候補にしない() {
-        let mut w = World::new();
-        w.codex(&format!(
-            "[mcp_servers.toolport]\ncommand = 'C:\\tp\\toolport-gateway.exe'\nurl = \"https://x\"\n{}",
-            "[mcp_servers.toolport.env]\nTOOLPORT_REGISTRY = 'C:\\data\\registry.json'\n"
-        ));
-        assert_eq!(w.detect_codex(), Detection::NotConnected);
-        w.codex(&format!("{CODEX_GATEWAY}\n").replace("args = []", "args = []\nenabled = false"));
-        assert_eq!(w.detect_codex(), Detection::NotConnected);
-        w.codex(&format!("{CODEX_GATEWAY}\n").replace("args = []", "args = []\nenabled = true"));
-        assert_eq!(w.detect_codex(), served());
-    }
-
-    #[test]
-    fn r5_ゲートウェイ候補のargsとenvの形() {
-        let mut w = World::new();
-        w.codex(&CODEX_GATEWAY.replace("args = []", "args = [\"x\"]"));
-        assert!(is_unknown(&w.detect_codex()));
-        w.codex(&CODEX_GATEWAY.replace("args = []", "args = 3"));
-        assert!(is_unknown(&w.detect_codex()));
-        w.codex(&format!("{CODEX_GATEWAY}N = 5\n"));
-        assert!(is_unknown(&w.detect_codex()));
-        // 候補でない項目の形は無視する
-        w.codex(&format!("{CODEX_GATEWAY}[mcp_servers.other]\ncommand = 'node'\nargs = 3\n[mcp_servers.other.env]\nN = 5\n"));
-        assert_eq!(w.detect_codex(), served());
-        // 壊れた TOML
-        w.codex("[mcp_servers.toolport\ncommand = 1\n");
-        assert!(is_unknown(&w.detect_codex()));
-        w.codex("what is this\n");
-        assert!(is_unknown(&w.detect_codex()));
-    }
-
-    #[test]
-    fn r6_候補の絞り込みと実在() {
-        // 名前が違う・registry の clientManagedEntries と一致しない → つながっていない
-        let mut w = World::new();
-        w.put_json(
-            CLAUDE_JSON,
-            &json!({"mcpServers": {"x": {"command": r"C:\tp\other.exe", "env": {"TOOLPORT_REGISTRY": REGISTRY}}}}),
-        );
-        w.put(r"C:\tp\other.exe", "");
-        assert_eq!(w.detect(), Detection::NotConnected);
-        // 名前の接尾辞つき・大文字・拡張子なし
-        for name in [
-            "TOOLPORT-GATEWAY-1.2.3+x",
-            "toolport-gateway-win_x64.EXE",
-            "toolport-gateway",
-        ] {
-            let path = format!(r"C:\tp\{name}");
-            let mut w = World::new();
-            w.put(&path, "");
-            w.put_json(
-                CLAUDE_JSON,
-                &json!({"mcpServers": {"x": {"command": path, "env": {"TOOLPORT_REGISTRY": REGISTRY}}}}),
-            );
-            assert_eq!(w.detect(), served(), "{name}");
-        }
-        // 実行ファイルが無い・相対パス → 有効な候補が無い
-        let mut w = World::new();
-        w.remove(GATEWAY);
-        assert_eq!(w.detect(), Detection::NotConnected);
-        w.gateway(|e| e["command"] = json!("toolport-gateway.exe"));
-        assert_eq!(w.detect(), Detection::NotConnected);
-    }
-
-    #[test]
-    fn r6_clientmanagedentriesと正規化一致する項目も候補() {
-        let mut w = World::new();
-        w.put(r"C:\Tools\My Gate.exe", "");
-        w.put_json(
-            CLAUDE_JSON,
-            &json!({"mcpServers": {"x": {"command": "C:/tools/my gate.EXE", "env": {"TOOLPORT_REGISTRY": REGISTRY}}}}),
-        );
-        w.var("TOOLPORT_REGISTRY", REGISTRY);
-        w.registry(|r| {
-            r["clientManagedEntries"] =
-                json!({"claude-code": {"command": r#" "C:\Tools\My Gate.exe" "#}})
-        });
-        assert_eq!(w.detect(), served());
-    }
-
-    #[test]
-    fn r6_argsが空でない_複数候補でenvが食い違うときはunknown() {
-        let mut w = World::new();
-        w.gateway(|e| e["args"] = json!(["--x"]));
-        assert!(is_unknown(&w.detect()));
-        let a = json!({"command": GATEWAY, "env": {"TOOLPORT_REGISTRY": REGISTRY}});
-        let b = json!({"command": GATEWAY, "env": {"TOOLPORT_REGISTRY": REGISTRY, "X": "1"}});
-        w.put_json(CLAUDE_JSON, &json!({"mcpServers": {"a": a, "b": b}}));
-        assert!(is_unknown(&w.detect()));
-        w.put_json(CLAUDE_JSON, &json!({"mcpServers": {"a": a, "b": a}}));
-        assert_eq!(w.detect(), served());
-        // 実在しない候補は数えない
-        w.put_json(
-            CLAUDE_JSON,
-            &json!({"mcpServers": {"a": a, "gone": {"command": r"C:\gone\toolport-gateway.exe", "args": ["x"]}}}),
-        );
-        assert_eq!(w.detect(), served());
-    }
-
-    #[test]
-    fn r7_registryの場所の優先順() {
-        // ゲートウェイ env の REGISTRY が DATA_DIR より先
-        let mut w = World::new();
-        w.gateway(|e| {
-            e["env"] = json!({"TOOLPORT_REGISTRY": REGISTRY, "TOOLPORT_DATA_DIR": r"C:\other"})
-        });
-        assert_eq!(w.detect(), served());
-        // DATA_DIR（末尾の区切りつき）
-        w.gateway(|e| e["env"] = json!({"TOOLPORT_DATA_DIR": r"C:\data\"}));
-        assert_eq!(w.detect(), served());
-        // プロセス env（REGISTRY、次に DATA_DIR）
-        w.gateway(|e| e["env"] = json!({}));
-        assert!(is_unknown(&w.detect()));
-        w.var("TOOLPORT_DATA_DIR", r"C:\data");
-        assert_eq!(w.detect(), served());
-        w.var("TOOLPORT_REGISTRY", r"C:\nowhere\registry.json");
-        assert!(is_unknown(&w.detect()));
-        // 既定の場所
-        let mut w = World::new();
-        w.gateway(|e| e["env"] = json!({}));
-        w.put_json(DEFAULT_REGISTRY, &registry());
-        assert_eq!(w.detect(), served());
-    }
-
-    #[test]
-    fn r7_空文字は無い扱い_相対パスはゲートウェイ側ならunknown_プロセス側なら無視() {
-        let mut w = World::new();
-        w.gateway(|e| e["env"] = json!({"TOOLPORT_REGISTRY": "", "TOOLPORT_DATA_DIR": r"C:\data"}));
-        assert_eq!(w.detect(), served());
-        w.gateway(|e| e["env"] = json!({"TOOLPORT_REGISTRY": r"data\registry.json"}));
-        assert!(is_unknown(&w.detect()));
-        w.gateway(|e| e["env"] = json!({"TOOLPORT_DATA_DIR": "data"}));
-        assert!(is_unknown(&w.detect()));
-        // プロセス env の空文字と相対パスは次の段へ
-        w.gateway(|e| e["env"] = json!({}));
-        w.put_json(DEFAULT_REGISTRY, &registry());
-        w.var("TOOLPORT_REGISTRY", "");
-        w.var("TOOLPORT_DATA_DIR", "relative");
-        assert_eq!(w.detect(), served());
-    }
-
-    #[test]
-    fn r7_conduitの変数か登録だけがあればunknown() {
-        for name in CONDUIT_VARS {
-            let mut w = World::new();
-            w.var(name, "x");
-            assert!(is_unknown(&w.detect()), "process {name}");
-            let mut w = World::new();
-            w.gateway(|e| e["env"] = json!({"TOOLPORT_REGISTRY": REGISTRY, name: ""}));
-            assert!(is_unknown(&w.detect()), "gateway {name}");
-        }
-        let mut w = World::new();
-        w.gateway(|e| e["env"] = json!({}));
-        w.put_json(
-            r"C:\Users\u\AppData\Roaming\Conduit\registry.json",
-            &registry(),
-        );
-        assert!(is_unknown(&w.detect()));
-        // どこにも無い・既定の場所を決められない
-        w.remove(r"C:\Users\u\AppData\Roaming\Conduit\registry.json");
-        assert!(is_unknown(&w.detect()));
-    }
-
-    #[test]
-    fn r8_registryの形が違えばunknown() {
-        let edits: [fn(&mut Value); 6] = [
-            |r| r["version"] = json!(2),
-            |r| r["version"] = json!("3"),
-            |r| r["version"] = json!(3.0),
-            |r| r["servers"] = json!({}),
-            |r| r["profiles"] = json!(null),
-            |r| {
-                r.as_object_mut().unwrap().remove("version");
-            },
-        ];
-        for edit in edits {
-            let mut w = World::new();
-            w.registry(edit);
-            assert!(is_unknown(&w.detect()));
-        }
-        let mut w = World::new();
-        w.put(REGISTRY, "{ broken");
-        assert!(is_unknown(&w.detect()));
-    }
-
-    #[test]
-    fn r9_clientscopes() {
-        let mut w = World::new();
-        w.registry(|r| r["clientScopes"] = json!({"codex": "x"}));
-        assert_eq!(w.detect(), served());
-        w.registry(|r| r["clientScopes"] = json!({"claude-code": ""}));
-        assert_eq!(w.detect(), served());
-        for scopes in [
-            json!([]),
-            json!(null),
-            json!({"claude-code": "work"}),
-            json!({"claude-code": null}),
-        ] {
-            w.registry(|r| r["clientScopes"] = scopes.clone());
-            assert!(is_unknown(&w.detect()), "{scopes}");
-        }
-        // サーバーの探索より先に確かめる（一致するサーバーが無くても Unknown）
-        w.registry(|r| {
-            r["clientScopes"] = json!({"claude-code": "work"});
-            r["servers"] = json!([]);
-        });
-        assert!(is_unknown(&w.detect()));
-    }
-
-    #[test]
-    fn r10_プロファイルの集合() {
-        // folderProfiles の全部で有効でなければ NotServed
-        let mut w = World::new();
-        w.registry(|r| {
-            r["profiles"] = json!([
-                {"id": "p1", "name": "A", "enabledServerIds": ["s1"]},
-                {"id": "p2", "name": "B", "enabledServerIds": []}
-            ]);
-            r["folderProfiles"] = json!([{"profile": "p1"}]);
-        });
-        assert_eq!(w.detect(), served());
-        w.registry(|r| {
-            r["profiles"] = json!([
-                {"id": "p1", "name": "A", "enabledServerIds": ["s1"]},
-                {"id": "p2", "name": "B", "enabledServerIds": []}
-            ]);
-            r["folderProfiles"] = json!([{"profile": "B"}]);
-        });
-        assert_eq!(w.detect(), Detection::NotServed);
-        // activeProfileId が無い・空でも folderProfiles だけで決まる
-        w.registry(|r| {
-            r.as_object_mut().unwrap().remove("activeProfileId");
-            r["folderProfiles"] = json!([{"profile": "p1"}]);
-        });
-        assert_eq!(w.detect(), served());
-        w.registry(|r| {
-            r["activeProfileId"] = json!("");
-            r["folderProfiles"] = json!([{"profile": "p1"}]);
-        });
-        assert_eq!(w.detect(), served());
-    }
-
-    #[test]
-    fn r10_toolport_profileがあればそれだけ() {
-        let profiles = json!([
-            {"id": "p1", "name": "A", "enabledServerIds": ["s1"]},
-            {"id": "p2", "name": "B", "enabledServerIds": []}
-        ]);
-        let mut w = World::new();
-        w.registry(|r| {
-            r["profiles"] = profiles.clone();
-            r["activeProfileId"] = json!("p2");
-        });
-        assert_eq!(w.detect(), Detection::NotServed);
-        // プロセス env（name で引く）
-        w.var("TOOLPORT_PROFILE", "A");
-        assert_eq!(w.detect(), served());
-        // ゲートウェイ env が先。空文字は無い扱い
-        w.gateway(|e| e["env"] = json!({"TOOLPORT_REGISTRY": REGISTRY, "TOOLPORT_PROFILE": "p2"}));
-        assert_eq!(w.detect(), Detection::NotServed);
-        w.gateway(|e| e["env"] = json!({"TOOLPORT_REGISTRY": REGISTRY, "TOOLPORT_PROFILE": ""}));
-        assert_eq!(w.detect(), served());
-    }
-
-    #[test]
-    fn r10_決められない形はunknown() {
-        let edits: [fn(&mut Value); 8] = [
-            // P が空
-            |r| {
-                r.as_object_mut().unwrap().remove("activeProfileId");
-            },
-            // 引けない
-            |r| r["activeProfileId"] = json!("nope"),
-            |r| r["activeProfileId"] = json!(5),
-            |r| r["activeProfileId"] = json!(null),
-            |r| r["folderProfiles"] = json!({}),
-            |r| r["folderProfiles"] = json!([{"x": 1}]),
-            |r| r["profiles"][0]["enabledServerIds"] = json!([1]),
-            |r| {
-                r["profiles"][0]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("enabledServerIds");
-            },
-        ];
-        for (i, edit) in edits.into_iter().enumerate() {
-            let mut w = World::new();
-            w.registry(edit);
-            assert!(is_unknown(&w.detect()), "{i}");
-        }
-        let mut w = World::new();
-        w.var("TOOLPORT_PROFILE", "nope");
-        assert!(is_unknown(&w.detect()));
-    }
-
-    #[test]
-    fn r11_サーバーの一致条件() {
-        let not_served: [fn(&mut Value); 7] = [
-            |r| r["servers"][0]["enabled"] = json!(false),
-            |r| r["servers"][0]["enabled"] = json!("true"),
-            |r| r["servers"][0]["transport"] = json!("http"),
-            |r| r["servers"][0]["args"] = json!(["serve"]),
-            |r| r["servers"][0]["args"] = json!(["mcp", 1]),
-            |r| r["servers"][0]["command"] = json!(r"C:\app\current\other.exe"),
-            |r| r["profiles"][0]["enabledServerIds"] = json!(["other"]),
-        ];
-        for (i, edit) in not_served.into_iter().enumerate() {
-            let mut w = World::new();
-            w.registry(edit);
-            assert_eq!(w.detect(), Detection::NotServed, "{i}");
-        }
-        let mut w = World::new();
-        w.registry(|r| r["servers"] = json!([]));
-        assert_eq!(w.detect(), Detection::NotServed);
-        // ファイル名は大小を区別せず .exe を除く。引数に mode_arg を含む
-        w.put(r"C:\app\EDICTORA.EXE", "");
-        w.own = r"C:\app\EDICTORA.EXE".to_string();
-        w.registry(|r| {
-            r["servers"][0]["command"] = json!(r"C:\app\EDICTORA.EXE");
-            r["servers"][0]["args"] = json!(["--x", "mcp"]);
-        });
-        assert_eq!(
-            w.detect(),
-            Detection::Served {
-                server_id: "s1".to_string(),
-                command: r"C:\app\EDICTORA.EXE".to_string()
-            }
-        );
-    }
-
-    #[test]
-    fn r11_実行ファイルが無ければnotconnected() {
-        let mut w = World::new();
-        w.remove(PRODUCT_EXE);
-        assert_eq!(w.detect(), Detection::NotConnected);
-        w.put(PRODUCT_EXE, "");
-        w.registry(|r| r["servers"][0]["command"] = json!("edictora.exe"));
-        assert_eq!(w.detect(), Detection::NotConnected);
-        // 実在するサーバーが 1 つでもあれば Served
-        w.registry(|r| {
-            r["servers"] = json!([
-                {"id": "gone", "transport": "stdio", "command": r"C:\gone\edictora.exe", "args": ["mcp"], "enabled": true},
-                {"id": "s1", "transport": "stdio", "command": PRODUCT_EXE, "args": ["mcp"], "enabled": true}
-            ]);
-            r["profiles"][0]["enabledServerIds"] = json!(["gone", "s1"]);
-        });
-        assert_eq!(w.detect(), served());
-        // 無効化されたものだけが実在しないなら NotServed
-        w.registry(|r| {
-            r["servers"][0]["enabled"] = json!(false);
-            r["servers"][0]["command"] = json!(r"C:\gone\edictora.exe");
-        });
-        assert_eq!(w.detect(), Detection::NotServed);
-    }
-
-    #[test]
-    fn r12_結果とログ用の文言に秘密値を含めない() {
-        let mut w = World::new();
-        let shown = format!("{:?}", w.detect());
-        assert!(
-            !shown.contains("hunter2") && !shown.contains("SECRET"),
-            "{shown}"
-        );
-        // サーバーの env が壊れていても読まない
-        w.registry(|r| r["servers"][0]["env"] = json!(42));
-        assert_eq!(w.detect(), served());
-        // Unknown の理由にも env の値を入れない
-        w.gateway(|e| e["env"] = json!({"TOOLPORT_REGISTRY": REGISTRY, "TOKEN": 1}));
-        let Detection::Unknown(reason) = w.detect() else {
-            panic!("unknown のはず");
-        };
-        assert!(
-            !reason.contains(REGISTRY) && !reason.contains("TOKEN"),
-            "{reason}"
-        );
-    }
-
     fn elsewhere(command: &str) -> Detection {
         Detection::ServedElsewhere {
             server_id: "s1".to_string(),
@@ -2243,7 +1539,29 @@ mod tests {
         }
     }
 
-    /// 自分（PRODUCT_EXE）と他者の 2 つを有効にした registry を、`first_is_own` の順で置く
+    fn unknown(reason: &str) -> Detection {
+        Detection::Unknown(reason.to_string())
+    }
+
+    fn cand(command: &str, args: &[&str], env: &[(&str, &str)]) -> Candidate {
+        Candidate {
+            command: command.to_string(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            env: env
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        }
+    }
+
+    fn owned(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// 自分（PRODUCT_EXE）と他者の 2 つを有効にした registry を、`own_first` の順で置く
     fn two_servers(w: &mut World, other: &str, own_first: bool) {
         let own = json!({"id": "s1", "transport": "stdio", "command": PRODUCT_EXE, "args": ["mcp"], "enabled": true});
         let theirs = json!({"id": "s2", "transport": "stdio", "command": other, "args": ["mcp"], "enabled": true});
@@ -2257,190 +1575,2925 @@ mod tests {
         });
     }
 
-    #[test]
-    fn r13_大文字小文字と区切りだけが違えばserved_別のパスならservedelsewhere() {
-        let mut w = World::new();
-        w.own = r"C:/APP/Current/EDICTORA.exe".to_string();
-        assert_eq!(w.detect(), served());
-        w.own = r"C:\other\edictora.exe".to_string();
-        assert_eq!(w.detect(), elsewhere(PRODUCT_EXE));
-        assert_eq!(w.detect().kind(), "served-elsewhere");
-        // Codex でも同じ
-        w.codex(CODEX_GATEWAY);
-        w.remove(CLAUDE_JSON);
-        assert_eq!(w.detect_codex(), elsewhere(PRODUCT_EXE));
-        // Unix は大小を区別する
-        let mut u = World::unix(Os::Linux);
-        u.own = "/opt/app/Edictora".to_string();
-        assert_eq!(
-            u.detect(),
-            Detection::ServedElsewhere {
-                server_id: "s1".to_string(),
-                command: UNIX_PRODUCT_EXE.to_string()
+    // -----------------------------------------------------------------------
+    // detect（クライアントの設定 → registry → 判定の全体。結果ごとに 1 つ、失敗の理由ごとに 1 つ）
+    // -----------------------------------------------------------------------
+    mod detect {
+        use super::*;
+
+        mod environment {
+            use super::*;
+
+            #[test]
+            fn 標準の状態ではservedになる() {
+                assert_eq!(World::new().detect(), served());
             }
-        );
+
+            #[test]
+            fn r1_対応外のosのclaude_codeは何も読まずunknown() {
+                let env = Env {
+                    os: Os::Other,
+                    home: Some(HOME.to_string()),
+                    appdata: None,
+                    vars: BTreeMap::new(),
+                    files: Box::new(PanicFiles),
+                };
+                assert_eq!(
+                    detect(&PRODUCT, ClientId::ClaudeCode, &env, PRODUCT_EXE),
+                    unknown("unsupported-os")
+                );
+            }
+
+            #[test]
+            fn r1_対応外のosのcodexは何も読まずunknown() {
+                let env = Env {
+                    os: Os::Other,
+                    home: Some(HOME.to_string()),
+                    appdata: None,
+                    vars: BTreeMap::new(),
+                    files: Box::new(PanicFiles),
+                };
+                assert_eq!(
+                    detect(&PRODUCT, ClientId::Codex, &env, PRODUCT_EXE),
+                    unknown("unsupported-os")
+                );
+            }
+
+            #[test]
+            fn r1_macosでも判定する() {
+                assert_eq!(World::unix(Os::MacOs).detect(), unix_served());
+            }
+
+            #[test]
+            fn r1_linuxでも判定する() {
+                assert_eq!(World::unix(Os::Linux).detect(), unix_served());
+            }
+
+            #[test]
+            fn r2_windowsでホームが無い() {
+                let mut w = World::new();
+                w.home = None;
+                assert_eq!(w.detect(), unknown(NO_HOME));
+            }
+
+            #[test]
+            fn r2_windowsでホームが相対パス() {
+                let mut w = World::new();
+                w.home = Some("relative".to_string());
+                assert_eq!(w.detect(), unknown(NO_HOME));
+            }
+
+            #[test]
+            fn r2_unixでホームが無い() {
+                let mut w = World::unix(Os::Linux);
+                w.home = None;
+                assert_eq!(w.detect(), unknown(NO_HOME));
+            }
+
+            #[test]
+            fn r2_unixでホームが相対パス() {
+                let mut w = World::unix(Os::MacOs);
+                w.home = Some("relative".to_string());
+                assert_eq!(w.detect(), unknown(NO_HOME));
+            }
+
+            #[test]
+            fn r2_unixでホームがwindows形式のパス() {
+                let mut w = World::unix(Os::Linux);
+                w.home = Some(HOME.to_string());
+                assert_eq!(w.detect(), unknown(NO_HOME));
+            }
+        }
+
+        mod client_config {
+            use super::*;
+
+            #[test]
+            fn r3_設定を読めなければunknown() {
+                let mut w = World::new();
+                w.unreadable.insert(key(CLAUDE_JSON));
+                assert_eq!(
+                    w.detect(),
+                    unknown("クライアントの設定を読めません（permission denied）")
+                );
+            }
+
+            #[test]
+            fn r3_設定が無ければnotconnected() {
+                let mut w = World::new();
+                w.remove(CLAUDE_JSON);
+                assert_eq!(w.detect(), Detection::NotConnected);
+            }
+
+            #[test]
+            fn r4_claude_config_dirの絶対パスを使う() {
+                let mut w = World::new();
+                w.put_json(
+                    r"D:\cfg\.claude.json",
+                    &json!({"mcpServers": {"toolport": gateway_entry()}}),
+                );
+                w.remove(CLAUDE_JSON);
+                w.var("CLAUDE_CONFIG_DIR", r"D:\cfg");
+                assert_eq!(w.detect(), served());
+            }
+
+            #[test]
+            fn r4_claude_config_dirが無ければホームの設定を使う() {
+                let mut w = World::new();
+                w.put_json(
+                    r"D:\cfg\.claude.json",
+                    &json!({"mcpServers": {"toolport": {"command": r"C:\none\x.exe"}}}),
+                );
+                assert_eq!(w.detect(), served());
+            }
+
+            #[test]
+            fn r4_claude_config_dirが相対パスなら無視する() {
+                let mut w = World::new();
+                w.put_json(
+                    "cfg/.claude.json",
+                    &json!({"mcpServers": {"toolport": {"command": r"C:\none\x.exe"}}}),
+                );
+                w.var("CLAUDE_CONFIG_DIR", "cfg");
+                assert_eq!(w.detect(), served());
+            }
+
+            #[test]
+            fn r4_unixでclaude_jsonが無い() {
+                let mut w = World::unix(Os::Linux);
+                w.remove("/home/u/.claude.json");
+                assert_eq!(w.detect(), Detection::NotConnected);
+            }
+
+            #[test]
+            fn r4_unixのclaude_config_dirは末尾の区切りがあっても使う() {
+                let mut w = World::unix(Os::MacOs);
+                w.put_json(
+                    "/cfg/.claude.json",
+                    &json!({"mcpServers": {"toolport": {
+                        "command": UNIX_GATEWAY, "env": {"TOOLPORT_REGISTRY": UNIX_REGISTRY}
+                    }}}),
+                );
+                w.remove("/Users/u/.claude.json");
+                w.var("CLAUDE_CONFIG_DIR", "/cfg/");
+                assert_eq!(w.detect(), unix_served());
+            }
+
+            #[test]
+            fn r4_unixのclaude_config_dirが相対パスなら無視する() {
+                let mut w = World::unix(Os::Linux);
+                w.remove("/home/u/.claude.json");
+                w.put_json(
+                    "cfg/.claude.json",
+                    &json!({"mcpServers": {"toolport": {"command": UNIX_GATEWAY}}}),
+                );
+                w.var("CLAUDE_CONFIG_DIR", "cfg");
+                assert_eq!(w.detect(), Detection::NotConnected);
+            }
+
+            #[test]
+            fn r4_unixのclaude_config_dirは大小を区別する() {
+                let mut w = World::unix(Os::Linux);
+                w.remove("/home/u/.claude.json");
+                w.put_json(
+                    "/cfg/.claude.json",
+                    &json!({"mcpServers": {"toolport": {"command": UNIX_GATEWAY}}}),
+                );
+                w.var("CLAUDE_CONFIG_DIR", "/CFG");
+                assert_eq!(w.detect(), Detection::NotConnected);
+            }
+
+            #[test]
+            fn r4_ゲートウェイ候補でない項目は形が壊れていても無視する() {
+                let mut w = World::new();
+                w.put_json(
+                    CLAUDE_JSON,
+                    &json!({"mcpServers": {
+                        "a": {"command": "node", "args": 5, "env": "x", "type": 7},
+                        "c": "not an object",
+                        "toolport": gateway_entry()
+                    }}),
+                );
+                assert_eq!(w.detect(), served());
+            }
+
+            #[test]
+            fn r4_ゲートウェイ候補の形が想定外ならunknown() {
+                let mut w = World::new();
+                w.gateway(|e| e["args"] = json!("x"));
+                assert_eq!(w.detect(), unknown(ARGS_NOT_STRINGS));
+            }
+
+            #[test]
+            fn r4_ゲートウェイ候補のenvの値が文字列でなければ値を含めずunknown() {
+                let mut w = World::new();
+                w.gateway(|e| e["env"] = json!({"TOOLPORT_REGISTRY": REGISTRY, "TOKEN": 1}));
+                assert_eq!(w.detect(), unknown(ENV_NOT_STRINGS));
+            }
+
+            #[test]
+            fn r4_設定のjsonが壊れていればunknown() {
+                let mut w = World::new();
+                w.put(CLAUDE_JSON, "{ broken");
+                assert_eq!(w.detect(), unknown(CLAUDE_BROKEN));
+            }
+
+            #[test]
+            fn r4_typeがstdio以外のゲートウェイはつながっていない() {
+                let mut w = World::new();
+                w.gateway(|e| e["type"] = json!("http"));
+                assert_eq!(w.detect(), Detection::NotConnected);
+            }
+
+            #[test]
+            fn r4_typeの無いゲートウェイはstdioとして扱う() {
+                let mut w = World::new();
+                w.put_json(
+                    CLAUDE_JSON,
+                    &json!({"mcpServers": {"toolport": {"command": GATEWAY, "env": {"TOOLPORT_REGISTRY": REGISTRY}}}}),
+                );
+                assert_eq!(w.detect(), served());
+            }
+
+            #[test]
+            fn r5_codexのconfig_tomlを読む() {
+                let mut w = World::new();
+                w.codex(CODEX_GATEWAY);
+                assert_eq!(w.detect_codex(), served());
+            }
+
+            #[test]
+            fn r5_codex_homeの絶対パスを使う() {
+                let mut w = World::new();
+                w.put(r"D:\ch\config.toml", CODEX_GATEWAY);
+                w.var("CODEX_HOME", r"D:\ch");
+                assert_eq!(w.detect_codex(), served());
+            }
+
+            #[test]
+            fn r5_codex_homeが相対パスなら無視する() {
+                let mut w = World::new();
+                w.put(r"ch\config.toml", CODEX_GATEWAY);
+                w.var("CODEX_HOME", "ch");
+                assert_eq!(w.detect_codex(), Detection::NotConnected);
+            }
+
+            #[test]
+            fn r5_codexの設定が無ければnotconnected() {
+                assert_eq!(World::new().detect_codex(), Detection::NotConnected);
+            }
+
+            #[test]
+            fn r5_unixのcodexはホームの設定を読む() {
+                let mut w = World::unix(Os::MacOs);
+                w.put("/Users/u/.codex/config.toml", &unix_codex_toml());
+                assert_eq!(w.detect_codex(), unix_served());
+            }
+
+            #[test]
+            fn r5_unixのcodex_homeの絶対パスを使う() {
+                let mut w = World::unix(Os::Linux);
+                w.put("/codex/config.toml", &unix_codex_toml());
+                w.var("CODEX_HOME", "/codex");
+                assert_eq!(w.detect_codex(), unix_served());
+            }
+
+            #[test]
+            fn r5_unixのcodex_homeが相対パスなら無視する() {
+                let mut w = World::unix(Os::Linux);
+                w.put("codex/config.toml", &unix_codex_toml());
+                w.var("CODEX_HOME", "codex");
+                assert_eq!(w.detect_codex(), Detection::NotConnected);
+            }
+
+            fn unix_codex_toml() -> String {
+                format!(
+                    "[mcp_servers.toolport]\ncommand = '{UNIX_GATEWAY}'\nargs = []\n[mcp_servers.toolport.env]\nTOOLPORT_REGISTRY = '{UNIX_REGISTRY}'\n"
+                )
+            }
+
+            #[test]
+            fn r5_codexの対応外の書き方はunknown() {
+                let mut w = World::new();
+                w.codex("[mcp_servers]\n");
+                assert_eq!(
+                    w.detect_codex(),
+                    unknown("Codex の設定の mcp_servers に、対応していない書き方があります")
+                );
+            }
+
+            #[test]
+            fn r5_codexの設定がutf8でなければunknown() {
+                let mut w = World::new();
+                w.files.insert(key(CODEX_TOML), vec![0xFF, 0xFE, 0x00]);
+                assert_eq!(w.detect_codex(), unknown(CODEX_NOT_UTF8));
+            }
+
+            #[test]
+            fn r5_codexのenabledがfalseの項目は候補にしない() {
+                let mut w = World::new();
+                w.codex(&CODEX_GATEWAY.replace("args = []", "args = []\nenabled = false"));
+                assert_eq!(w.detect_codex(), Detection::NotConnected);
+            }
+        }
+
+        mod gateway_candidates {
+            use super::*;
+
+            fn served_with_gateway_named(name: &str) -> Detection {
+                let path = format!(r"C:\tp\{name}");
+                let mut w = World::new();
+                w.put(&path, "");
+                w.put_json(
+                    CLAUDE_JSON,
+                    &json!({"mcpServers": {"x": {"command": path, "env": {"TOOLPORT_REGISTRY": REGISTRY}}}}),
+                );
+                w.detect()
+            }
+
+            #[test]
+            fn r6_名前が違う実行ファイルはつながっていない() {
+                let mut w = World::new();
+                w.put_json(
+                    CLAUDE_JSON,
+                    &json!({"mcpServers": {"x": {"command": r"C:\tp\other.exe", "env": {"TOOLPORT_REGISTRY": REGISTRY}}}}),
+                );
+                w.put(r"C:\tp\other.exe", "");
+                assert_eq!(w.detect(), Detection::NotConnected);
+            }
+
+            #[test]
+            fn r6_大文字で接尾辞つきの名前() {
+                assert_eq!(
+                    served_with_gateway_named("TOOLPORT-GATEWAY-1.2.3+x"),
+                    served()
+                );
+            }
+
+            #[test]
+            fn r6_プラットフォームの接尾辞と大文字の拡張子つきの名前() {
+                assert_eq!(
+                    served_with_gateway_named("toolport-gateway-win_x64.EXE"),
+                    served()
+                );
+            }
+
+            #[test]
+            fn r6_拡張子の無い名前() {
+                assert_eq!(served_with_gateway_named("toolport-gateway"), served());
+            }
+
+            #[test]
+            fn r6_実行ファイルが無ければつながっていない() {
+                let mut w = World::new();
+                w.remove(GATEWAY);
+                assert_eq!(w.detect(), Detection::NotConnected);
+            }
+
+            #[test]
+            fn r6_相対パスはつながっていない() {
+                let mut w = World::new();
+                w.gateway(|e| e["command"] = json!("toolport-gateway.exe"));
+                assert_eq!(w.detect(), Detection::NotConnected);
+            }
+
+            #[test]
+            fn r6_clientmanagedentriesと正規化一致する項目も候補() {
+                let mut w = World::new();
+                w.put(r"C:\Tools\My Gate.exe", "");
+                w.put_json(
+                    CLAUDE_JSON,
+                    &json!({"mcpServers": {"x": {"command": "C:/tools/my gate.EXE", "env": {"TOOLPORT_REGISTRY": REGISTRY}}}}),
+                );
+                w.var("TOOLPORT_REGISTRY", REGISTRY);
+                w.registry(|r| {
+                    r["clientManagedEntries"] =
+                        json!({"claude-code": {"command": r#" "C:\Tools\My Gate.exe" "#}})
+                });
+                assert_eq!(w.detect(), served());
+            }
+
+            #[test]
+            fn r6_clientmanagedentriesが別のクライアントのものなら候補にしない() {
+                let mut w = World::new();
+                w.put(r"C:\Tools\My Gate.exe", "");
+                w.put_json(
+                    CLAUDE_JSON,
+                    &json!({"mcpServers": {"x": {"command": r"C:\Tools\My Gate.exe", "env": {"TOOLPORT_REGISTRY": REGISTRY}}}}),
+                );
+                w.var("TOOLPORT_REGISTRY", REGISTRY);
+                w.registry(|r| {
+                    r["clientManagedEntries"] =
+                        json!({"codex": {"command": r"C:\Tools\My Gate.exe"}})
+                });
+                assert_eq!(w.detect(), Detection::NotConnected);
+            }
+
+            #[test]
+            fn r6_unixのゲートウェイ() {
+                assert_eq!(
+                    unix_with_gateway(Os::Linux, "/opt/tp/toolport-gateway"),
+                    unix_served()
+                );
+            }
+
+            #[test]
+            fn r6_unixの接尾辞つきのゲートウェイ() {
+                assert_eq!(
+                    unix_with_gateway(Os::Linux, "/opt/tp/bin/toolport-gateway-1.2.3"),
+                    unix_served()
+                );
+            }
+
+            #[test]
+            fn r6_macosのゲートウェイ() {
+                assert_eq!(
+                    unix_with_gateway(Os::MacOs, "/opt/tp/toolport-gateway"),
+                    unix_served()
+                );
+            }
+
+            #[test]
+            fn r6_macosのアプリ内のヘルパー() {
+                let helper = "/Applications/Toolport.app/Contents/Helpers/ToolportGateway.app/Contents/MacOS/toolport-gateway";
+                assert_eq!(unix_with_gateway(Os::MacOs, helper), unix_served());
+            }
+
+            fn unix_with_gateway(os: Os, gateway: &str) -> Detection {
+                let mut w = World::unix(os);
+                w.put(gateway, "");
+                w.gateway_unix(gateway);
+                w.detect()
+            }
+
+            #[test]
+            fn r6_unixでゲートウェイの実行ファイルが無い() {
+                let mut w = World::unix(Os::Linux);
+                w.remove(UNIX_GATEWAY);
+                assert_eq!(w.detect(), Detection::NotConnected);
+            }
+
+            #[test]
+            fn r6_unixで相対パスのゲートウェイ() {
+                let mut w = World::unix(Os::Linux);
+                w.gateway_unix("toolport-gateway");
+                assert_eq!(w.detect(), Detection::NotConnected);
+            }
+
+            #[test]
+            fn r6_unixでは名前の大小を区別する() {
+                let mut w = World::unix(Os::Linux);
+                w.gateway_unix("/opt/tp/Toolport-Gateway");
+                assert_eq!(w.detect(), Detection::NotConnected);
+            }
+
+            fn unix_managed_world() -> World {
+                let mut w = World::unix(Os::Linux);
+                w.put("/opt/Tools/My Gate", "");
+                w.put_json(
+                    "/home/u/.claude.json",
+                    &json!({"mcpServers": {"x": {"command": "/opt/Tools/My Gate", "env": {"TOOLPORT_REGISTRY": UNIX_REGISTRY}}}}),
+                );
+                w.var("TOOLPORT_REGISTRY", UNIX_REGISTRY);
+                w
+            }
+
+            #[test]
+            fn r6_unixのclientmanagedentriesは空白と引用符を除いて一致する() {
+                let mut w = unix_managed_world();
+                w.registry_unix(|r| {
+                    r["clientManagedEntries"] =
+                        json!({"claude-code": {"command": r#" "/opt/Tools/My Gate" "#}})
+                });
+                assert_eq!(w.detect(), unix_served());
+            }
+
+            #[test]
+            fn r6_unixのclientmanagedentriesは大小を区別する() {
+                let mut w = unix_managed_world();
+                w.registry_unix(|r| {
+                    r["clientManagedEntries"] =
+                        json!({"claude-code": {"command": "/opt/tools/my gate"}})
+                });
+                assert_eq!(w.detect(), Detection::NotConnected);
+            }
+
+            #[test]
+            fn r6_ゲートウェイにargsがあればunknown() {
+                let mut w = World::new();
+                w.gateway(|e| e["args"] = json!(["--x"]));
+                assert_eq!(w.detect(), unknown(GATEWAY_HAS_ARGS));
+            }
+
+            #[test]
+            fn r6_複数の候補でenvが食い違えばunknown() {
+                let mut w = World::new();
+                let a = json!({"command": GATEWAY, "env": {"TOOLPORT_REGISTRY": REGISTRY}});
+                let b =
+                    json!({"command": GATEWAY, "env": {"TOOLPORT_REGISTRY": REGISTRY, "X": "1"}});
+                w.put_json(CLAUDE_JSON, &json!({"mcpServers": {"a": a, "b": b}}));
+                assert_eq!(w.detect(), unknown(ENV_MISMATCH));
+            }
+
+            #[test]
+            fn r6_複数の候補でenvが同じならserved() {
+                let mut w = World::new();
+                let a = json!({"command": GATEWAY, "env": {"TOOLPORT_REGISTRY": REGISTRY}});
+                w.put_json(CLAUDE_JSON, &json!({"mcpServers": {"a": a, "b": a}}));
+                assert_eq!(w.detect(), served());
+            }
+
+            #[test]
+            fn r6_実在しない候補はargsがあっても数えない() {
+                let mut w = World::new();
+                let a = json!({"command": GATEWAY, "env": {"TOOLPORT_REGISTRY": REGISTRY}});
+                w.put_json(
+                    CLAUDE_JSON,
+                    &json!({"mcpServers": {"a": a, "gone": {"command": r"C:\gone\toolport-gateway.exe", "args": ["x"]}}}),
+                );
+                assert_eq!(w.detect(), served());
+            }
+        }
+
+        mod registry_location {
+            use super::*;
+
+            #[test]
+            fn r7_windowsの既定の場所() {
+                let mut w = World::new();
+                w.gateway(|e| e["env"] = json!({}));
+                w.put_json(DEFAULT_REGISTRY, &registry());
+                assert_eq!(w.detect(), served());
+            }
+
+            #[test]
+            fn r7_プロセスのenvのtoolport_data_dir() {
+                let mut w = World::new();
+                w.gateway(|e| e["env"] = json!({}));
+                w.var("TOOLPORT_DATA_DIR", r"C:\data");
+                assert_eq!(w.detect(), served());
+            }
+
+            #[test]
+            fn r7_linuxの既定の場所は_config() {
+                let mut w = World::unix(Os::Linux);
+                w.unix_default_registry(LINUX_DEFAULT_REGISTRY);
+                assert_eq!(w.detect(), unix_served());
+            }
+
+            #[test]
+            fn r7_linuxのxdg_config_homeを優先する() {
+                let mut w = World::unix(Os::Linux);
+                w.unix_default_registry("/xdg/Toolport/registry.json");
+                w.var("XDG_CONFIG_HOME", "/xdg");
+                assert_eq!(w.detect(), unix_served());
+            }
+
+            #[test]
+            fn r7_macosの既定の場所はapplication_support() {
+                let mut w = World::unix(Os::MacOs);
+                w.unix_default_registry(MAC_DEFAULT_REGISTRY);
+                assert_eq!(w.detect(), unix_served());
+            }
+
+            #[test]
+            fn r7_toolportの変数がどこにも無ければregistryが見つからずunknown() {
+                let mut w = World::new();
+                w.gateway(|e| e["env"] = json!({}));
+                assert_eq!(w.detect(), unknown(NO_REGISTRY));
+            }
+
+            #[test]
+            fn r7_conduitの環境変数があればunknown() {
+                let mut w = World::new();
+                w.var("CONDUIT_PROFILE", "x");
+                assert_eq!(w.detect(), unknown(CONDUIT_VARS_FOUND));
+            }
+
+            #[test]
+            fn r7_conduitの登録だけがあればunknown() {
+                let mut w = World::new();
+                w.gateway(|e| e["env"] = json!({}));
+                w.put_json(CONDUIT_REGISTRY_FILE, &registry());
+                assert_eq!(w.detect(), unknown(CONDUIT_ONLY));
+            }
+
+            #[test]
+            fn r7_macosでconduitの登録だけがあればunknown() {
+                let mut w = World::unix(Os::MacOs);
+                w.unix_default_registry(
+                    "/Users/u/Library/Application Support/Conduit/registry.json",
+                );
+                assert_eq!(w.detect(), unknown(CONDUIT_ONLY));
+            }
+
+            #[test]
+            fn r7_linuxでconduitの登録だけがあればunknown() {
+                let mut w = World::unix(Os::Linux);
+                w.unix_default_registry("/home/u/.config/Conduit/registry.json");
+                assert_eq!(w.detect(), unknown(CONDUIT_ONLY));
+            }
+        }
+
+        mod registry_file {
+            use super::*;
+
+            #[test]
+            fn r3_registryを読めなければunknown() {
+                let mut w = World::new();
+                w.unreadable.insert(key(REGISTRY));
+                assert_eq!(w.detect(), unknown(REGISTRY_UNREADABLE));
+            }
+
+            #[test]
+            fn r3_registryが無ければunknown() {
+                let mut w = World::new();
+                w.remove(REGISTRY);
+                assert_eq!(
+                    w.detect(),
+                    unknown("registry を読めません（entity not found）")
+                );
+            }
+
+            #[test]
+            fn r3_utf8のbomつきでも読める() {
+                let mut w = World::new();
+                let mut bytes = vec![0xEF, 0xBB, 0xBF];
+                bytes.extend_from_slice(registry().to_string().as_bytes());
+                w.files.insert(key(REGISTRY), bytes);
+                assert_eq!(w.detect(), served());
+            }
+
+            #[test]
+            fn r8_versionが2ならunknown() {
+                let mut w = World::new();
+                w.registry(|r| r["version"] = json!(2));
+                assert_eq!(w.detect(), unknown(BAD_VERSION));
+            }
+
+            #[test]
+            fn r8_versionが文字列の3ならunknown() {
+                let mut w = World::new();
+                w.registry(|r| r["version"] = json!("3"));
+                assert_eq!(w.detect(), unknown(BAD_VERSION));
+            }
+
+            #[test]
+            fn r8_versionが小数の3ならunknown() {
+                let mut w = World::new();
+                w.registry(|r| r["version"] = json!(3.0));
+                assert_eq!(w.detect(), unknown(BAD_VERSION));
+            }
+
+            #[test]
+            fn r8_versionが無ければunknown() {
+                let mut w = World::new();
+                w.registry(|r| {
+                    r.as_object_mut().unwrap().remove("version");
+                });
+                assert_eq!(w.detect(), unknown(BAD_VERSION));
+            }
+
+            #[test]
+            fn r8_serversが配列でなければunknown() {
+                let mut w = World::new();
+                w.registry(|r| r["servers"] = json!({}));
+                assert_eq!(w.detect(), unknown(BAD_SERVERS));
+            }
+
+            #[test]
+            fn r8_profilesが配列でなければunknown() {
+                let mut w = World::new();
+                w.registry(|r| r["profiles"] = json!(null));
+                assert_eq!(w.detect(), unknown(BAD_PROFILES));
+            }
+
+            #[test]
+            fn r8_jsonが壊れていればunknown() {
+                let mut w = World::new();
+                w.put(REGISTRY, "{ broken");
+                assert_eq!(w.detect(), unknown(REGISTRY_BROKEN));
+            }
+        }
+
+        mod outcomes {
+            use super::*;
+
+            #[test]
+            fn r9_自分のクライアントに範囲があればunknown() {
+                let mut w = World::new();
+                w.registry(|r| r["clientScopes"] = json!({"claude-code": "work"}));
+                assert_eq!(w.detect(), unknown(SCOPED));
+            }
+
+            #[test]
+            fn r10_toolport_profileをゲートウェイのenvで指せば使うプロファイルが変わる() {
+                let mut w = World::new();
+                w.registry(|r| {
+                    r["profiles"] = json!([
+                        {"id": "p1", "name": "A", "enabledServerIds": ["s1"]},
+                        {"id": "p2", "name": "B", "enabledServerIds": []}
+                    ]);
+                });
+                w.gateway(|e| {
+                    e["env"] = json!({"TOOLPORT_REGISTRY": REGISTRY, "TOOLPORT_PROFILE": "p2"})
+                });
+                assert_eq!(w.detect(), Detection::NotServed);
+            }
+
+            #[test]
+            fn r11_有効なサーバーが無ければnotserved() {
+                let mut w = World::new();
+                w.registry(|r| r["servers"][0]["enabled"] = json!(false));
+                assert_eq!(w.detect(), Detection::NotServed);
+            }
+
+            #[test]
+            fn r11_実行ファイルが無ければnotconnected() {
+                let mut w = World::new();
+                w.remove(PRODUCT_EXE);
+                assert_eq!(w.detect(), Detection::NotConnected);
+            }
+
+            #[test]
+            fn r11_別名だけのコマンドは実在しないのでnotconnected() {
+                let mut w = World::new();
+                w.registry(|r| r["servers"][0]["command"] = json!("edictora.exe"));
+                assert_eq!(w.detect(), Detection::NotConnected);
+            }
+
+            #[test]
+            fn r12_判定の結果に秘密値を含めない() {
+                let shown = format!("{:?}", World::new().detect());
+                assert_eq!(
+                    (shown.contains("hunter2"), shown.contains("SECRET")),
+                    (false, false)
+                );
+            }
+
+            #[test]
+            fn r12_サーバーのenvが壊れていても読まない() {
+                let mut w = World::new();
+                w.registry(|r| r["servers"][0]["env"] = json!(42));
+                assert_eq!(w.detect(), served());
+            }
+
+            #[test]
+            fn r13_大文字小文字と区切りだけが違えばserved() {
+                let mut w = World::new();
+                w.own = r"C:/APP/Current/EDICTORA.exe".to_string();
+                assert_eq!(w.detect(), served());
+            }
+
+            #[test]
+            fn r13_別のパスならservedelsewhere() {
+                let mut w = World::new();
+                w.own = r"C:\other\edictora.exe".to_string();
+                assert_eq!(w.detect(), elsewhere(PRODUCT_EXE));
+            }
+
+            #[test]
+            fn r13_codexでも別のパスならservedelsewhere() {
+                let mut w = World::new();
+                w.own = r"C:\other\edictora.exe".to_string();
+                w.codex(CODEX_GATEWAY);
+                assert_eq!(w.detect_codex(), elsewhere(PRODUCT_EXE));
+            }
+
+            #[test]
+            fn r13_unixは大小を区別する() {
+                let mut w = World::unix(Os::Linux);
+                w.own = "/opt/app/Edictora".to_string();
+                assert_eq!(
+                    w.detect(),
+                    Detection::ServedElsewhere {
+                        server_id: "s1".to_string(),
+                        command: UNIX_PRODUCT_EXE.to_string()
+                    }
+                );
+            }
+
+            #[test]
+            fn r13_自分の実行ファイルが別名なら同じ実体としてserved() {
+                let link = r"C:\link\edictora.exe";
+                let mut w = World::new();
+                w.put(link, "");
+                w.own = link.to_string();
+                w.aliases.insert(key(link), PRODUCT_EXE.to_string());
+                assert_eq!(w.detect(), served());
+            }
+
+            #[test]
+            fn r13_別名の実体を持たなければservedelsewhere() {
+                let link = r"C:\link\edictora.exe";
+                let mut w = World::new();
+                w.put(link, "");
+                w.own = link.to_string();
+                assert_eq!(w.detect(), elsewhere(PRODUCT_EXE));
+            }
+
+            #[test]
+            fn r13_registry側が別名でも同じ実体ならserved() {
+                let link = r"C:\link\edictora.exe";
+                let mut w = World::new();
+                w.put(link, "");
+                w.aliases.insert(key(PRODUCT_EXE), link.to_string());
+                w.registry(|r| r["servers"][0]["command"] = json!(link));
+                assert_eq!(
+                    w.detect(),
+                    Detection::Served {
+                        server_id: "s1".to_string(),
+                        command: link.to_string()
+                    }
+                );
+            }
+
+            #[test]
+            fn r13_両側ともcanonicalizeに失敗したら字面で比べてserved() {
+                let mut w = World::new();
+                w.uncanonical.insert(key(PRODUCT_EXE));
+                w.own = r"C:/App/Current/Edictora.exe".to_string();
+                w.uncanonical.insert(key(&w.own));
+                assert_eq!(w.detect(), served());
+            }
+
+            #[test]
+            fn r13_canonicalizeに失敗しても字面が違えばunknownにせずservedelsewhere() {
+                let mut w = World::new();
+                w.uncanonical.insert(key(PRODUCT_EXE));
+                w.own = r"C:\other\edictora.exe".to_string();
+                w.uncanonical.insert(key(&w.own));
+                assert_eq!(w.detect(), elsewhere(PRODUCT_EXE));
+            }
+        }
     }
 
-    #[test]
-    fn r13_自分と他者が両方有効なら並び順に関係なくserved() {
-        let other = r"C:\other\edictora.exe";
-        for own_first in [true, false] {
+    // -----------------------------------------------------------------------
+    // product_server_ids
+    // -----------------------------------------------------------------------
+    mod product_server_ids {
+        use super::*;
+
+        fn world_with_servers() -> World {
             let mut w = World::new();
-            w.put(other, "");
-            two_servers(&mut w, other, own_first);
-            assert_eq!(w.detect(), served(), "own_first={own_first}");
-            // 自分が無ければ、最初の他者が ServedElsewhere
-            w.own = r"C:\nobody\edictora.exe".to_string();
+            w.var("TOOLPORT_REGISTRY", REGISTRY);
+            w.registry(|r| {
+                r["servers"] = json!([
+                    {"id": "etw-mcp.v2", "transport": "stdio", "command": r"C:\gone\Edictora.exe", "args": ["mcp"], "enabled": false},
+                    {"id": "other", "command": PRODUCT_EXE, "args": ["serve"]},
+                    {"command": PRODUCT_EXE, "args": ["mcp"]}
+                ]);
+            });
+            w
+        }
+
+        #[test]
+        fn idの記号を下線にし_無効でも_実在しなくても返す() {
+            let w = world_with_servers();
             assert_eq!(
-                w.detect(),
-                if own_first {
-                    elsewhere(PRODUCT_EXE)
-                } else {
-                    Detection::ServedElsewhere {
-                        server_id: "s2".to_string(),
-                        command: other.to_string(),
-                    }
-                },
-                "own_first={own_first}"
+                product_server_ids(&PRODUCT, &w.env()),
+                vec!["etw_mcp_v2".to_string()]
+            );
+        }
+
+        #[test]
+        fn windowsの既定の場所の_registry() {
+            let mut w = World::new();
+            w.put_json(DEFAULT_REGISTRY, &registry());
+            assert_eq!(
+                product_server_ids(&PRODUCT, &w.env()),
+                vec!["s1".to_string()]
+            );
+        }
+
+        #[test]
+        fn linuxの既定の場所の_registry() {
+            let mut w = World::unix(Os::Linux);
+            w.unix_default_registry(LINUX_DEFAULT_REGISTRY);
+            assert_eq!(
+                product_server_ids(&PRODUCT, &w.env()),
+                vec!["s1".to_string()]
+            );
+        }
+
+        #[test]
+        fn macosの既定の場所の_registry() {
+            let mut w = World::unix(Os::MacOs);
+            w.unix_default_registry(MAC_DEFAULT_REGISTRY);
+            assert_eq!(
+                product_server_ids(&PRODUCT, &w.env()),
+                vec!["s1".to_string()]
+            );
+        }
+
+        #[test]
+        fn 対応外のosは何も読まず空() {
+            let env = Env {
+                os: Os::Other,
+                home: Some(HOME.to_string()),
+                appdata: None,
+                vars: BTreeMap::new(),
+                files: Box::new(PanicFiles),
+            };
+            assert_eq!(product_server_ids(&PRODUCT, &env), Vec::<String>::new());
+        }
+
+        #[test]
+        fn registryが壊れていれば空() {
+            let mut w = world_with_servers();
+            w.put(REGISTRY, "{ broken");
+            assert_eq!(product_server_ids(&PRODUCT, &w.env()), Vec::<String>::new());
+        }
+
+        #[test]
+        fn registryの形が違えば空() {
+            let mut w = world_with_servers();
+            w.registry(|r| r["version"] = json!(2));
+            assert_eq!(product_server_ids(&PRODUCT, &w.env()), Vec::<String>::new());
+        }
+
+        #[test]
+        fn conduitの環境変数があれば空() {
+            let mut w = world_with_servers();
+            w.var("CONDUIT_PROFILE", "x");
+            assert_eq!(product_server_ids(&PRODUCT, &w.env()), Vec::<String>::new());
+        }
+
+        #[test]
+        fn ホームを決められなければ既定の場所も決められず空() {
+            let mut w = World::unix(Os::Linux);
+            w.unix_default_registry(LINUX_DEFAULT_REGISTRY);
+            w.home = None;
+            assert_eq!(product_server_ids(&PRODUCT, &w.env()), Vec::<String>::new());
+        }
+
+        #[test]
+        fn macosはxdg_config_homeを見ない() {
+            let mut w = World::unix(Os::MacOs);
+            w.unix_default_registry(MAC_DEFAULT_REGISTRY);
+            w.put_json("/xdg/Toolport/registry.json", &json!({"version": 2}));
+            w.var("XDG_CONFIG_HOME", "/xdg");
+            assert_eq!(
+                product_server_ids(&PRODUCT, &w.env()),
+                vec!["s1".to_string()]
+            );
+        }
+
+        #[test]
+        fn macosはlinuxの既定の場所を読まない() {
+            let mut w = World::unix(Os::MacOs);
+            w.remove(UNIX_REGISTRY);
+            w.put_json(LINUX_DEFAULT_REGISTRY, &registry());
+            assert_eq!(product_server_ids(&PRODUCT, &w.env()), Vec::<String>::new());
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // claude_candidates（R4）
+    // -----------------------------------------------------------------------
+    mod claude_candidates {
+        use super::*;
+
+        fn read(value: &Value) -> Result<Vec<Candidate>, String> {
+            read_text(&value.to_string())
+        }
+
+        fn read_text(text: &str) -> Result<Vec<Candidate>, String> {
+            claude_candidates(text.as_bytes(), &|c: &str| c == GATEWAY)
+        }
+
+        #[test]
+        fn 全部の項目がそろったstdioのゲートウェイ() {
+            let value = json!({"mcpServers": {"toolport": {
+                "type": "stdio", "command": GATEWAY, "args": ["a"], "env": {"K": "v"}
+            }}});
+            assert_eq!(read(&value), Ok(vec![cand(GATEWAY, &["a"], &[("K", "v")])]));
+        }
+
+        #[test]
+        fn typeもargsもenvも無いゲートウェイ() {
+            let value = json!({"mcpServers": {"toolport": {"command": GATEWAY}}});
+            assert_eq!(read(&value), Ok(vec![cand(GATEWAY, &[], &[])]));
+        }
+
+        #[test]
+        fn 空のmcp_servers() {
+            assert_eq!(read(&json!({"mcpServers": {}})), Ok(vec![]));
+        }
+
+        #[test]
+        fn mcp_serversの無い設定() {
+            assert_eq!(read(&json!({})), Ok(vec![]));
+        }
+
+        #[test]
+        fn utf8のbomつきの設定() {
+            let value = json!({"mcpServers": {"toolport": {"command": GATEWAY}}});
+            let mut bytes = vec![0xEF, 0xBB, 0xBF];
+            bytes.extend_from_slice(value.to_string().as_bytes());
+            assert_eq!(
+                claude_candidates(&bytes, &|c: &str| c == GATEWAY),
+                Ok(vec![cand(GATEWAY, &[], &[])])
+            );
+        }
+
+        #[test]
+        fn 壊れたjson() {
+            assert_eq!(read_text("{ broken"), Err(CLAUDE_BROKEN.to_string()));
+        }
+
+        #[test]
+        fn 最上位が配列() {
+            assert_eq!(read(&json!([])), Err(CLAUDE_BROKEN.to_string()));
+        }
+
+        #[test]
+        fn mcp_serversが配列() {
+            assert_eq!(
+                read(&json!({"mcpServers": []})),
+                Err(SERVERS_NOT_OBJECT.to_string())
+            );
+        }
+
+        #[test]
+        fn 項目がオブジェクトでなければ読み飛ばす() {
+            assert_eq!(
+                read(&json!({"mcpServers": {"c": "not an object"}})),
+                Ok(vec![])
+            );
+        }
+
+        #[test]
+        fn commandの無い項目は読み飛ばす() {
+            let value = json!({"mcpServers": {"d": {"type": "http", "url": "https://x"}}});
+            assert_eq!(read(&value), Ok(vec![]));
+        }
+
+        #[test]
+        fn commandが文字列でない項目は読み飛ばす() {
+            assert_eq!(
+                read(&json!({"mcpServers": {"d": {"command": 5}}})),
+                Ok(vec![])
+            );
+        }
+
+        #[test]
+        fn 候補でない項目は形が壊れていても読み飛ばす() {
+            let value = json!({"mcpServers": {
+                "a": {"command": "node", "args": 5, "env": "x", "type": 7},
+                "b": {"command": "node", "args": [1], "env": {"K": 1}}
+            }});
+            assert_eq!(read(&value), Ok(vec![]));
+        }
+
+        #[test]
+        fn typeがstdio以外の候補は読み飛ばす() {
+            let value = json!({"mcpServers": {"a": {"command": GATEWAY, "type": "http"}}});
+            assert_eq!(read(&value), Ok(vec![]));
+        }
+
+        #[test]
+        fn typeが文字列でない候補() {
+            let value = json!({"mcpServers": {"a": {"command": GATEWAY, "type": 7}}});
+            assert_eq!(read(&value), Err(TYPE_NOT_STRING.to_string()));
+        }
+
+        #[test]
+        fn argsが配列でない候補() {
+            let value = json!({"mcpServers": {"a": {"command": GATEWAY, "args": "x"}}});
+            assert_eq!(read(&value), Err(ARGS_NOT_STRINGS.to_string()));
+        }
+
+        #[test]
+        fn argsに文字列でない要素がある候補() {
+            let value = json!({"mcpServers": {"a": {"command": GATEWAY, "args": [1]}}});
+            assert_eq!(read(&value), Err(ARGS_NOT_STRINGS.to_string()));
+        }
+
+        #[test]
+        fn envがオブジェクトでない候補() {
+            let value = json!({"mcpServers": {"a": {"command": GATEWAY, "env": []}}});
+            assert_eq!(read(&value), Err(ENV_NOT_STRINGS.to_string()));
+        }
+
+        #[test]
+        fn envに文字列でない値がある候補() {
+            let value = json!({"mcpServers": {"a": {"command": GATEWAY, "env": {"K": 1}}}});
+            assert_eq!(read(&value), Err(ENV_NOT_STRINGS.to_string()));
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // codex_candidates（R5。`[mcp_servers.<名前>]` と `.env` だけを読む）
+    // -----------------------------------------------------------------------
+    mod codex_candidates {
+        use super::*;
+
+        const SECTION: &str = "[mcp_servers.toolport]\ncommand = 'C:\\tp\\toolport-gateway.exe'\n";
+
+        fn read(text: &str) -> Result<Vec<Candidate>, String> {
+            codex_candidates(text, &|c: &str| c == GATEWAY)
+        }
+
+        fn unsupported() -> Result<Vec<Candidate>, String> {
+            Err("Codex の設定の mcp_servers に、対応していない書き方があります".to_string())
+        }
+
+        fn gateway_candidate() -> Candidate {
+            cand(GATEWAY, &[], &[("TOOLPORT_REGISTRY", REGISTRY)])
+        }
+
+        #[test]
+        fn コマンドとargsとenvのそろったゲートウェイ() {
+            assert_eq!(read(CODEX_GATEWAY), Ok(vec![gateway_candidate()]));
+        }
+
+        #[test]
+        fn argsに文字列が並ぶゲートウェイ() {
+            let text = format!("{SECTION}args = [\"a\", 'b']\n");
+            assert_eq!(read(&text), Ok(vec![cand(GATEWAY, &["a", "b"], &[])]));
+        }
+
+        #[test]
+        fn argsもenvも無いゲートウェイ() {
+            assert_eq!(read(SECTION), Ok(vec![cand(GATEWAY, &[], &[])]));
+        }
+
+        #[test]
+        fn 空のtoml() {
+            assert_eq!(read(""), Ok(vec![]));
+        }
+
+        #[test]
+        fn 先頭のbomを除く() {
+            let text = format!("\u{feff}{CODEX_GATEWAY}");
+            assert_eq!(read(&text), Ok(vec![gateway_candidate()]));
+        }
+
+        #[test]
+        fn 見出しの中の空白と引用符つきの名前() {
+            let text = "[ mcp_servers . \"my gate\" ]\ncommand = 'C:\\tp\\toolport-gateway.exe'\n";
+            assert_eq!(read(text), Ok(vec![cand(GATEWAY, &[], &[])]));
+        }
+
+        #[test]
+        fn 基本文字列のエスケープ() {
+            let text = "[mcp_servers.t]\ncommand = \"C:\\\\tp\\\\toolport-gateway.exe\"\n";
+            assert_eq!(read(text), Ok(vec![cand(GATEWAY, &[], &[])]));
+        }
+
+        #[test]
+        fn 見出しと値の後ろのコメント() {
+            let text = "# c\n[mcp_servers.t] # x\ncommand = 'C:\\tp\\toolport-gateway.exe' # y\nargs = [ ]\n";
+            assert_eq!(read(text), Ok(vec![cand(GATEWAY, &[], &[])]));
+        }
+
+        #[test]
+        fn コマンドの無い項目は読み飛ばす() {
+            assert_eq!(read("[mcp_servers.t]\nargs = []\n"), Ok(vec![]));
+        }
+
+        #[test]
+        fn 候補でない項目は形が壊れていても読み飛ばす() {
+            let text =
+                "[mcp_servers.other]\ncommand = 'node'\nargs = 3\n[mcp_servers.other.env]\nN = 5\n";
+            assert_eq!(read(text), Ok(vec![]));
+        }
+
+        #[test]
+        fn urlのある項目は読み飛ばす() {
+            let text = format!("{SECTION}url = \"https://x\"\n");
+            assert_eq!(read(&text), Ok(vec![]));
+        }
+
+        #[test]
+        fn enabledがfalseの項目は読み飛ばす() {
+            let text = format!("{SECTION}enabled = false\n");
+            assert_eq!(read(&text), Ok(vec![]));
+        }
+
+        #[test]
+        fn enabledがtrueの項目は候補にする() {
+            let text = format!("{SECTION}enabled = true\n");
+            assert_eq!(read(&text), Ok(vec![cand(GATEWAY, &[], &[])]));
+        }
+
+        #[test]
+        fn argsが配列でない候補() {
+            let text = format!("{SECTION}args = 3\n");
+            assert_eq!(read(&text), Err(ARGS_NOT_STRINGS.to_string()));
+        }
+
+        #[test]
+        fn argsに文字列でない要素がある候補() {
+            let text = format!("{SECTION}args = [\"a\", 1]\n");
+            assert_eq!(read(&text), Err(ARGS_NOT_STRINGS.to_string()));
+        }
+
+        #[test]
+        fn envに文字列でない値がある候補() {
+            let text = format!("{SECTION}[mcp_servers.toolport.env]\nN = 5\n");
+            assert_eq!(read(&text), Err(ENV_NOT_STRINGS.to_string()));
+        }
+
+        #[test]
+        fn mcp_serversだけの見出しは対応外() {
+            assert_eq!(read("[mcp_servers]\n"), unsupported());
+        }
+
+        #[test]
+        fn サーバーの下の別の表は対応外() {
+            assert_eq!(
+                read("[mcp_servers.toolport.tools.x]\napprove = true\n"),
+                unsupported()
+            );
+        }
+
+        #[test]
+        fn 配列テーブルは対応外() {
+            assert_eq!(read("[[mcp_servers.toolport]]\n"), unsupported());
+        }
+
+        #[test]
+        fn ドット付きキーは対応外() {
+            let text = format!("{SECTION}env.A = \"b\"\n");
+            assert_eq!(read(&text), unsupported());
+        }
+
+        #[test]
+        fn インラインテーブルは対応外() {
+            let text = format!("{SECTION}env = {{ A = \"b\" }}\n");
+            assert_eq!(read(&text), unsupported());
+        }
+
+        #[test]
+        fn 複数行の文字列は対応外() {
+            let text = format!("{SECTION}note = \"\"\"\nx\n\"\"\"\n");
+            assert_eq!(read(&text), unsupported());
+        }
+
+        #[test]
+        fn 複数行の配列は対応外() {
+            let text = format!("{SECTION}args = [\n]\n");
+            assert_eq!(read(&text), unsupported());
+        }
+
+        #[test]
+        fn ルートのドット付きmcp_serversは対応外() {
+            assert_eq!(read("mcp_servers.toolport.command = 'x'\n"), unsupported());
+        }
+
+        #[test]
+        fn ルートのmcp_serversへの代入は対応外() {
+            assert_eq!(read("mcp_servers = { }\n"), unsupported());
+        }
+
+        #[test]
+        fn 閉じていないmcp_serversの見出しは対応外() {
+            assert_eq!(read("[mcp_servers.toolport\ncommand = 1\n"), unsupported());
+        }
+
+        #[test]
+        fn 等号の無い行は対応外() {
+            assert_eq!(read("what is this\n"), unsupported());
+        }
+
+        #[test]
+        fn 閉じられない複数行文字列は対応外() {
+            assert_eq!(read("[p]\nnote = \"\"\"\nx\n"), unsupported());
+        }
+
+        #[test]
+        fn 節の外の複数行の基本文字列は見出しに見える行を含めて読み飛ばす() {
+            let text = format!(
+                "[profile]\nnote = \"\"\"\n[mcp_servers.evil.tools.x]\nmcp_servers.a = 1\n\"\"\"\n{CODEX_GATEWAY}"
+            );
+            assert_eq!(read(&text), Ok(vec![gateway_candidate()]));
+        }
+
+        #[test]
+        fn 節の外の複数行のリテラル文字列は読み飛ばす() {
+            let text = format!("[profile]\nlit = '''\n[[mcp_servers.z]]\n'''\n{CODEX_GATEWAY}");
+            assert_eq!(read(&text), Ok(vec![gateway_candidate()]));
+        }
+
+        #[test]
+        fn 節の外の入れ子の配列と括弧を含む文字列は読み飛ばす() {
+            let text = format!(
+                "[profile]\nlist = [\n  [\"a\"],\n  \"[mcp_servers.q]\",\n]\n{CODEX_GATEWAY}"
+            );
+            assert_eq!(read(&text), Ok(vec![gateway_candidate()]));
+        }
+
+        #[test]
+        fn 節の外のインラインテーブルは読み飛ばす() {
+            let text = format!("[profile]\ninline = {{ a = \"\"\"x\"\"\" }}\n{CODEX_GATEWAY}");
+            assert_eq!(read(&text), Ok(vec![gateway_candidate()]));
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // TOML の読み取りの部品（codex_candidates の分岐を 1 つずつ確かめる）
+    // -----------------------------------------------------------------------
+    mod toml_parts {
+        use super::*;
+
+        mod parse_basic_string {
+            use super::*;
+
+            #[test]
+            fn 閉じの引用符までと残り() {
+                assert_eq!(
+                    parse_basic_string("abc\" rest"),
+                    Some(("abc".to_string(), " rest"))
+                );
+            }
+
+            #[test]
+            fn マルチバイトの文字() {
+                assert_eq!(
+                    parse_basic_string("日本\"x"),
+                    Some(("日本".to_string(), "x"))
+                );
+            }
+
+            #[test]
+            fn 円記号と引用符のエスケープ() {
+                assert_eq!(
+                    parse_basic_string("a\\\\b\\\"c\""),
+                    Some(("a\\b\"c".to_string(), ""))
+                );
+            }
+
+            #[test]
+            fn 制御文字のエスケープ() {
+                assert_eq!(
+                    parse_basic_string("\\n\\t\\r\\b\\f\\e\""),
+                    Some(("\n\t\r\u{8}\u{c}\u{1b}".to_string(), ""))
+                );
+            }
+
+            #[test]
+            fn 四桁のユニコード() {
+                assert_eq!(parse_basic_string("\\u00e9\""), Some(("é".to_string(), "")));
+            }
+
+            #[test]
+            fn 八桁のユニコード() {
+                assert_eq!(
+                    parse_basic_string("\\U0001F600\""),
+                    Some(("😀".to_string(), ""))
+                );
+            }
+
+            #[test]
+            fn 桁が足りないユニコード() {
+                assert_eq!(parse_basic_string("\\u12\""), None);
+            }
+
+            #[test]
+            fn 十六進でないユニコード() {
+                assert_eq!(parse_basic_string("\\u00zz\""), None);
+            }
+
+            #[test]
+            fn サロゲートのユニコード() {
+                assert_eq!(parse_basic_string("\\ud800\""), None);
+            }
+
+            #[test]
+            fn 未知のエスケープ() {
+                assert_eq!(parse_basic_string("\\q\""), None);
+            }
+
+            #[test]
+            fn 末尾の円記号() {
+                assert_eq!(parse_basic_string("abc\\"), None);
+            }
+
+            #[test]
+            fn 閉じる前の改行() {
+                assert_eq!(parse_basic_string("abc\n\""), None);
+            }
+
+            #[test]
+            fn 閉じられていない文字列() {
+                assert_eq!(parse_basic_string("abc"), None);
+            }
+        }
+
+        mod parse_key_path {
+            use super::*;
+
+            #[test]
+            fn 裸のキーと残り() {
+                assert_eq!(
+                    parse_key_path("a_b-c = 1"),
+                    Some((vec!["a_b-c".to_string()], "= 1"))
+                );
+            }
+
+            #[test]
+            fn ドット区切り() {
+                assert_eq!(
+                    parse_key_path("a.b.c"),
+                    Some((vec!["a".to_string(), "b".to_string(), "c".to_string()], ""))
+                );
+            }
+
+            #[test]
+            fn ドットの前後の空白と先頭の空白() {
+                assert_eq!(
+                    parse_key_path("  a . b ]"),
+                    Some((vec!["a".to_string(), "b".to_string()], "]"))
+                );
+            }
+
+            #[test]
+            fn 引用符つきのキー() {
+                assert_eq!(
+                    parse_key_path("\"my gate\".'x y'"),
+                    Some((vec!["my gate".to_string(), "x y".to_string()], ""))
+                );
+            }
+
+            #[test]
+            fn キーが空() {
+                assert_eq!(parse_key_path("= 1"), None);
+            }
+
+            #[test]
+            fn 末尾のドット() {
+                assert_eq!(parse_key_path("a."), None);
+            }
+
+            #[test]
+            fn 閉じていない引用符() {
+                assert_eq!(parse_key_path("\"abc"), None);
+            }
+
+            #[test]
+            fn 裸のキーに使えない文字で止まる() {
+                assert_eq!(parse_key_path("a$b"), Some((vec!["a".to_string()], "$b")));
+            }
+        }
+
+        mod parse_header {
+            use super::*;
+
+            #[test]
+            fn サーバーの節() {
+                assert_eq!(
+                    parse_header("[mcp_servers.x]"),
+                    Ok(Section::Server("x".to_string()))
+                );
+            }
+
+            #[test]
+            fn サーバーのenvの節() {
+                assert_eq!(
+                    parse_header("[mcp_servers.x.env]"),
+                    Ok(Section::ServerEnv("x".to_string()))
+                );
+            }
+
+            #[test]
+            fn 引用符つきの名前と見出しの後ろのコメント() {
+                assert_eq!(
+                    parse_header("[ mcp_servers . \"my gate\" ] # c"),
+                    Ok(Section::Server("my gate".to_string()))
+                );
+            }
+
+            #[test]
+            fn mcp_serversと関係ない表() {
+                assert_eq!(parse_header("[profile.x]"), Ok(Section::Other));
+            }
+
+            #[test]
+            fn mcp_serversと関係ない配列テーブル() {
+                assert_eq!(parse_header("[[profile]]"), Ok(Section::Other));
+            }
+
+            #[test]
+            fn mcp_serversと関係なく閉じていない見出し() {
+                assert_eq!(parse_header("[profile"), Ok(Section::Other));
+            }
+
+            #[test]
+            fn mcp_serversだけ() {
+                assert_eq!(parse_header("[mcp_servers]"), Err(()));
+            }
+
+            #[test]
+            fn サーバーのenv以外の子の表() {
+                assert_eq!(parse_header("[mcp_servers.x.tools]"), Err(()));
+            }
+
+            #[test]
+            fn サーバーの下の深い表() {
+                assert_eq!(parse_header("[mcp_servers.x.env.y]"), Err(()));
+            }
+
+            #[test]
+            fn mcp_serversの配列テーブル() {
+                assert_eq!(parse_header("[[mcp_servers.x]]"), Err(()));
+            }
+
+            #[test]
+            fn 閉じていないmcp_serversの見出し() {
+                assert_eq!(parse_header("[mcp_servers.x"), Err(()));
+            }
+
+            #[test]
+            fn 閉じの後ろにコメント以外がある() {
+                assert_eq!(parse_header("[mcp_servers.x] y"), Err(()));
+            }
+
+            #[test]
+            fn 閉じの括弧が多すぎる() {
+                assert_eq!(parse_header("[mcp_servers.x]]"), Err(()));
+            }
+        }
+
+        mod scanner {
+            use super::*;
+
+            /// 走査器を作って `run` を呼び、(戻り値, 残りの文字列) を返す
+            fn scan<R>(text: &str, run: impl FnOnce(&mut Scanner) -> R) -> (R, String) {
+                let mut scanner = Scanner { text, pos: 0 };
+                let result = run(&mut scanner);
+                (result, scanner.rest().to_string())
+            }
+
+            mod skip_multiline_string {
+                use super::*;
+
+                #[test]
+                fn 閉じの直前までと残り() {
+                    assert_eq!(
+                        scan("abc\"\"\"rest", |s| s.skip_multiline_string('"')),
+                        (Ok(()), "rest".to_string())
+                    );
+                }
+
+                #[test]
+                fn 閉じの直前の引用符一個も含める() {
+                    assert_eq!(
+                        scan("x\"\"\"\" tail", |s| s.skip_multiline_string('"')),
+                        (Ok(()), " tail".to_string())
+                    );
+                }
+
+                #[test]
+                fn 閉じの直前の引用符二個まで含める() {
+                    assert_eq!(
+                        scan("x\"\"\"\"\"\"\" tail", |s| s.skip_multiline_string('"')),
+                        (Ok(()), "\"\" tail".to_string())
+                    );
+                }
+
+                #[test]
+                fn 基本文字列はエスケープした引用符を飛ばす() {
+                    assert_eq!(
+                        scan("a\\\"\"\"b\"\"\"z", |s| s.skip_multiline_string('"')),
+                        (Ok(()), "z".to_string())
+                    );
+                }
+
+                #[test]
+                fn リテラル文字列は円記号をエスケープにしない() {
+                    assert_eq!(
+                        scan("a\\'''z", |s| s.skip_multiline_string('\'')),
+                        (Ok(()), "z".to_string())
+                    );
+                }
+
+                #[test]
+                fn 閉じられていない() {
+                    assert_eq!(scan("abc", |s| s.skip_multiline_string('"')).0, Err(()));
+                }
+
+                #[test]
+                fn 末尾の円記号で閉じられていない() {
+                    assert_eq!(scan("abc\\", |s| s.skip_multiline_string('"')).0, Err(()));
+                }
+            }
+
+            mod skip_inline_table {
+                use super::*;
+
+                #[test]
+                fn 閉じの括弧までと残り() {
+                    assert_eq!(
+                        scan(" a = 1 } tail", |s| s.skip_inline_table()),
+                        (Ok(()), " tail".to_string())
+                    );
+                }
+
+                #[test]
+                fn 入れ子のテーブルを数える() {
+                    assert_eq!(
+                        scan(" a = { b = {} } } tail", |s| s.skip_inline_table()),
+                        (Ok(()), " tail".to_string())
+                    );
+                }
+
+                #[test]
+                fn 基本文字列の中の括弧は数えない() {
+                    assert_eq!(
+                        scan(" a = \"}\" } z", |s| s.skip_inline_table()),
+                        (Ok(()), " z".to_string())
+                    );
+                }
+
+                #[test]
+                fn リテラル文字列の中の括弧は数えない() {
+                    assert_eq!(
+                        scan(" a = '}' } z", |s| s.skip_inline_table()),
+                        (Ok(()), " z".to_string())
+                    );
+                }
+
+                #[test]
+                fn 複数行文字列の中の括弧は数えない() {
+                    assert_eq!(
+                        scan(" a = \"\"\"}\"\"\" } z", |s| s.skip_inline_table()),
+                        (Ok(()), " z".to_string())
+                    );
+                }
+
+                #[test]
+                fn コメントの中の括弧は数えない() {
+                    assert_eq!(
+                        scan(" # }\n} z", |s| s.skip_inline_table()),
+                        (Ok(()), " z".to_string())
+                    );
+                }
+
+                #[test]
+                fn 閉じられていない() {
+                    assert_eq!(scan(" a = 1", |s| s.skip_inline_table()).0, Err(()));
+                }
+
+                #[test]
+                fn 閉じられていない文字列を含む() {
+                    assert_eq!(scan(" a = \"x", |s| s.skip_inline_table()).0, Err(()));
+                }
+            }
+
+            mod read_value {
+                use super::*;
+
+                #[test]
+                fn 基本文字列() {
+                    assert_eq!(
+                        scan("\"abc\" x", |s| s.read_value()),
+                        (Ok((Val::Str("abc".to_string()), false)), " x".to_string())
+                    );
+                }
+
+                #[test]
+                fn リテラル文字列() {
+                    assert_eq!(
+                        scan("'a\\b' x", |s| s.read_value()),
+                        (Ok((Val::Str("a\\b".to_string()), false)), " x".to_string())
+                    );
+                }
+
+                #[test]
+                fn trueの値() {
+                    assert_eq!(
+                        scan("true # c", |s| s.read_value()),
+                        (Ok((Val::Bool(true), false)), " # c".to_string())
+                    );
+                }
+
+                #[test]
+                fn falseの値() {
+                    assert_eq!(
+                        scan("false", |s| s.read_value()),
+                        (Ok((Val::Bool(false), false)), String::new())
+                    );
+                }
+
+                #[test]
+                fn 数値はその他() {
+                    assert_eq!(
+                        scan("42\n", |s| s.read_value()),
+                        (Ok((Val::Other, false)), "\n".to_string())
+                    );
+                }
+
+                #[test]
+                fn 裸の値はカンマと括弧と注釈で止まる() {
+                    assert_eq!(
+                        scan("1,2", |s| s.read_value()),
+                        (Ok((Val::Other, false)), ",2".to_string())
+                    );
+                }
+
+                #[test]
+                fn 複数行の基本文字列() {
+                    assert_eq!(
+                        scan("\"\"\"x\ny\"\"\" t", |s| s.read_value()),
+                        (Ok((Val::Other, true)), " t".to_string())
+                    );
+                }
+
+                #[test]
+                fn 複数行のリテラル文字列() {
+                    assert_eq!(
+                        scan("'''x\ny''' t", |s| s.read_value()),
+                        (Ok((Val::Other, true)), " t".to_string())
+                    );
+                }
+
+                #[test]
+                fn インラインテーブル() {
+                    assert_eq!(
+                        scan("{ a = 1 } t", |s| s.read_value()),
+                        (Ok((Val::Other, true)), " t".to_string())
+                    );
+                }
+
+                #[test]
+                fn 配列() {
+                    assert_eq!(
+                        scan("[\"a\"] t", |s| s.read_value()),
+                        (
+                            Ok((Val::Strings(vec!["a".to_string()]), false)),
+                            " t".to_string()
+                        )
+                    );
+                }
+
+                #[test]
+                fn 値が無い() {
+                    assert_eq!(scan("", |s| s.read_value()).0, Err(()));
+                }
+
+                #[test]
+                fn 値の位置にカンマ() {
+                    assert_eq!(scan(", x", |s| s.read_value()).0, Err(()));
+                }
+
+                #[test]
+                fn 閉じられていない文字列() {
+                    assert_eq!(scan("\"abc", |s| s.read_value()).0, Err(()));
+                }
+
+                #[test]
+                fn 閉じられていない複数行文字列() {
+                    assert_eq!(scan("\"\"\"abc", |s| s.read_value()).0, Err(()));
+                }
+
+                #[test]
+                fn 閉じられていないインラインテーブル() {
+                    assert_eq!(scan("{ a = 1", |s| s.read_value()).0, Err(()));
+                }
+            }
+
+            mod read_array {
+                use super::*;
+
+                #[test]
+                fn 空の配列() {
+                    assert_eq!(
+                        scan("] t", |s| s.read_array()),
+                        (Ok((Val::Strings(vec![]), false)), " t".to_string())
+                    );
+                }
+
+                #[test]
+                fn 文字列の並び() {
+                    assert_eq!(
+                        scan("\"a\", 'b'] t", |s| s.read_array()),
+                        (
+                            Ok((Val::Strings(vec!["a".to_string(), "b".to_string()]), false)),
+                            " t".to_string()
+                        )
+                    );
+                }
+
+                #[test]
+                fn 末尾のカンマ() {
+                    assert_eq!(
+                        scan("\"a\",]", |s| s.read_array()),
+                        (
+                            Ok((Val::Strings(vec!["a".to_string()]), false)),
+                            String::new()
+                        )
+                    );
+                }
+
+                #[test]
+                fn 文字列以外の要素があればその他() {
+                    assert_eq!(
+                        scan("\"a\", 1]", |s| s.read_array()),
+                        (Ok((Val::Other, false)), String::new())
+                    );
+                }
+
+                #[test]
+                fn 入れ子の配列はその他() {
+                    assert_eq!(
+                        scan("[\"a\"], \"b\"]", |s| s.read_array()),
+                        (Ok((Val::Other, false)), String::new())
+                    );
+                }
+
+                #[test]
+                fn 改行をまたぐ配列は複数行() {
+                    assert_eq!(
+                        scan("\n\"a\"\n]", |s| s.read_array()),
+                        (
+                            Ok((Val::Strings(vec!["a".to_string()]), true)),
+                            String::new()
+                        )
+                    );
+                }
+
+                #[test]
+                fn コメント行を挟む配列は複数行() {
+                    assert_eq!(
+                        scan("\"a\", # c\n \"b\"]", |s| s.read_array()),
+                        (
+                            Ok((Val::Strings(vec!["a".to_string(), "b".to_string()]), true)),
+                            String::new()
+                        )
+                    );
+                }
+
+                #[test]
+                fn 要素が複数行の文字列なら複数行() {
+                    assert_eq!(
+                        scan("\"\"\"x\"\"\"]", |s| s.read_array()),
+                        (Ok((Val::Other, true)), String::new())
+                    );
+                }
+
+                #[test]
+                fn 要素の間にカンマが無い() {
+                    assert_eq!(scan("\"a\" \"b\"]", |s| s.read_array()).0, Err(()));
+                }
+
+                #[test]
+                fn 閉じられていない配列() {
+                    assert_eq!(scan("\"a\"", |s| s.read_array()).0, Err(()));
+                }
+
+                #[test]
+                fn 要素が読めない() {
+                    assert_eq!(scan("\"a", |s| s.read_array()).0, Err(()));
+                }
+            }
+        }
+
+        mod apply_assignment {
+            use super::*;
+
+            fn apply(
+                section: Section,
+                keys: &[&str],
+                value: Val,
+                complex: bool,
+            ) -> (Result<(), ()>, BTreeMap<String, RawServer>) {
+                let mut servers = BTreeMap::new();
+                let keys: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
+                let result = apply_assignment(&mut servers, &section, &keys, value, complex);
+                (result, servers)
+            }
+
+            fn server(name: &str) -> Section {
+                Section::Server(name.to_string())
+            }
+
+            fn only(name: &str, raw: RawServer) -> BTreeMap<String, RawServer> {
+                BTreeMap::from([(name.to_string(), raw)])
+            }
+
+            #[test]
+            fn ルートのmcp_serversへの代入() {
+                assert_eq!(
+                    apply(Section::Root, &["mcp_servers", "x"], Val::Other, false),
+                    (Err(()), BTreeMap::new())
+                );
+            }
+
+            #[test]
+            fn ルートの別のキー() {
+                assert_eq!(
+                    apply(Section::Root, &["model"], Val::Str("x".to_string()), false),
+                    (Ok(()), BTreeMap::new())
+                );
+            }
+
+            #[test]
+            fn 関係ない節の代入は無視する() {
+                assert_eq!(
+                    apply(Section::Other, &["a", "b"], Val::Other, true),
+                    (Ok(()), BTreeMap::new())
+                );
+            }
+
+            #[test]
+            fn commandの文字列() {
+                let raw = RawServer {
+                    command: Some("x".to_string()),
+                    ..RawServer::default()
+                };
+                assert_eq!(
+                    apply(server("s"), &["command"], Val::Str("x".to_string()), false),
+                    (Ok(()), only("s", raw))
+                );
+            }
+
+            #[test]
+            fn commandが文字列でなければ記録しない() {
+                assert_eq!(
+                    apply(server("s"), &["command"], Val::Bool(true), false),
+                    (Ok(()), only("s", RawServer::default()))
+                );
+            }
+
+            #[test]
+            fn enabledの真偽() {
+                let raw = RawServer {
+                    enabled: Some(false),
+                    ..RawServer::default()
+                };
+                assert_eq!(
+                    apply(server("s"), &["enabled"], Val::Bool(false), false),
+                    (Ok(()), only("s", raw))
+                );
+            }
+
+            #[test]
+            fn enabledが真偽でなければ記録しない() {
+                assert_eq!(
+                    apply(server("s"), &["enabled"], Val::Str("no".to_string()), false),
+                    (Ok(()), only("s", RawServer::default()))
+                );
+            }
+
+            #[test]
+            fn urlは値の形を問わず印をつける() {
+                let raw = RawServer {
+                    has_url: true,
+                    ..RawServer::default()
+                };
+                assert_eq!(
+                    apply(server("s"), &["url"], Val::Other, false),
+                    (Ok(()), only("s", raw))
+                );
+            }
+
+            #[test]
+            fn argsは値をそのまま持つ() {
+                let raw = RawServer {
+                    args: Some(Val::Strings(vec!["a".to_string()])),
+                    ..RawServer::default()
+                };
+                assert_eq!(
+                    apply(
+                        server("s"),
+                        &["args"],
+                        Val::Strings(vec!["a".to_string()]),
+                        false
+                    ),
+                    (Ok(()), only("s", raw))
+                );
+            }
+
+            #[test]
+            fn 知らないキーは項目だけ作る() {
+                assert_eq!(
+                    apply(server("s"), &["note"], Val::Other, false),
+                    (Ok(()), only("s", RawServer::default()))
+                );
+            }
+
+            #[test]
+            fn envの節の値() {
+                let raw = RawServer {
+                    env: BTreeMap::from([("K".to_string(), Val::Str("v".to_string()))]),
+                    ..RawServer::default()
+                };
+                assert_eq!(
+                    apply(
+                        Section::ServerEnv("s".to_string()),
+                        &["K"],
+                        Val::Str("v".to_string()),
+                        false
+                    ),
+                    (Ok(()), only("s", raw))
+                );
+            }
+
+            #[test]
+            fn ドット付きキーは対応外() {
+                assert_eq!(
+                    apply(server("s"), &["env", "A"], Val::Str("b".to_string()), false),
+                    (Err(()), BTreeMap::new())
+                );
+            }
+
+            #[test]
+            fn 複数行の値は対応外() {
+                assert_eq!(
+                    apply(server("s"), &["note"], Val::Other, true),
+                    (Err(()), BTreeMap::new())
+                );
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // resolve_registry_path（R7）
+    // -----------------------------------------------------------------------
+    mod resolve_registry_path {
+        use super::*;
+
+        fn resolve(w: &World, gateway_env: &[(&str, &str)]) -> Result<String, String> {
+            resolve_registry_path(&owned(gateway_env), &w.env())
+        }
+
+        #[test]
+        fn ゲートウェイのtoolport_registryはtoolport_data_dirより先() {
+            assert_eq!(
+                resolve(
+                    &World::new(),
+                    &[
+                        ("TOOLPORT_REGISTRY", REGISTRY),
+                        ("TOOLPORT_DATA_DIR", r"C:\other")
+                    ]
+                ),
+                Ok(REGISTRY.to_string())
+            );
+        }
+
+        #[test]
+        fn ゲートウェイのdata_dirはregistry_jsonを足す() {
+            assert_eq!(
+                resolve(&World::new(), &[("TOOLPORT_DATA_DIR", r"C:\data")]),
+                Ok(REGISTRY.to_string())
+            );
+        }
+
+        #[test]
+        fn ゲートウェイのdata_dirの末尾の区切りは重ねない() {
+            assert_eq!(
+                resolve(&World::new(), &[("TOOLPORT_DATA_DIR", r"C:\data\")]),
+                Ok(REGISTRY.to_string())
+            );
+        }
+
+        #[test]
+        fn ゲートウェイの空のregistryはdata_dirへ進む() {
+            assert_eq!(
+                resolve(
+                    &World::new(),
+                    &[("TOOLPORT_REGISTRY", ""), ("TOOLPORT_DATA_DIR", r"C:\data")]
+                ),
+                Ok(REGISTRY.to_string())
+            );
+        }
+
+        #[test]
+        fn ゲートウェイは自分のプロセスのenvより先() {
+            let mut w = World::new();
+            w.var("TOOLPORT_REGISTRY", r"C:\nowhere\registry.json");
+            assert_eq!(
+                resolve(&w, &[("TOOLPORT_REGISTRY", REGISTRY)]),
+                Ok(REGISTRY.to_string())
+            );
+        }
+
+        #[test]
+        fn ゲートウェイの相対パスのregistry() {
+            assert_eq!(
+                resolve(
+                    &World::new(),
+                    &[("TOOLPORT_REGISTRY", r"data\registry.json")]
+                ),
+                Err(RELATIVE_LOCATION.to_string())
+            );
+        }
+
+        #[test]
+        fn ゲートウェイの相対パスのdata_dir() {
+            assert_eq!(
+                resolve(&World::new(), &[("TOOLPORT_DATA_DIR", "data")]),
+                Err(RELATIVE_LOCATION.to_string())
+            );
+        }
+
+        #[test]
+        fn プロセスのtoolport_registry() {
+            let mut w = World::new();
+            w.var("TOOLPORT_REGISTRY", r"C:\nowhere\registry.json");
+            assert_eq!(
+                resolve(&w, &[]),
+                Ok(r"C:\nowhere\registry.json".to_string())
+            );
+        }
+
+        #[test]
+        fn プロセスのdata_dir() {
+            let mut w = World::new();
+            w.var("TOOLPORT_DATA_DIR", r"C:\data");
+            assert_eq!(resolve(&w, &[]), Ok(REGISTRY.to_string()));
+        }
+
+        #[test]
+        fn プロセスのtoolport_registryはdata_dirより先() {
+            let mut w = World::new();
+            w.var("TOOLPORT_REGISTRY", r"C:\a\registry.json");
+            w.var("TOOLPORT_DATA_DIR", r"C:\b");
+            assert_eq!(resolve(&w, &[]), Ok(r"C:\a\registry.json".to_string()));
+        }
+
+        #[test]
+        fn プロセスの空文字と相対パスは次の段へ進む() {
+            let mut w = World::new();
+            w.put(DEFAULT_REGISTRY, "");
+            w.var("TOOLPORT_REGISTRY", "");
+            w.var("TOOLPORT_DATA_DIR", "relative");
+            assert_eq!(resolve(&w, &[]), Ok(DEFAULT_REGISTRY.to_string()));
+        }
+
+        #[test]
+        fn ゲートウェイのconduitの変数() {
+            for name in CONDUIT_VARS {
+                assert_eq!(
+                    resolve(
+                        &World::new(),
+                        &[("TOOLPORT_REGISTRY", REGISTRY), (name, "")]
+                    ),
+                    Err(CONDUIT_VARS_FOUND.to_string()),
+                    "{name}"
+                );
+            }
+        }
+
+        #[test]
+        fn プロセスのconduitの変数() {
+            for name in CONDUIT_VARS {
+                let mut w = World::new();
+                w.var(name, "x");
+                assert_eq!(
+                    resolve(&w, &[]),
+                    Err(CONDUIT_VARS_FOUND.to_string()),
+                    "{name}"
+                );
+            }
+        }
+
+        #[test]
+        fn windowsの既定の場所() {
+            let mut w = World::new();
+            w.put(DEFAULT_REGISTRY, "");
+            assert_eq!(resolve(&w, &[]), Ok(DEFAULT_REGISTRY.to_string()));
+        }
+
+        #[test]
+        fn windowsで既定の場所に無くconduitだけある() {
+            let mut w = World::new();
+            w.put(CONDUIT_REGISTRY_FILE, "");
+            assert_eq!(resolve(&w, &[]), Err(CONDUIT_ONLY.to_string()));
+        }
+
+        #[test]
+        fn windowsでどこにも無い() {
+            assert_eq!(resolve(&World::new(), &[]), Err(NO_REGISTRY.to_string()));
+        }
+
+        #[test]
+        fn windowsでappdataが無い() {
+            let mut env = World::new().env();
+            env.appdata = None;
+            assert_eq!(
+                resolve_registry_path(&BTreeMap::new(), &env),
+                Err(NO_DEFAULT_LOCATION.to_string())
+            );
+        }
+
+        #[test]
+        fn windowsでappdataが相対パス() {
+            let mut env = World::new().env();
+            env.appdata = Some("AppData".to_string());
+            assert_eq!(
+                resolve_registry_path(&BTreeMap::new(), &env),
+                Err(NO_DEFAULT_LOCATION.to_string())
+            );
+        }
+
+        #[test]
+        fn macosの既定の場所() {
+            let mut w = World::unix(Os::MacOs);
+            w.put(MAC_DEFAULT_REGISTRY, "");
+            assert_eq!(resolve(&w, &[]), Ok(MAC_DEFAULT_REGISTRY.to_string()));
+        }
+
+        #[test]
+        fn macosはxdg_config_homeを見ない() {
+            let mut w = World::unix(Os::MacOs);
+            w.put(MAC_DEFAULT_REGISTRY, "");
+            w.put("/xdg/Toolport/registry.json", "");
+            w.var("XDG_CONFIG_HOME", "/xdg");
+            assert_eq!(resolve(&w, &[]), Ok(MAC_DEFAULT_REGISTRY.to_string()));
+        }
+
+        #[test]
+        fn macosでホームが無い() {
+            let mut w = World::unix(Os::MacOs);
+            w.home = None;
+            assert_eq!(resolve(&w, &[]), Err(NO_DEFAULT_LOCATION.to_string()));
+        }
+
+        #[test]
+        fn macosでconduitだけある() {
+            let mut w = World::unix(Os::MacOs);
+            w.put(
+                "/Users/u/Library/Application Support/Conduit/registry.json",
+                "",
+            );
+            assert_eq!(resolve(&w, &[]), Err(CONDUIT_ONLY.to_string()));
+        }
+
+        #[test]
+        fn linuxの既定の場所は_config() {
+            let mut w = World::unix(Os::Linux);
+            w.put(LINUX_DEFAULT_REGISTRY, "");
+            assert_eq!(resolve(&w, &[]), Ok(LINUX_DEFAULT_REGISTRY.to_string()));
+        }
+
+        #[test]
+        fn linuxの絶対パスのxdg_config_homeを優先する() {
+            let mut w = World::unix(Os::Linux);
+            w.put(LINUX_DEFAULT_REGISTRY, "");
+            w.put("/xdg/Toolport/registry.json", "");
+            w.var("XDG_CONFIG_HOME", "/xdg");
+            assert_eq!(
+                resolve(&w, &[]),
+                Ok("/xdg/Toolport/registry.json".to_string())
+            );
+        }
+
+        #[test]
+        fn linuxの相対パスのxdg_config_homeは無視する() {
+            let mut w = World::unix(Os::Linux);
+            w.put(LINUX_DEFAULT_REGISTRY, "");
+            w.var("XDG_CONFIG_HOME", "xdg");
+            assert_eq!(resolve(&w, &[]), Ok(LINUX_DEFAULT_REGISTRY.to_string()));
+        }
+
+        #[test]
+        fn linuxの空のxdg_config_homeは無視する() {
+            let mut w = World::unix(Os::Linux);
+            w.put(LINUX_DEFAULT_REGISTRY, "");
+            w.var("XDG_CONFIG_HOME", "");
+            assert_eq!(resolve(&w, &[]), Ok(LINUX_DEFAULT_REGISTRY.to_string()));
+        }
+
+        #[test]
+        fn linuxでxdgの場所に置いていなければ見つからない() {
+            let mut w = World::unix(Os::Linux);
+            w.put(LINUX_DEFAULT_REGISTRY, "");
+            w.var("XDG_CONFIG_HOME", "/xdg");
+            assert_eq!(resolve(&w, &[]), Err(NO_REGISTRY.to_string()));
+        }
+
+        #[test]
+        fn linuxでホームが無く_xdgも無い() {
+            let mut w = World::unix(Os::Linux);
+            w.home = None;
+            assert_eq!(resolve(&w, &[]), Err(NO_DEFAULT_LOCATION.to_string()));
+        }
+
+        #[test]
+        fn linuxでconduitだけある() {
+            let mut w = World::unix(Os::Linux);
+            w.put("/home/u/.config/Conduit/registry.json", "");
+            assert_eq!(resolve(&w, &[]), Err(CONDUIT_ONLY.to_string()));
+        }
+
+        #[test]
+        fn 対応外のosは既定の場所を決められない() {
+            let mut env = World::new().env();
+            env.os = Os::Other;
+            assert_eq!(
+                resolve_registry_path(&BTreeMap::new(), &env),
+                Err(NO_DEFAULT_LOCATION.to_string())
             );
         }
     }
 
-    #[test]
-    fn r13_別名で同じ実体ならserved() {
-        let link = r"C:\link\edictora.exe";
-        let mut w = World::new();
-        w.put(link, "");
-        w.own = link.to_string();
-        assert_eq!(w.detect().kind(), "served-elsewhere");
-        w.aliases.insert(key(link), PRODUCT_EXE.to_string());
-        assert_eq!(w.detect(), served());
-        // registry 側が別名でも同じ
-        w.own = PRODUCT_EXE.to_string();
-        w.aliases.clear();
-        w.aliases.insert(key(PRODUCT_EXE), link.to_string());
-        w.registry(|r| r["servers"][0]["command"] = json!(link));
-        assert_eq!(
-            w.detect(),
-            Detection::Served {
-                server_id: "s1".to_string(),
-                command: link.to_string()
+    // -----------------------------------------------------------------------
+    // selected_enabled_ids（R10）
+    // -----------------------------------------------------------------------
+    mod selected_enabled_ids {
+        use super::*;
+
+        fn selected(
+            registry: &Value,
+            gateway_env: &[(&str, &str)],
+            vars: &[(&str, &str)],
+        ) -> Result<Vec<Vec<String>>, String> {
+            let mut w = World::new();
+            for (name, value) in vars {
+                w.var(name, value);
             }
-        );
-    }
+            selected_enabled_ids(registry, &owned(gateway_env), &w.env()).map(|sets| {
+                sets.into_iter()
+                    .map(|ids| ids.into_iter().map(str::to_owned).collect())
+                    .collect()
+            })
+        }
 
-    #[test]
-    fn r13_両側ともcanonicalizeに失敗したら字面で比べる() {
-        let mut w = World::new();
-        w.uncanonical.insert(key(PRODUCT_EXE));
-        w.own = r"C:/App/Current/Edictora.exe".to_string();
-        w.uncanonical.insert(key(&w.own));
-        assert_eq!(w.detect(), served());
-        // 失敗しても Unknown にはしない（直接登録に進んで二重に起動しない）
-        w.own = r"C:\other\edictora.exe".to_string();
-        w.uncanonical.insert(key(&w.own));
-        assert_eq!(w.detect(), elsewhere(PRODUCT_EXE));
-    }
+        fn two_profiles() -> Value {
+            json!([
+                {"id": "p1", "name": "A", "enabledServerIds": ["s1"]},
+                {"id": "p2", "name": "B", "enabledServerIds": []}
+            ])
+        }
 
-    #[test]
-    fn r13_他者の実行ファイルだけが無ければnotconnected() {
-        let other = r"C:\other\edictora.exe";
-        let mut w = World::new();
-        w.own = other.to_string();
-        w.remove(PRODUCT_EXE);
-        assert_eq!(w.detect(), Detection::NotConnected);
-        // 実在する別の候補があればそちらが ServedElsewhere
-        w.put(PRODUCT_EXE, "");
-        w.own = r"C:\nobody\edictora.exe".to_string();
-        two_servers(&mut w, other, true);
-        w.remove(other);
-        assert_eq!(w.detect(), elsewhere(PRODUCT_EXE));
-        w.remove(PRODUCT_EXE);
-        assert_eq!(w.detect(), Detection::NotConnected);
-        // 結果に env を含めない
-        let shown = format!("{:?}", elsewhere(PRODUCT_EXE));
-        assert!(!shown.contains("hunter2"));
-    }
+        fn sets(items: &[&[&str]]) -> Result<Vec<Vec<String>>, String> {
+            Ok(items
+                .iter()
+                .map(|ids| ids.iter().map(|id| id.to_string()).collect())
+                .collect())
+        }
 
-    #[test]
-    fn 種類名() {
-        assert_eq!(served().kind(), "served");
-        assert_eq!(elsewhere(PRODUCT_EXE).kind(), "served-elsewhere");
-        assert_eq!(Detection::NotConnected.kind(), "not-connected");
-        assert_eq!(Detection::NotServed.kind(), "not-served");
-        assert_eq!(Detection::Unknown(String::new()).kind(), "unknown");
-    }
+        #[test]
+        fn activeprofileidのプロファイル() {
+            assert_eq!(selected(&registry(), &[], &[]), sets(&[&["s1"]]));
+        }
 
-    #[test]
-    fn product_server_idsはidをツール名の前置きに変換して返す() {
-        let mut w = World::new();
-        w.var("TOOLPORT_REGISTRY", REGISTRY);
-        w.registry(|r| {
-            r["servers"] = json!([
-                {"id": "etw-mcp.v2", "transport": "stdio", "command": r"C:\gone\Edictora.exe", "args": ["mcp"], "enabled": false},
-                {"id": "other", "command": PRODUCT_EXE, "args": ["serve"]},
-                {"command": PRODUCT_EXE, "args": ["mcp"]}
-            ]);
-        });
-        assert_eq!(
-            product_server_ids(&PRODUCT, &w.env()),
-            vec!["etw_mcp_v2".to_string()]
-        );
-        // 読めない・形が違う・Conduit → 空
-        w.put(REGISTRY, "{ broken");
-        assert!(product_server_ids(&PRODUCT, &w.env()).is_empty());
-        w.registry(|r| r["version"] = json!(2));
-        assert!(product_server_ids(&PRODUCT, &w.env()).is_empty());
-        w.registry(|_| {});
-        w.var("CONDUIT_PROFILE", "x");
-        assert!(product_server_ids(&PRODUCT, &w.env()).is_empty());
-        // 既定の場所
-        let mut w = World::new();
-        w.put_json(DEFAULT_REGISTRY, &registry());
-        assert_eq!(
-            product_server_ids(&PRODUCT, &w.env()),
-            vec!["s1".to_string()]
-        );
-    }
+        #[test]
+        fn activeprofileidはnameでも引ける() {
+            let r = edited(|r| r["activeProfileId"] = json!("Default"));
+            assert_eq!(selected(&r, &[], &[]), sets(&[&["s1"]]));
+        }
 
-    #[test]
-    fn パスの補助() {
-        let w = Os::Windows;
-        assert!(
-            is_absolute(w, r"C:\a") && is_absolute(w, "c:/a") && is_absolute(w, r"\\host\share")
-        );
-        assert!(
-            !is_absolute(w, "a")
-                && !is_absolute(w, r"\a")
-                && !is_absolute(w, "C:a")
-                && !is_absolute(w, "")
-        );
-        assert_eq!(join(w, r"C:\a\", "b"), r"C:\a\b");
-        assert_eq!(join(w, "C:/", "b"), r"C:\b");
-        assert_eq!(file_name_of(r"C:\a/b\c.exe"), "c.exe");
-        assert_eq!(tool_prefix("a-b c_d9"), "a_b_c_d9");
-        assert_eq!(normalize_command(w, r#" "C:/A/b.EXE" "#), r"c:\a\b.exe");
-    }
+        #[test]
+        fn idの一致をnameの一致より先にする() {
+            let r = edited(|r| {
+                r["profiles"] = json!([
+                    {"id": "x", "name": "p1", "enabledServerIds": ["by-name"]},
+                    {"id": "p1", "name": "y", "enabledServerIds": ["by-id"]}
+                ]);
+            });
+            assert_eq!(selected(&r, &[], &[]), sets(&[&["by-id"]]));
+        }
 
-    #[test]
-    fn unixのパスの補助() {
-        for os in [Os::MacOs, Os::Linux] {
-            assert!(is_absolute(os, "/a") && is_absolute(os, "/"));
-            assert!(
-                !is_absolute(os, "a")
-                    && !is_absolute(os, "")
-                    && !is_absolute(os, r"C:\a")
-                    && !is_absolute(os, r"\\host\share")
-            );
-            assert_eq!(join(os, "/a/", "b"), "/a/b");
-            assert_eq!(join(os, "/", "b"), "/b");
-            assert_eq!(join(os, r"/a\", "b"), r"/a\/b");
+        #[test]
+        fn activeprofileidとfolderprofilesの全部を集める() {
+            let r = edited(|r| {
+                r["profiles"] = two_profiles();
+                r["folderProfiles"] = json!([{"profile": "B"}]);
+            });
+            assert_eq!(selected(&r, &[], &[]), sets(&[&["s1"], &[]]));
+        }
+
+        #[test]
+        fn activeprofileidが無くてもfolderprofilesだけで決まる() {
+            let r = edited(|r| {
+                r.as_object_mut().unwrap().remove("activeProfileId");
+                r["folderProfiles"] = json!([{"profile": "p1"}]);
+            });
+            assert_eq!(selected(&r, &[], &[]), sets(&[&["s1"]]));
+        }
+
+        #[test]
+        fn activeprofileidが空でもfolderprofilesだけで決まる() {
+            let r = edited(|r| {
+                r["activeProfileId"] = json!("");
+                r["folderProfiles"] = json!([{"profile": "p1"}]);
+            });
+            assert_eq!(selected(&r, &[], &[]), sets(&[&["s1"]]));
+        }
+
+        #[test]
+        fn プロセスのtoolport_profileだけを使う() {
+            let r = edited(|r| {
+                r["profiles"] = two_profiles();
+                r["activeProfileId"] = json!("p2");
+            });
             assert_eq!(
-                normalize_command(os, r#" "/A/b c" "#),
-                "/A/b c",
-                "空白と引用符を除くだけ"
+                selected(&r, &[], &[("TOOLPORT_PROFILE", "A")]),
+                sets(&[&["s1"]])
             );
-            assert_eq!(normalize_command(os, r"C:\A/b"), r"C:\A/b");
+        }
+
+        #[test]
+        fn toolport_profileがあればfolderprofilesは見ない() {
+            let r = edited(|r| {
+                r["profiles"] = two_profiles();
+                r["folderProfiles"] = json!([{"profile": "p2"}]);
+            });
+            assert_eq!(
+                selected(&r, &[], &[("TOOLPORT_PROFILE", "p1")]),
+                sets(&[&["s1"]])
+            );
+        }
+
+        #[test]
+        fn ゲートウェイのtoolport_profileはプロセスのenvより先() {
+            let r = edited(|r| r["profiles"] = two_profiles());
+            assert_eq!(
+                selected(
+                    &r,
+                    &[("TOOLPORT_PROFILE", "p2")],
+                    &[("TOOLPORT_PROFILE", "p1")]
+                ),
+                sets(&[&[]])
+            );
+        }
+
+        #[test]
+        fn ゲートウェイの空のtoolport_profileはプロセスのenvへ進む() {
+            let r = edited(|r| r["profiles"] = two_profiles());
+            assert_eq!(
+                selected(
+                    &r,
+                    &[("TOOLPORT_PROFILE", "")],
+                    &[("TOOLPORT_PROFILE", "p1")]
+                ),
+                sets(&[&["s1"]])
+            );
+        }
+
+        #[test]
+        fn どこにも指定が無い() {
+            let r = edited(|r| {
+                r.as_object_mut().unwrap().remove("activeProfileId");
+            });
+            assert_eq!(selected(&r, &[], &[]), Err(NO_PROFILE.to_string()));
+        }
+
+        #[test]
+        fn activeprofileidが空だけ() {
+            let r = edited(|r| r["activeProfileId"] = json!(""));
+            assert_eq!(selected(&r, &[], &[]), Err(NO_PROFILE.to_string()));
+        }
+
+        #[test]
+        fn activeprofileidが数値() {
+            let r = edited(|r| r["activeProfileId"] = json!(5));
+            assert_eq!(selected(&r, &[], &[]), Err(ACTIVE_NOT_STRING.to_string()));
+        }
+
+        #[test]
+        fn activeprofileidがnull() {
+            let r = edited(|r| r["activeProfileId"] = json!(null));
+            assert_eq!(selected(&r, &[], &[]), Err(ACTIVE_NOT_STRING.to_string()));
+        }
+
+        #[test]
+        fn folderprofilesが配列でない() {
+            let r = edited(|r| r["folderProfiles"] = json!({}));
+            assert_eq!(selected(&r, &[], &[]), Err(FOLDERS_NOT_ARRAY.to_string()));
+        }
+
+        #[test]
+        fn folderprofilesの項目にprofileが無い() {
+            let r = edited(|r| r["folderProfiles"] = json!([{"x": 1}]));
+            assert_eq!(
+                selected(&r, &[], &[]),
+                Err(FOLDER_WITHOUT_PROFILE.to_string())
+            );
+        }
+
+        #[test]
+        fn activeprofileidのプロファイルを引けない() {
+            let r = edited(|r| r["activeProfileId"] = json!("nope"));
+            assert_eq!(selected(&r, &[], &[]), Err(PROFILE_NOT_FOUND.to_string()));
+        }
+
+        #[test]
+        fn toolport_profileのプロファイルを引けない() {
+            assert_eq!(
+                selected(&registry(), &[], &[("TOOLPORT_PROFILE", "nope")]),
+                Err(PROFILE_NOT_FOUND.to_string())
+            );
+        }
+
+        #[test]
+        fn enabledserveridsに文字列でない要素がある() {
+            let r = edited(|r| r["profiles"][0]["enabledServerIds"] = json!([1]));
+            assert_eq!(selected(&r, &[], &[]), Err(BAD_ENABLED_IDS.to_string()));
+        }
+
+        #[test]
+        fn enabledserveridsが無い() {
+            let r = edited(|r| {
+                r["profiles"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("enabledServerIds");
+            });
+            assert_eq!(selected(&r, &[], &[]), Err(BAD_ENABLED_IDS.to_string()));
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // evaluate（R9・R11・R13・R12）
+    // -----------------------------------------------------------------------
+    mod evaluate {
+        use super::*;
+
+        fn eval(w: &World, registry: &Value) -> Result<Detection, String> {
+            evaluate(
+                &PRODUCT,
+                ClientId::ClaudeCode,
+                registry,
+                &BTreeMap::new(),
+                &w.env(),
+                &w.own,
+            )
+        }
+
+        fn registry_of(servers: Value, enabled_ids: Value) -> Value {
+            edited(|r| {
+                r["servers"] = servers;
+                r["profiles"][0]["enabledServerIds"] = enabled_ids;
+            })
+        }
+
+        fn server(id: &str, command: &str) -> Value {
+            json!({"id": id, "transport": "stdio", "command": command, "args": ["mcp"], "enabled": true})
+        }
+
+        mod client_scopes {
+            use super::*;
+
+            #[test]
+            fn clientscopesが無い() {
+                assert_eq!(eval(&World::new(), &registry()), Ok(served()));
+            }
+
+            #[test]
+            fn 別のクライアントの範囲は関係ない() {
+                let r = edited(|r| r["clientScopes"] = json!({"codex": "x"}));
+                assert_eq!(eval(&World::new(), &r), Ok(served()));
+            }
+
+            #[test]
+            fn 自分のクライアントの範囲が空文字() {
+                let r = edited(|r| r["clientScopes"] = json!({"claude-code": ""}));
+                assert_eq!(eval(&World::new(), &r), Ok(served()));
+            }
+
+            #[test]
+            fn 自分のクライアントに範囲がある() {
+                let r = edited(|r| r["clientScopes"] = json!({"claude-code": "work"}));
+                assert_eq!(eval(&World::new(), &r), Err(SCOPED.to_string()));
+            }
+
+            #[test]
+            fn 自分のクライアントの範囲がnull() {
+                let r = edited(|r| r["clientScopes"] = json!({"claude-code": null}));
+                assert_eq!(eval(&World::new(), &r), Err(SCOPED.to_string()));
+            }
+
+            #[test]
+            fn clientscopesが配列() {
+                let r = edited(|r| r["clientScopes"] = json!([]));
+                assert_eq!(eval(&World::new(), &r), Err(SCOPES_NOT_OBJECT.to_string()));
+            }
+
+            #[test]
+            fn clientscopesがnull() {
+                let r = edited(|r| r["clientScopes"] = json!(null));
+                assert_eq!(eval(&World::new(), &r), Err(SCOPES_NOT_OBJECT.to_string()));
+            }
+
+            #[test]
+            fn 一致するサーバーが無くても先に確かめる() {
+                let r = edited(|r| {
+                    r["clientScopes"] = json!({"claude-code": "work"});
+                    r["servers"] = json!([]);
+                });
+                assert_eq!(eval(&World::new(), &r), Err(SCOPED.to_string()));
+            }
+        }
+
+        mod server_match {
+            use super::*;
+
+            fn not_served(edit: impl FnOnce(&mut Value)) -> Result<Detection, String> {
+                eval(&World::new(), &edited(edit))
+            }
+
+            #[test]
+            fn サーバーが無い() {
+                assert_eq!(
+                    not_served(|r| r["servers"] = json!([])),
+                    Ok(Detection::NotServed)
+                );
+            }
+
+            #[test]
+            fn enabledがfalse() {
+                assert_eq!(
+                    not_served(|r| r["servers"][0]["enabled"] = json!(false)),
+                    Ok(Detection::NotServed)
+                );
+            }
+
+            #[test]
+            fn enabledが文字列のtrue() {
+                assert_eq!(
+                    not_served(|r| r["servers"][0]["enabled"] = json!("true")),
+                    Ok(Detection::NotServed)
+                );
+            }
+
+            #[test]
+            fn transportがstdio以外() {
+                assert_eq!(
+                    not_served(|r| r["servers"][0]["transport"] = json!("http")),
+                    Ok(Detection::NotServed)
+                );
+            }
+
+            #[test]
+            fn argsにmode_argが無い() {
+                assert_eq!(
+                    not_served(|r| r["servers"][0]["args"] = json!(["serve"])),
+                    Ok(Detection::NotServed)
+                );
+            }
+
+            #[test]
+            fn argsに文字列でない要素がある() {
+                assert_eq!(
+                    not_served(|r| r["servers"][0]["args"] = json!(["mcp", 1])),
+                    Ok(Detection::NotServed)
+                );
+            }
+
+            #[test]
+            fn 別の製品のコマンド() {
+                assert_eq!(
+                    not_served(|r| r["servers"][0]["command"] = json!(r"C:\app\current\other.exe")),
+                    Ok(Detection::NotServed)
+                );
+            }
+
+            #[test]
+            fn 使われるプロファイルで有効でない() {
+                assert_eq!(
+                    not_served(|r| r["profiles"][0]["enabledServerIds"] = json!(["other"])),
+                    Ok(Detection::NotServed)
+                );
+            }
+
+            #[test]
+            fn folderprofilesの全部で有効でなければnotserved() {
+                let r = edited(|r| {
+                    r["profiles"] = json!([
+                        {"id": "p1", "name": "A", "enabledServerIds": ["s1"]},
+                        {"id": "p2", "name": "B", "enabledServerIds": []}
+                    ]);
+                    r["folderProfiles"] = json!([{"profile": "B"}]);
+                });
+                assert_eq!(eval(&World::new(), &r), Ok(Detection::NotServed));
+            }
+
+            #[test]
+            fn folderprofilesの全部で有効ならserved() {
+                let r = edited(|r| r["folderProfiles"] = json!([{"profile": "p1"}]));
+                assert_eq!(eval(&World::new(), &r), Ok(served()));
+            }
+
+            #[test]
+            fn ファイル名は大小を区別せずexeを除き_argsのどこかにmode_argがある() {
+                let mut w = World::new();
+                w.put(r"C:\app\EDICTORA.EXE", "");
+                w.own = r"C:\app\EDICTORA.EXE".to_string();
+                let r = edited(|r| {
+                    r["servers"][0]["command"] = json!(r"C:\app\EDICTORA.EXE");
+                    r["servers"][0]["args"] = json!(["--x", "mcp"]);
+                });
+                assert_eq!(
+                    eval(&w, &r),
+                    Ok(Detection::Served {
+                        server_id: "s1".to_string(),
+                        command: r"C:\app\EDICTORA.EXE".to_string()
+                    })
+                );
+            }
+
+            #[test]
+            fn 選ばれたプロファイルを引けなければエラーを返す() {
+                let r = edited(|r| r["activeProfileId"] = json!("nope"));
+                assert_eq!(eval(&World::new(), &r), Err(PROFILE_NOT_FOUND.to_string()));
+            }
+        }
+
+        mod executables {
+            use super::*;
+
+            #[test]
+            fn 実行ファイルが無ければnotconnected() {
+                let mut w = World::new();
+                w.remove(PRODUCT_EXE);
+                assert_eq!(eval(&w, &registry()), Ok(Detection::NotConnected));
+            }
+
+            #[test]
+            fn 絶対パスでないコマンドは実在しない扱い() {
+                let r = edited(|r| r["servers"][0]["command"] = json!("edictora.exe"));
+                assert_eq!(eval(&World::new(), &r), Ok(Detection::NotConnected));
+            }
+
+            #[test]
+            fn 実在するサーバーが一つでもあればserved() {
+                let r = registry_of(
+                    json!([
+                        server("gone", r"C:\gone\edictora.exe"),
+                        server("s1", PRODUCT_EXE)
+                    ]),
+                    json!(["gone", "s1"]),
+                );
+                assert_eq!(eval(&World::new(), &r), Ok(served()));
+            }
+
+            #[test]
+            fn 無効化されたものだけが実在しないならnotserved() {
+                let r = edited(|r| {
+                    r["servers"][0]["enabled"] = json!(false);
+                    r["servers"][0]["command"] = json!(r"C:\gone\edictora.exe");
+                });
+                assert_eq!(eval(&World::new(), &r), Ok(Detection::NotServed));
+            }
+
+            #[test]
+            fn サーバーのenvが壊れていても読まない() {
+                let r = edited(|r| r["servers"][0]["env"] = json!(42));
+                assert_eq!(eval(&World::new(), &r), Ok(served()));
+            }
+        }
+
+        mod same_entity {
+            use super::*;
+
+            const OTHER: &str = r"C:\other\edictora.exe";
+
+            fn two(own_first: bool) -> (World, Value) {
+                let mut w = World::new();
+                w.put(OTHER, "");
+                let servers = if own_first {
+                    json!([server("s1", PRODUCT_EXE), server("s2", OTHER)])
+                } else {
+                    json!([server("s2", OTHER), server("s1", PRODUCT_EXE)])
+                };
+                (w, registry_of(servers, json!(["s1", "s2"])))
+            }
+
+            #[test]
+            fn 自分が先でも自分と同じ実体がservedになる() {
+                let (w, r) = two(true);
+                assert_eq!(eval(&w, &r), Ok(served()));
+            }
+
+            #[test]
+            fn 他者が先でも自分と同じ実体がservedになる() {
+                let (w, r) = two(false);
+                assert_eq!(eval(&w, &r), Ok(served()));
+            }
+
+            #[test]
+            fn 自分が無ければ自分のコピーが先ならそれがservedelsewhere() {
+                let (mut w, r) = two(true);
+                w.own = r"C:\nobody\edictora.exe".to_string();
+                assert_eq!(eval(&w, &r), Ok(elsewhere(PRODUCT_EXE)));
+            }
+
+            #[test]
+            fn 自分が無ければ他者が先ならそれがservedelsewhere() {
+                let (mut w, r) = two(false);
+                w.own = r"C:\nobody\edictora.exe".to_string();
+                assert_eq!(
+                    eval(&w, &r),
+                    Ok(Detection::ServedElsewhere {
+                        server_id: "s2".to_string(),
+                        command: OTHER.to_string()
+                    })
+                );
+            }
+
+            #[test]
+            fn 他者の実行ファイルだけが無ければ自分のコピーがservedelsewhere() {
+                let (mut w, r) = two(true);
+                w.own = r"C:\nobody\edictora.exe".to_string();
+                w.remove(OTHER);
+                assert_eq!(eval(&w, &r), Ok(elsewhere(PRODUCT_EXE)));
+            }
+
+            #[test]
+            fn 実行ファイルがどれも無ければnotconnected() {
+                let (mut w, r) = two(true);
+                w.own = r"C:\nobody\edictora.exe".to_string();
+                w.remove(OTHER);
+                w.remove(PRODUCT_EXE);
+                assert_eq!(eval(&w, &r), Ok(Detection::NotConnected));
+            }
+
+            #[test]
+            fn 他者だけの実行ファイルが無くnotconnected() {
+                let mut w = World::new();
+                w.own = OTHER.to_string();
+                w.remove(PRODUCT_EXE);
+                assert_eq!(eval(&w, &registry()), Ok(Detection::NotConnected));
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // two_servers を使う detect 越しの順序（自分と他者の並び）
+    // -----------------------------------------------------------------------
+    mod ordering_through_detect {
+        use super::*;
+
+        #[test]
+        fn 自分と他者が両方有効なら自分が先でもserved() {
+            let other = r"C:\other\edictora.exe";
+            let mut w = World::new();
+            w.put(other, "");
+            two_servers(&mut w, other, true);
+            assert_eq!(w.detect(), served());
+        }
+
+        #[test]
+        fn 自分と他者が両方有効なら他者が先でもserved() {
+            let other = r"C:\other\edictora.exe";
+            let mut w = World::new();
+            w.put(other, "");
+            two_servers(&mut w, other, false);
+            assert_eq!(w.detect(), served());
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 小さな補助（cccc基準以下。既存のテストを残す）
+    // -----------------------------------------------------------------------
+    mod small_helpers {
+        use super::*;
+
+        #[test]
+        fn 種類名() {
+            assert_eq!(served().kind(), "served");
+            assert_eq!(elsewhere(PRODUCT_EXE).kind(), "served-elsewhere");
+            assert_eq!(Detection::NotConnected.kind(), "not-connected");
+            assert_eq!(Detection::NotServed.kind(), "not-served");
+            assert_eq!(Detection::Unknown(String::new()).kind(), "unknown");
+        }
+
+        #[test]
+        fn パスの補助() {
+            let w = Os::Windows;
+            assert!(
+                is_absolute(w, r"C:\a")
+                    && is_absolute(w, "c:/a")
+                    && is_absolute(w, r"\\host\share")
+            );
+            assert!(
+                !is_absolute(w, "a")
+                    && !is_absolute(w, r"\a")
+                    && !is_absolute(w, "C:a")
+                    && !is_absolute(w, "")
+            );
+            assert_eq!(join(w, r"C:\a\", "b"), r"C:\a\b");
+            assert_eq!(join(w, "C:/", "b"), r"C:\b");
+            assert_eq!(file_name_of(r"C:\a/b\c.exe"), "c.exe");
+            assert_eq!(tool_prefix("a-b c_d9"), "a_b_c_d9");
+            assert_eq!(normalize_command(w, r#" "C:/A/b.EXE" "#), r"c:\a\b.exe");
+        }
+
+        #[test]
+        fn unixのパスの補助() {
+            for os in [Os::MacOs, Os::Linux] {
+                assert!(is_absolute(os, "/a") && is_absolute(os, "/"));
+                assert!(
+                    !is_absolute(os, "a")
+                        && !is_absolute(os, "")
+                        && !is_absolute(os, r"C:\a")
+                        && !is_absolute(os, r"\\host\share")
+                );
+                assert_eq!(join(os, "/a/", "b"), "/a/b");
+                assert_eq!(join(os, "/", "b"), "/b");
+                assert_eq!(join(os, r"/a\", "b"), r"/a\/b");
+                assert_eq!(
+                    normalize_command(os, r#" "/A/b c" "#),
+                    "/A/b c",
+                    "空白と引用符を除くだけ"
+                );
+                assert_eq!(normalize_command(os, r"C:\A/b"), r"C:\A/b");
+            }
         }
     }
 }
