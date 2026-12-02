@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.44 - 2026-12-02
 
 ### 修正
 
