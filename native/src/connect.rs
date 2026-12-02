@@ -1295,6 +1295,24 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            // 並列のテストが fork した子プロセスが、書き込み用の fd を exec まで握ることがある。
+            // その間にスクリプトを実行すると ETXTBSY（os error 26）になり、製品側は起動失敗を
+            // 「不一致」として扱うため記録が空になる。起動できるまで試してから返す。
+            let mut started = false;
+            for _ in 0..200 {
+                match std::process::Command::new(&path).output() {
+                    Err(error) if error.raw_os_error() == Some(26) => {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    result => {
+                        result.unwrap();
+                        started = true;
+                        break;
+                    }
+                }
+            }
+            assert!(started, "the stub CLI stayed busy");
+            let _ = fs::remove_file(dir.join("calls.log"));
         }
         path
     }
