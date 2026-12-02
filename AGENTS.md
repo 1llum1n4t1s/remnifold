@@ -10,7 +10,7 @@ Remnifold は、自分で運用する Cloudflare サーバーと、Claude Code�
 - API キー、生成されたリソース ID、`.dev.vars`、`.wrangler/`、プロビジョニング状態をコミットしない。
 - 明示の依頼なしに、デプロイ、リモート DB の移行、公開、R2 への書き込み、リモート作成、push、`topics-setup --apply`、`server-live-test`、リモート統合、`memory-organize prepare`/`commit` を行わない。`v<x.y.z>` タグの push は R2 公開を始める。`release/*` ブランチは新しく作らない（1.0.32 で凍結）。
 - 検証中に、本人の実環境(アプリのフォルダー、設定、`settings.json`、登録、HKCU `Run`)へ Setup・`install`・`connect`・`setup` を実行しない。
-- 人が読む文言を変えたら9言語の辞書をすべて更新する。AI 向けの文言は英語のまま。`README.md` か `docs/readme/` を変えたら全 `README.<tag>.md` も同じ変更で直す。
+- 人が読む文言を変えたら9言語の辞書をすべて更新する。AI 向けの文言は英語のまま。`README.md` を変えたら全 `README.<tag>.md` も同じ変更で直す。
 - 影響する検証(`cargo xtask check` など)と `git diff --check` を行う。
 
 ## 先に読む文書
