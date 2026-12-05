@@ -116,6 +116,7 @@ try {
         '--runtime', 'win-x64',
         '--instLocation', 'PerUser',
         '--mainExe', 'remnifold.exe',
+        '--icon', (Join-Path $repo 'assets/icon/remnifold.ico'),
         '--packDir', $payload,
         '--outputDir', $packages,
         '--shortcuts', 'StartMenuRoot',

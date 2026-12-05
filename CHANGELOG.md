@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### 変更
+
+- Setup・アプリにアイコンを設定しました（Windows の `.ico`、macOS の `.icns`、Linux の PNG を `assets/icon/` に置き、`vpk pack --icon` へ渡します）。
+
 ## 1.0.45 - 2026-12-06
 
 ### 変更

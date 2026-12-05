@@ -147,6 +147,7 @@ vpk --skip-updates pack \
   --packId "$pack_id" --packTitle Remnifold --packAuthors Kagayoi \
   --packVersion "$version" --channel osx --runtime osx-arm64 \
   --mainExe remnifold --packDir "$work/payload" --outputDir "$work/packages" \
+  --icon "$repo/assets/icon/remnifold.icns" \
   --bundleId "$bundle_id" --delta None \
   --signEntitlements "$repo/scripts/velopack/macos.entitlements" \
   ${signing[@]+"${signing[@]}"}

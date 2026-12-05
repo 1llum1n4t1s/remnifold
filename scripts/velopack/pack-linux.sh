@@ -96,6 +96,7 @@ vpk --skip-updates pack \
   --packId "$pack_id" --packTitle Remnifold --packAuthors Kagayoi \
   --packVersion "$version" --channel "$channel" --runtime "$channel" \
   --mainExe remnifold --packDir "$work/payload" --outputDir "$work/packages" \
+  --icon "$repo/assets/icon/remnifold.png" \
   --delta None
 
 packages="$work/packages"
