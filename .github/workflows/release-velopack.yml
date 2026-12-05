@@ -139,8 +139,8 @@ jobs:
       - name: Prepare Rust and Velopack CLI
         run: |
           $ErrorActionPreference = 'Stop'
-          rustup toolchain install 1.100.1 --profile minimal
-          rustup default 1.100.1
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
           rustup target add x86_64-pc-windows-msvc
           # scripts/velopack/pack-windows.ps1 が要求する固定版。
           dotnet tool install --global vpk --version 1.2.161
@@ -297,8 +297,8 @@ jobs:
         run: |
           set -euo pipefail
           test "$(uname -s)-$(uname -m)" = 'Darwin-arm64'
-          rustup toolchain install 1.100.1 --profile minimal --target aarch64-apple-darwin
-          rustup default 1.100.1
+          rustup toolchain install 1.100.0 --profile minimal --target aarch64-apple-darwin
+          rustup default 1.100.0
 
       - name: Require the version tag to match the package version
         run: |
@@ -546,8 +546,8 @@ jobs:
           set -euo pipefail
           # matrix の runs-on と実際の CPU の取り違えを、梱包の前に検出する（pack-linux.sh は uname -m でチャネルを決める）。
           test "$(uname -m)" = "${{ matrix.machine }}"
-          rustup toolchain install 1.100.1 --profile minimal
-          rustup default 1.100.1
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
 
       - name: Require the version tag to match the package version
         run: |
