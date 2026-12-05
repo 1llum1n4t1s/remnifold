@@ -11,7 +11,7 @@
 //!
 //! # なぜ必要か
 //! Velopack の高速フック（install / updated / uninstall）は Windows でしか呼ばれない（velopack crate
-//! 1.2.161 の `VelopackApp` で、フックの登録関数自体が `cfg(target_os = "windows")`）。macOS の .pkg は
+//! 1.3.39-g8d2844f の `VelopackApp` で、フックの登録関数自体が `cfg(target_os = "windows")`）。macOS の .pkg は
 //! 導入後に `VELOPACK_FIRSTRUN=1 open <bundle>` でアプリを1回起動するだけで、更新（UpdateMac apply）は
 //! アプリを起動しない。そこで、Remnifold 自身が起動したときに「登録が今の自分を指しているか」を確かめ、
 //! 違うときだけ登録する。

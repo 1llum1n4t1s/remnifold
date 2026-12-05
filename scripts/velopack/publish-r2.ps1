@@ -4,7 +4,7 @@
 # （Setup・releases.<channel>.json・full nupkg など）。アプリの自動更新は releases.<channel>.json と
 # full nupkg を読むため、Setup だけでなくこれらも置く必要がある。
 #
-# 方式は同じ Velopack 1.2.161 で R2 配信している Skilvella / Shisui / Edictora に合わせる
+# 方式は同じ R2 配信方式（vpk の版は各アプリが固定する）で配信している Skilvella / Shisui / Edictora に合わせる
 # （同梱の R2Distribution.Common.ps1 / R2Transfer.Core.cs は同一のコピー。Node.js・Wrangler 不要）。
 # - 厳格な install 用の releases/<version>/index.json とは別の `velopack/` 階層へ置く。既存のオブジェクトには触れない。
 # - 版付きの成果物（*.nupkg、版番号を含む名前）は「新規作成のみ」で配信し、既存オブジェクトを上書きしない。

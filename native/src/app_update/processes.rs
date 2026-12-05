@@ -10,7 +10,7 @@
 //! `$TMPDIR/appimage_extracted_<hash>/usr/bin/remnifold`）を指すため、導入先のパスの前方一致では判定できない。
 //! そこで Velopack 自身が「自分の AppImage」を知るのと同じ手掛かり、AppImage のランタイムが起動時に設定する
 //! 環境変数 `APPIMAGE`（AppImage 本体の絶対パス）を `/proc/<pid>/environ` から読み、自分の AppImage と
-//! 一致するプロセスを「同じ導入から動くもの」とみなす（velopack crate 1.2.161 の locator も `$APPIMAGE` で
+//! 一致するプロセスを「同じ導入から動くもの」とみなす（velopack crate 1.3.39-g8d2844f の locator も `$APPIMAGE` で
 //! AppImage を特定する）。次のプロセスは数えない。
 //! - 自分自身と、自分の祖先（PPid の連鎖）。AppImage の AppRun（vpk が生成するシェルスクリプト）は `exec` で
 //!   主実行ファイルへ置き換わるが、別のシェル経由の起動などで `APPIMAGE` を持つ親が残っても、自分の起動の
@@ -23,7 +23,7 @@
 //! 動いていれば適用しない」安全側への誤検出として受け入れる。他の利用者のプロセスの environ は読めないので
 //! 読み飛ばす（AppImage は利用者のものなので、自分の Remnifold は必ず読める）。
 //! なお Linux の適用（UpdateNix）は AppImage を `mv -f` で置き換えるだけで、他のプロセスを止めない
-//! （velopack リポジトリ 1.2.161 の `apply_linux_impl.rs`）。それでも Windows・macOS と同じく、他のプロセスが
+//! （velopack リポジトリ 1.3.39-g8d2844f の `apply_linux_impl.rs`）。それでも Windows・macOS と同じく、他のプロセスが
 //! 動いている間は適用しない（本人の方針。動作中のプロセスは古い版のまま動き続けるため、版を混ぜない）。
 use std::path::Path;
 #[cfg(not(target_os = "linux"))]

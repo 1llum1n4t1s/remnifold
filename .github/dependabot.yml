@@ -11,6 +11,9 @@ updates:
       time: '09:00'
       timezone: Asia/Tokyo
     open-pull-requests-limit: 5
+    # velopack の crate は梱包スクリプトと CI の vpk と同じ版に揃える必要があるため、手で上げる。
+    ignore:
+      - dependency-name: velopack
     groups:
       minor-and-patch:
         patterns: ['*']

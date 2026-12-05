@@ -1,6 +1,6 @@
 # Setup installer (Velopack)
 
-packId は `RemnifoldApp`（`Remnifold` は作業フォルダーと衝突）、Velopack CLI は 1.2.161、クレートは `=1.2.161`。フィード `https://remnifold-updates.kagayoi.com/velopack/` は strict の索引とは別である。実装は `native/src/app_update.rs` と `native/src/app_update/`、設計は [DESIGN.md](../design/local-runtime-and-distribution.md#setup-installer-velopack)。
+packId は `RemnifoldApp`（`Remnifold` は作業フォルダーと衝突）、Velopack CLI は 1.3.39-g8d2844f（プレリリース版。版を完全に指定して入れる）、クレートは `=1.3.39-g8d2844f`。フィード `https://remnifold-updates.kagayoi.com/velopack/` は strict の索引とは別である。実装は `native/src/app_update.rs` と `native/src/app_update/`、設計は [DESIGN.md](../design/local-runtime-and-distribution.md#setup-installer-velopack)。
 
 マルチプロセスのアプリなので、他プロセスを強制終了する apply を日中に行わない。
 

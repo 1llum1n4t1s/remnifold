@@ -17,7 +17,7 @@
 //! # Linux（AppImage）の信頼モデル（本人の判断、2026-11-15）
 //! AppImage にはコード署名の標準が無いため、Linux は「R2 からの HTTPS」と「Velopack のフィードのハッシュ照合」
 //! で信頼する。Velopack は取得時に、nupkg の SHA-256（無ければ SHA-1）をフィード `releases.linux-*.json` の値と
-//! 照合してから確定する（velopack crate 1.2.161 `UpdateManager::download_updates` / `verify_package_checksum`）。
+//! 照合してから確定する（velopack crate 1.3.39-g8d2844f `UpdateManager::download_updates` / `verify_package_checksum`）。
 //! ここでは、それに加えて署名の検証はしない。代わりに、適用の直前に次の「置き場の健全性」だけを確かめる。
 //! - Velopack の Linux の取得先は `/var/tmp/velopack/<packId>/packages` に固定されている（HOME に従わない。
 //!   crate の locator）。`/var/tmp` は他の利用者も書けるため、別の利用者が先にこのフォルダーを作っておくと、
@@ -26,7 +26,7 @@
 //!   いずれも自分の所有で、他人（other）が書けず、グループが書ける場合はそのグループが自分の主グループである
 //!   こと（Ubuntu の既定 umask 002 の利用者別グループを許すため）、nupkg がリンクでない通常ファイルであることを
 //!   要求する。満たさなければ適用しない（untrusted）。
-//! - nupkg の中身は、vpk 1.2.161 の Linux 版の形（`lib/app/` 直下に AppImage がちょうど1つ）であることと、
+//! - nupkg の中身は、vpk 1.3.39-g8d2844f の Linux 版の形（`lib/app/` 直下に AppImage がちょうど1つ）であることと、
 //!   曖昧な名前（`\`・`:`・`..`・絶対パス）が無いことを確かめる。
 //!
 //! 限界: R2 の配信元に別のビルドを置かれた場合（フィードごと差し替えられた場合）は防げない。将来、独自の署名
@@ -97,7 +97,7 @@ pub fn verify_package(package: &Path) -> Result<()> {
 }
 
 /// Linux の nupkg の名前を確かめる。曖昧な名前はパッケージごと拒否し、`lib/app/` 直下の AppImage が
-/// ちょうど1つあることを要求する（vpk 1.2.161 の Linux の nupkg の形。UpdateNix はこれを取り出して置き換える）。
+/// ちょうど1つあることを要求する（vpk 1.3.39-g8d2844f の Linux の nupkg の形。UpdateNix はこれを取り出して置き換える）。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn linux_package_names(names: &[String]) -> Result<()> {
     let mut appimages = 0;

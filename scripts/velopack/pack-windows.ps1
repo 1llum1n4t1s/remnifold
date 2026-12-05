@@ -51,8 +51,8 @@ for ($folder = $work; $null -ne $folder; $folder = $folder.Parent) {
 }
 # GitHub Actions では vpk が色付け用のエスケープシーケンスを出し、`\b` の照合が外れるため取り除いてから比べる。
 $vpkHelp = (vpk --help | Out-String) -replace "`e\[[0-9;]*m", ''
-if ($vpkHelp -notmatch '\bVelopack CLI 1\.2\.161\b') {
-    throw 'Velopack CLI 1.2.161 is required.'
+if ($vpkHelp -notmatch '\bVelopack CLI 1\.3\.39-g8d2844f\b') {
+    throw 'Velopack CLI 1.3.39-g8d2844f is required.'
 }
 
 $signing = @()
