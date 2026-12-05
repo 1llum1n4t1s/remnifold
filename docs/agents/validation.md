@@ -1,6 +1,6 @@
 # Validation
 
-開発と CI には Rust 1.100.0 を使い、ネイティブクレートが宣言する最低限の Rust 1.97 を維持する。コマンドは、ルートのワークスペースのロックファイルを使い、リポジトリのルートから実行する。ネイティブのツールチェーンは、固定された esbuild、ネイティブの TypeScript、workerd、Cloudflare の型を、Node.js なしで `.devtools` にダウンロードする（`--tool-root <absolute-cache>` で上書きできる）。`--work-root <absolute-output>` または `REMNIFOLD_VALIDATION_DIR` が検証の出力先を選ぶ（既定は `<OS-temp>/remnifold-validation`）。アップデーターの作業ルートは、リポジトリ、プラグインのソース、Codex のホームの外に置き、リンクされた祖先がないようにする。特定のマシンのドライブやフォルダーに依存しない。
+開発と CI には Rust 1.100.1 を使い、ネイティブクレートが宣言する最低限の Rust 1.97 を維持する。コマンドは、ルートのワークスペースのロックファイルを使い、リポジトリのルートから実行する。ネイティブのツールチェーンは、固定された esbuild、ネイティブの TypeScript、workerd、Cloudflare の型を、Node.js なしで `.devtools` にダウンロードする（`--tool-root <absolute-cache>` で上書きできる）。`--work-root <absolute-output>` または `REMNIFOLD_VALIDATION_DIR` が検証の出力先を選ぶ（既定は `<OS-temp>/remnifold-validation`）。アップデーターの作業ルートは、リポジトリ、プラグインのソース、Codex のホームの外に置き、リンクされた祖先がないようにする。特定のマシンのドライブやフォルダーに依存しない。
 
 ```sh
 cargo xtask prepare

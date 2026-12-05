@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### 変更
+
+- 開発と CI の Rust を 1.100.1 に更新しました。アプリが宣言する最低の Rust 1.97 は変えていません。
+- 検証に使う workerd と Cloudflare の型を 2026-12-03 の安定版（workerd 1.20261203.1、workers-types 5.20261203.1）に更新しました。
+- Rust の依存を更新しました。fancy-regex 0.21.0、windows-sys 0.101.0、zip 9.9.0、sha2 0.11.3、jsonc-parser 0.34.2 を含みます。記憶の保存・検索・MCP の契約は変えていません。
+
 ## 1.0.44 - 2026-12-02
 
 ### 修正
