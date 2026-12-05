@@ -748,6 +748,23 @@ mod cli_dispatch {
         assert_eq!(stderr_of(&output), "A hook event is required.");
     }
 
+    /// イベントの無い hook は stdin を読まずに終了する。書き込みが EPIPE になっても、
+    /// 終了コードと標準エラーの断言は並行実行でも外れない。
+    #[test]
+    fn a_hook_without_an_event_reports_under_concurrent_stdin_writes() {
+        let mut threads = Vec::new();
+        for _ in 0..16 {
+            threads.push(thread::spawn(|| {
+                let output = cli(&["hook"], b"{}");
+                assert_eq!(output.status.code(), Some(1));
+                assert_eq!(stderr_of(&output), "A hook event is required.");
+            }));
+        }
+        for thread in threads {
+            thread.join().expect("hook stdin race thread");
+        }
+    }
+
     #[test]
     fn a_hook_with_unparsable_input_stays_silent() {
         let output = cli(&["hook", "UserPromptSubmit"], b"{broken");
