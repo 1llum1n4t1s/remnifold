@@ -83,7 +83,7 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Install locked Rust toolchain
-        run: rustup toolchain install 1.100.0 --profile minimal --component clippy && rustup default 1.100.0
+        run: rustup toolchain install 1.100.1 --profile minimal --component clippy && rustup default 1.100.1
 
       - name: Install Velopack CLI 1.2.161 into the work folder
         run: |

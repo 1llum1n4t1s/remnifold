@@ -69,7 +69,7 @@ impl BoundedChild {
             let _ = err_tx.send(Completion::Stderr(result));
         });
         thread::spawn(move || {
-            let result = stdin.write_all(&input);
+            let result = completed_stdin_write(stdin.write_all(&input));
             drop(stdin);
             let _ = tx.send(Completion::Input(result));
         });
@@ -143,6 +143,34 @@ pub fn read_limited(reader: impl Read) -> io::Result<Vec<u8>> {
 }
 pub fn run(command: &mut Command, input: &[u8], timeout: Duration) -> io::Result<Output> {
     BoundedChild::spawn(command, input.to_vec(), timeout)?.wait()
+}
+
+/// 子が stdin を読まずに終了すると、書き込みは EPIPE（Broken pipe）になる。
+/// `hook` にイベントが無い場合など、終了コードと標準エラーで結果を判定するコマンドがこれにあたる。
+/// 閉じたパイプは書き込み完了として扱い、それ以外の書き込み失敗はそのまま返す。
+fn completed_stdin_write(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        other => other,
+    }
+}
+#[cfg(test)]
+mod completed_stdin_write_tests {
+    use super::*;
+
+    #[test]
+    fn a_closed_pipe_is_a_finished_write_and_other_errors_stay_errors() {
+        assert!(completed_stdin_write(Ok(())).is_ok());
+        assert!(
+            completed_stdin_write(Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"))).is_ok()
+        );
+        assert!(
+            completed_stdin_write(Err(io::Error::other(
+                "native child output exceeded 8 MiB limit"
+            )))
+            .is_err()
+        );
+    }
 }
 
 /// MCP の送信を有限キューへ渡し、stdin 停止時にも応答期限から子を終了できる。

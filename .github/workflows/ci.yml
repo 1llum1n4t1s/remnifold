@@ -86,7 +86,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - name: Install locked Rust toolchain
         # Bootstrap uses the hosted runner's managed TEMP until isolation is configured.
-        run: rustup toolchain install 1.100.0 --profile minimal && rustup default 1.100.0
+        run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
       - name: Assert the runner builds the matrix target natively
         # matrix の runs-on の取り違え（例: ARM ランナーで x64 を作る）を、ビルド前に失敗させて防ぐ。
         run: |
@@ -113,7 +113,7 @@ jobs:
           build="$root/build"
           if [[ "$GITHUB_REF" != refs/heads/release/* ]]; then build="$workspace/target"; fi
           export CI_ROOT="$root"
-          rustup run 1.100.0 rustc --edition 2024 dev/src/ci_runner.rs -o "$RUNNER_TEMP/remnifold-ci-paths.exe"
+          rustup run 1.100.1 rustc --edition 2024 dev/src/ci_runner.rs -o "$RUNNER_TEMP/remnifold-ci-paths.exe"
           "$RUNNER_TEMP/remnifold-ci-paths.exe" ensure-directory "$root"
           mkdir -p "$root/tmp" "$root/tools" "$root/validation" "$root/guard"
           {
@@ -246,7 +246,7 @@ jobs:
           git checkout --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - name: Install locked Rust toolchain
-        run: rustup toolchain install 1.100.0 --profile minimal && rustup default 1.100.0
+        run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
       - name: Configure isolated output directories
         run: |
           set -euo pipefail
@@ -257,7 +257,7 @@ jobs:
           build="$root/build"
           if [[ "$GITHUB_REF" != refs/heads/release/* ]]; then build="$GITHUB_WORKSPACE/target"; fi
           export CI_ROOT="$root"
-          rustup run 1.100.0 rustc --edition 2024 dev/src/ci_runner.rs -o "$RUNNER_TEMP/remnifold-ci-paths.exe"
+          rustup run 1.100.1 rustc --edition 2024 dev/src/ci_runner.rs -o "$RUNNER_TEMP/remnifold-ci-paths.exe"
           "$RUNNER_TEMP/remnifold-ci-paths.exe" ensure-directory "$root"
           mkdir -p "$root/tmp" "$root/tools" "$root/validation" "$root/guard"
           {
@@ -359,7 +359,7 @@ jobs:
           git checkout --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - name: Install locked Rust toolchain
-        run: rustup toolchain install 1.100.0 --profile minimal && rustup default 1.100.0
+        run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
       - name: Configure isolated output directories
         run: |
           set -euo pipefail
@@ -370,7 +370,7 @@ jobs:
           build="$root/build"
           if [[ "$GITHUB_REF" != refs/heads/release/* ]]; then build="$(cygpath -m "$GITHUB_WORKSPACE")/target"; fi
           export CI_ROOT="$root"
-          rustup run 1.100.0 rustc --edition 2024 dev/src/ci_runner.rs -o "$RUNNER_TEMP/remnifold-ci-paths.exe"
+          rustup run 1.100.1 rustc --edition 2024 dev/src/ci_runner.rs -o "$RUNNER_TEMP/remnifold-ci-paths.exe"
           "$RUNNER_TEMP/remnifold-ci-paths.exe" ensure-directory "$root"
           mkdir -p "$root/tmp" "$root/tools" "$root/validation" "$root/guard"
           {
@@ -468,7 +468,7 @@ jobs:
           git checkout --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - name: Install locked Rust toolchain
-        run: rustup toolchain install 1.100.0 --profile minimal && rustup default 1.100.0
+        run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
       - name: Configure isolated output directories
         run: |
           set -euo pipefail
@@ -479,7 +479,7 @@ jobs:
           build="$root/build"
           if [[ "$GITHUB_REF" != refs/heads/release/* ]]; then build="$(cygpath -m "$GITHUB_WORKSPACE")/target"; fi
           export CI_ROOT="$root"
-          rustup run 1.100.0 rustc --edition 2024 dev/src/ci_runner.rs -o "$RUNNER_TEMP/remnifold-ci-paths.exe"
+          rustup run 1.100.1 rustc --edition 2024 dev/src/ci_runner.rs -o "$RUNNER_TEMP/remnifold-ci-paths.exe"
           "$RUNNER_TEMP/remnifold-ci-paths.exe" ensure-directory "$root"
           mkdir -p "$root/tmp" "$root/tools" "$root/validation" "$root/guard"
           {
@@ -604,7 +604,7 @@ jobs:
             printf 'TEMP=%s/tmp\nTMP=%s/tmp\nTMPDIR=%s/tmp\n' "$root" "$root" "$root"
           } >> "$GITHUB_ENV"
       - name: Install locked Rust toolchain
-        run: rustup toolchain install 1.100.0 --profile minimal && rustup default 1.100.0
+        run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
       - name: Require the release branch to match package version
         run: cargo xtask ci-release-branch
       - name: Verify all staged targets and publish immutable R2 release
