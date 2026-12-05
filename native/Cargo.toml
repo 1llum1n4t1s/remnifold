@@ -17,7 +17,7 @@ jsonc-parser = { version = "0.34", features = ["serde"] }
 anyhow = "1"
 base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
-fancy-regex = "0.20"
+fancy-regex = "0.21"
 flate2 = "1.1.11"
 icu_segmenter = { version = "2", features = ["compiled_data"] }
 regex = "1"
@@ -39,7 +39,7 @@ velopack = { version = "=1.2.161", default-features = false, features = ["public
 zip = { version = "9.8.1", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_Shell", "Win32_System_Registry", "Win32_Security_WinTrust", "Win32_Security_Cryptography"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_Shell", "Win32_System_Registry", "Win32_Security_WinTrust", "Win32_Security_Cryptography"] }
 
 [build-dependencies]
 serde_json = "1"
