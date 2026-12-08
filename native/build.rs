@@ -147,12 +147,70 @@ fn verify_esbuild(
     }
     esbuild.to_path_buf()
 }
+/// `.ico` の全画像を RT_ICON、その一覧を RT_GROUP_ICON にした `.res` を作る。
+/// rc.exe を使わず、MSVC リンカーへ直接渡す。
+fn icon_resource(ico: &[u8]) -> Vec<u8> {
+    fn word(bytes: &[u8], at: usize) -> u16 {
+        u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap())
+    }
+    fn dword(bytes: &[u8], at: usize) -> usize {
+        u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize
+    }
+    fn push(res: &mut Vec<u8>, kind: u16, id: u16, flags: u16, data: &[u8]) {
+        // DataSize, HeaderSize, TYPE, NAME, DataVersion, MemoryFlags, LanguageId, Version, Characteristics
+        res.extend((data.len() as u32).to_le_bytes());
+        res.extend(32u32.to_le_bytes());
+        for value in [0xffff, kind, 0xffff, id, 0, 0, flags, 0, 0, 0, 0, 0] {
+            res.extend(u16::to_le_bytes(value));
+        }
+        res.extend(data);
+        res.resize(res.len().next_multiple_of(4), 0);
+    }
+    assert!(
+        word(ico, 0) == 0 && word(ico, 2) == 1 && word(ico, 4) > 0,
+        "invalid application icon"
+    );
+    let count = word(ico, 4);
+    // 先頭は 32 ビット形式の `.res` を示す空のエントリ。
+    let mut res = Vec::new();
+    push(&mut res, 0, 0, 0, &[]);
+    let mut group = ico[..6].to_vec();
+    for index in 0..count {
+        let entry = &ico[6 + 16 * usize::from(index)..][..16];
+        let (size, offset) = (dword(entry, 8), dword(entry, 12));
+        let id = index + 1;
+        push(&mut res, 3, id, 0x1010, &ico[offset..offset + size]);
+        // グループ側の項目は、末尾のファイル内オフセットをリソース ID に置き換えた形。
+        group.extend(&entry[..12]);
+        group.extend(id.to_le_bytes());
+    }
+    push(&mut res, 14, 1, 0x1030, &group);
+    res
+}
+fn embed_windows_icon(repo: &Path, out: &Path) {
+    // ビルドホストではなく、ターゲットで判定する。
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
+        || env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
+    {
+        return;
+    }
+    let icon = repo.join("assets/icon/remnifold.ico");
+    track(&icon);
+    let resource = out.join("icon.res");
+    fs::write(
+        &resource,
+        icon_resource(&fs::read(&icon).expect("read application icon")),
+    )
+    .expect("write icon resource");
+    println!("cargo:rustc-link-arg-bins={}", resource.display());
+}
 fn main() {
     let repo = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap())
         .parent()
         .unwrap()
         .to_path_buf();
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    embed_windows_icon(&repo, &out);
     let source = repo.join("server/src");
     let migrations = repo.join("server/migrations");
     track(&source);
