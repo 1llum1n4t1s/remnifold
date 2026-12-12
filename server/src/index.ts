@@ -3775,15 +3775,25 @@ async function route(request: Request, env: Env, ctx: ExecutionContext): Promise
 
   const documentMatch = /^\/v3\/documents\/([^/]+)$/.exec(url.pathname);
   if (documentMatch?.[1]) {
-    const id = decodeURIComponent(documentMatch[1]);
+    const id = decodePathSegment(documentMatch[1]);
     if (request.method === "GET") return getDocument(id, env, url.searchParams.get("sourceCursor") ?? undefined);
     if (request.method === "PATCH") return updateDocument(id, request, env, ctx);
     if (request.method === "DELETE") return hardDeleteMemory(id, env, ctx);
   }
 
   const tagMatch = /^\/v3\/container-tags\/([^/]+)$/.exec(url.pathname);
-  if (tagMatch?.[1]) return containerTagRoute(request, decodeURIComponent(tagMatch[1]), env);
+  if (tagMatch?.[1]) return containerTagRoute(request, decodePathSegment(tagMatch[1]), env);
   throw new HttpError(404, "Not found");
+}
+
+// 不正な % 列は未知ルートと同じ 404 にする（URIError を 500 にしない）。
+function decodePathSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch (error) {
+    if (error instanceof URIError) throw new HttpError(404, "Not found");
+    throw error;
+  }
 }
 
 const worker = {

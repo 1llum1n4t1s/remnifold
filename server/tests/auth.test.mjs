@@ -94,11 +94,21 @@ for (const [name, method, path] of [
   ["an unknown path", "GET", "/v4/unknown"],
   ["a known path with another method", "GET", "/v4/search"],
   ["a nested document path", "GET", "/v3/documents/a/b"],
+  ["a document id with an invalid percent sequence", "GET", "/v3/documents/%E0"],
+  ["a container tag with an invalid percent sequence", "GET", "/v3/container-tags/%E0"],
 ]) {
   test(`${method} ${path} 404: ${name} gives the not-found error`, async () => {
-    const response = await worker.fetch(new Request(`https://memory.example${path}`, { method, headers: authorized }), routeEnv, {});
-    assert.equal(response.status, 404);
-    assert.deepEqual(await response.json(), { error: { message: "Not found" } });
+    const logs = [];
+    const original = console.error;
+    console.error = (...values) => logs.push(values.join(" "));
+    try {
+      const response = await worker.fetch(new Request(`https://memory.example${path}`, { method, headers: authorized }), routeEnv, {});
+      assert.equal(response.status, 404);
+      assert.deepEqual(await response.json(), { error: { message: "Not found" } });
+    } finally {
+      console.error = original;
+    }
+    assert.equal(logs.length, 0, "no request_failed log");
   });
 }
 
