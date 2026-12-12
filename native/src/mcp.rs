@@ -129,7 +129,7 @@ fn absolute_source_folder(value: &Value) -> Option<&Path> {
 }
 
 /// canonicalize した上で Windows の拡張長パス接頭辞（`\\?\`、`\\?\UNC\`）を外す。
-/// フックは cwd を接頭辞なしで受け取るので、そろえないと同じフォルダーが別の識別になる。
+/// 存在の確認と同一フォルダーの判定に使い、識別には使わない（識別はフックと同じ字面の正規化）。
 fn canonical_folder(path: &Path) -> std::io::Result<std::path::PathBuf> {
     let resolved = path.canonicalize()?;
     let text = resolved.to_string_lossy();
@@ -142,21 +142,34 @@ fn canonical_folder(path: &Path) -> std::io::Result<std::path::PathBuf> {
     })
 }
 
+/// 識別に使うフォルダー。Windows ではフックと同じ字面の正規化にする（canonicalize は大文字小文字・
+/// 8.3 短縮名・ジャンクション・subst を実体へ解決し、フックの cwd と別の識別になるため）。
+/// Unix のフックの cwd は getcwd の実体なので、実体のまま使う。
+fn identity_folder(path: &Path, resolved: std::path::PathBuf) -> Result<std::path::PathBuf> {
+    if cfg!(windows) {
+        common::absolute_path(path)
+    } else {
+        Ok(resolved)
+    }
+}
+
 fn source_context(config: &Config, value: &Value, source: &str) -> Result<Value> {
     let failure = "sourceFolder must be an absolute existing directory path.";
     let path = absolute_source_folder(value).ok_or_else(|| anyhow::anyhow!(failure))?;
-    let folder = canonical_folder(path).map_err(|_| anyhow::anyhow!(failure))?;
-    if !folder.is_dir() {
+    let resolved = canonical_folder(path).map_err(|_| anyhow::anyhow!(failure))?;
+    if !resolved.is_dir() {
         bail!("{failure}");
     }
+    let folder = identity_folder(path, resolved)?;
     let mut context = common::get_read_context(&folder, &common::read_settings(config))?;
     context["workspaceSource"] = json!(source);
     Ok(context)
 }
 
 /// roots/list の応答から、存在する重複のない作業フォルダーを集め、ちょうど1つのときだけ返す。
+/// 重複は実体で判定し、返すのは最初に現れたものの識別用のパス（`identity_folder`）。
 fn single_root_folder(response: &Value) -> Option<std::path::PathBuf> {
-    let mut folders = Vec::new();
+    let mut folders: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
     for root in response["roots"].as_array()? {
         let Some(uri) = root["uri"].as_str() else {
             continue;
@@ -164,17 +177,20 @@ fn single_root_folder(response: &Value) -> Option<std::path::PathBuf> {
         let folder = url::Url::parse(uri)
             .ok()
             .and_then(|u| u.to_file_path().ok())
-            .and_then(|p| canonical_folder(&p).ok());
-        if let Some(folder) = folder {
-            if !folders.contains(&folder) {
-                folders.push(folder);
+            .and_then(|p| {
+                let resolved = canonical_folder(&p).ok()?;
+                Some((resolved.clone(), identity_folder(&p, resolved).ok()?))
+            });
+        if let Some((resolved, literal)) = folder {
+            if !folders.iter().any(|(r, _)| *r == resolved) {
+                folders.push((resolved, literal));
             }
         }
     }
     if folders.len() != 1 {
         return None;
     }
-    folders.pop()
+    folders.pop().map(|(_, literal)| literal)
 }
 
 /// roots/list の応答から作業プロジェクトの文脈を決める。
@@ -185,7 +201,7 @@ fn roots_workspace(config: &Config, response: &Value) -> Option<Value> {
         .ok()
         .and_then(|p| p.parent()?.parent().map(Path::to_path_buf))
         .and_then(|p| canonical_folder(&p).ok());
-    if executable_root.as_ref() == Some(&folder) {
+    if executable_root.is_some() && executable_root == canonical_folder(&folder).ok() {
         return None;
     }
     source_context(config, &json!(folder.to_string_lossy()), "mcp-roots").ok()
@@ -912,6 +928,19 @@ mod tests {
             let file = std::env::current_exe().unwrap();
             assert_eq!(rejected(json!(file.to_string_lossy())), FAILURE);
         }
+
+        // Git 管理外のフォルダーを実体と違う大文字小文字で渡しても、フック（get_project_context）と同じ識別になる。
+        #[cfg(windows)]
+        #[test]
+        fn a_folder_outside_git_gets_the_same_tag_as_the_hook() {
+            let dir = std::env::temp_dir().join(format!("remnifold-mcp-tag-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&dir).unwrap();
+            let upper = dir.to_string_lossy().to_ascii_uppercase();
+            let mcp = source_context(&config(), &json!(upper), "sourceFolder").unwrap();
+            let hook = common::get_project_context(Path::new(&upper)).unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert_eq!(mcp["containerTag"], hook["containerTag"]);
+        }
     }
 
     mod absolute_source_folder {
@@ -1013,6 +1042,16 @@ mod tests {
             let here = canonical_folder(&std::env::current_dir().unwrap()).unwrap();
             let response = json!({"roots":[{"uri":"https://invalid.example/"},{"uri":uri(&here)}]});
             assert_eq!(single_root_folder(&response), Some(here));
+        }
+
+        // 実体と大文字小文字が違う字面でも、識別はフックと同じく字面のまま作る。
+        #[cfg(windows)]
+        #[test]
+        fn a_root_keeps_the_letter_case_the_client_sent() {
+            let here = canonical_folder(&std::env::current_dir().unwrap()).unwrap();
+            let upper = std::path::PathBuf::from(here.to_string_lossy().to_ascii_uppercase());
+            let response = json!({"roots":[{"uri":uri(&upper)}]});
+            assert_eq!(single_root_folder(&response), Some(upper));
         }
 
         // フックが受け取る cwd と同じ形にそろえる（Windows の canonicalize は `\\?\` を付ける）。
