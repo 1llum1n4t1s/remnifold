@@ -128,10 +128,24 @@ fn absolute_source_folder(value: &Value) -> Option<&Path> {
         .filter(|p| p.is_absolute())
 }
 
+/// canonicalize した上で Windows の拡張長パス接頭辞（`\\?\`、`\\?\UNC\`）を外す。
+/// フックは cwd を接頭辞なしで受け取るので、そろえないと同じフォルダーが別の識別になる。
+fn canonical_folder(path: &Path) -> std::io::Result<std::path::PathBuf> {
+    let resolved = path.canonicalize()?;
+    let text = resolved.to_string_lossy();
+    Ok(match text.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}").into(),
+        None => match text.strip_prefix(r"\\?\") {
+            Some(rest) => rest.into(),
+            None => resolved.clone(),
+        },
+    })
+}
+
 fn source_context(config: &Config, value: &Value, source: &str) -> Result<Value> {
     let failure = "sourceFolder must be an absolute existing directory path.";
     let path = absolute_source_folder(value).ok_or_else(|| anyhow::anyhow!(failure))?;
-    let folder = path.canonicalize().map_err(|_| anyhow::anyhow!(failure))?;
+    let folder = canonical_folder(path).map_err(|_| anyhow::anyhow!(failure))?;
     if !folder.is_dir() {
         bail!("{failure}");
     }
@@ -150,7 +164,7 @@ fn single_root_folder(response: &Value) -> Option<std::path::PathBuf> {
         let folder = url::Url::parse(uri)
             .ok()
             .and_then(|u| u.to_file_path().ok())
-            .and_then(|p| p.canonicalize().ok());
+            .and_then(|p| canonical_folder(&p).ok());
         if let Some(folder) = folder {
             if !folders.contains(&folder) {
                 folders.push(folder);
@@ -170,7 +184,7 @@ fn roots_workspace(config: &Config, response: &Value) -> Option<Value> {
     let executable_root = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent()?.parent().map(Path::to_path_buf))
-        .and_then(|p| p.canonicalize().ok());
+        .and_then(|p| canonical_folder(&p).ok());
     if executable_root.as_ref() == Some(&folder) {
         return None;
     }
@@ -988,7 +1002,7 @@ mod tests {
 
         #[test]
         fn one_folder_listed_twice_with_an_entry_without_a_uri() {
-            let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+            let here = canonical_folder(&std::env::current_dir().unwrap()).unwrap();
             let uri = uri(&here);
             let response = json!({"roots":[{"uri":uri},{"uri":uri},{"name":"no uri"}]});
             assert_eq!(single_root_folder(&response), Some(here));
@@ -996,9 +1010,18 @@ mod tests {
 
         #[test]
         fn an_invalid_root_beside_a_valid_one() {
-            let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+            let here = canonical_folder(&std::env::current_dir().unwrap()).unwrap();
             let response = json!({"roots":[{"uri":"https://invalid.example/"},{"uri":uri(&here)}]});
             assert_eq!(single_root_folder(&response), Some(here));
+        }
+
+        // フックが受け取る cwd と同じ形にそろえる（Windows の canonicalize は `\\?\` を付ける）。
+        #[test]
+        fn a_root_is_reported_without_the_extended_length_prefix() {
+            let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+            let response = json!({"roots":[{"uri":uri(&here)}]});
+            let folder = single_root_folder(&response).unwrap();
+            assert!(!folder.to_string_lossy().starts_with(r"\\?\"));
         }
     }
 
