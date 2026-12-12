@@ -16,6 +16,12 @@ const FACT = { subject: "Remnifold", predicate: "stores memories in", object: "D
 
 const minutesAgo = (minutes) => new Date(Date.now() - minutes * 60_000).toISOString();
 const gate = () => { let release; const promise = new Promise((resolve) => { release = resolve; }); return { promise, release }; };
+// 専用の ctx で cron を始め、その cron の仕事だけを待てるようにする。
+function startCron(event, env) {
+  const tasks = [];
+  worker.scheduled(event, env, { waitUntil: (task) => tasks.push(Promise.resolve(task).then(() => ({ status: "fulfilled" }), (error) => ({ status: "rejected", error: String(error) }))) });
+  return { finished: async () => { const results = []; while (tasks.length) results.push(...await Promise.all(tasks.splice(0))); return results; } };
+}
 const tick = (ms = 10) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until(check, message) {
   for (let i = 0; i < 400; i++) { if (check()) return; await tick(5); }
@@ -263,12 +269,13 @@ withFixture("concurrent crons call the AI once for the same row", async (f) => {
   const hold = gate();
   const s = setup(f, async () => { await hold.promise; return { facts: [FACT], topics: ["Validation"] }; });
   const id = await pending(f, "race", "body race");
-  worker.scheduled({ cron: CRON, scheduledTime: IN_SLOT }, f.env, f.ctx);
-  worker.scheduled({ cron: CRON, scheduledTime: IN_SLOT }, f.env, f.ctx);
+  const crons = [startCron({ cron: CRON, scheduledTime: IN_SLOT }, f.env), startCron({ cron: CRON, scheduledTime: IN_SLOT }, f.env)];
   await until(() => s.extracts.length >= 1, "extraction started");
-  await tick(30);
+  // 抽出が止まっている間に、枠を確保できなかった方の cron だけが終わる。
+  const finished = crons.map((started) => started.finished());
+  await Promise.race(finished);
   hold.release();
-  const results = await f.drain();
+  const results = (await Promise.all(finished)).flat();
   assert.equal(results.every((result) => result.status === "fulfilled"), true, JSON.stringify(results));
   assert.equal(s.extracts.length, 1);
   assert.equal(row(f, id).fact_status, "done");
@@ -307,7 +314,8 @@ withFixture("after 180 seconds the result is dropped as a failure, the timer is 
     assert.match(row(f, id).enrichment_error, /timed out after 180s/);
     assert.equal(retry(f, id).attempts, 1);
     hold.release();
-    await tick(30);
+    // 解放後の続きは microtask だけで進むので、1 回のマクロタスクの後に結果が出そろう。
+    await tick(0);
     await f.drain();
     assert.deepEqual(facts(f, id), []);
     assert.deepEqual(topics(f, id), []);
@@ -386,24 +394,47 @@ withFixture("backlog mode: unset, empty, invalid, past, over 7 days and after th
   assert.equal(s.extracts.length, 3, "a deadline exactly 7 days ahead is bulk mode");
 });
 
-withFixture("backlog mode: at most 20 rows per slot, 4 at a time, once per slot, and also on a busy day", async (f) => {
-  let active = 0;
-  let peak = 0;
-  const s = setup(f, async () => { active++; peak = Math.max(peak, active); await tick(5); active--; return { facts: [FACT], topics: ["Validation"] }; });
+// 抽出が未完了の 25 件と、その日の記録 300 件（忙しい日）。バックログ期限は翌日。
+async function backlogOfTwentyFiveOnBusyDay(f) {
   await pendingMany(f, 25);
   f.db.prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
     INSERT INTO memories(id, custom_id, container_tag, content, created_at, updated_at) SELECT 'fill-' || i, 'fill-' || i, 'memories', 'x', ?, ?
     FROM n`).run(WORKER_NOW, WORKER_NOW);
   f.env.EXTRACTION_BACKLOG_UNTIL = new Date(TODAY_SLOT + DAY).toISOString();
+}
+
+withFixture("backlog mode: a slot runs at most 20 rows, 4 at a time", async (f) => {
+  const hold = gate();
+  let active = 0;
+  let peak = 0;
+  const s = setup(f, async () => { active++; peak = Math.max(peak, active); await hold.promise; active--; return { facts: [FACT], topics: ["Validation"] }; });
+  await backlogOfTwentyFiveOnBusyDay(f);
+  const started = startCron({ cron: CRON, scheduledTime: TODAY_SLOT }, f.env);
+  await until(() => active === 4, "four extractions in flight");
+  await tick(0);
+  const startedWhileHeld = s.extracts.length;
+  hold.release();
+  await started.finished();
+  assert.deepEqual({ startedWhileHeld, peak, extracts: s.extracts.length }, { startedWhileHeld: 4, peak: 4, extracts: 20 });
+});
+
+withFixture("backlog mode: the same slot is claimed once", async (f) => {
+  const s = setup(f);
+  await backlogOfTwentyFiveOnBusyDay(f);
+  await cron(f, TODAY_SLOT);
   await cron(f, TODAY_SLOT);
   assert.equal(s.extracts.length, 20);
-  assert.equal(peak, 4);
+});
+
+withFixture("backlog mode: the next 15-minute slot takes the rest without any embedding call", async (f) => {
+  const s = setup(f);
+  await backlogOfTwentyFiveOnBusyDay(f);
   await cron(f, TODAY_SLOT);
-  assert.equal(s.extracts.length, 20, "the same slot is claimed once");
   await cron(f, TODAY_SLOT + SLOT);
-  assert.equal(s.extracts.length, 25, "the next 15-minute slot takes the rest");
-  assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM memories WHERE fact_status = 'pending' AND custom_id LIKE 'bulk-%'").get().n, 0);
-  assert.equal(s.embeds, 0);
+  assert.deepEqual(
+    { extracts: s.extracts.length, stillPending: f.db.prepare("SELECT COUNT(*) AS n FROM memories WHERE fact_status = 'pending' AND custom_id LIKE 'bulk-%'").get().n, embeds: s.embeds },
+    { extracts: 25, stillPending: 0, embeds: 0 },
+  );
 });
 
 withFixture("backlog mode: one failing row does not stop the others, and no new row starts after 8 minutes", async (f) => {

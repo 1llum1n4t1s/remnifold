@@ -152,94 +152,8 @@ mod call_tool_rejections {
     }
 
     #[test]
-    fn a_container_tag_that_is_not_a_string() {
-        assert_eq!(
-            rejected("listSpaces", json!({"containerTag":7})),
-            at_most("containerTag", 160)
-        );
-    }
-
-    #[test]
-    fn a_container_tag_of_one_hundred_sixty_one_characters() {
-        assert_eq!(
-            rejected("listSpaces", json!({"containerTag":"t".repeat(161)})),
-            at_most("containerTag", 160)
-        );
-    }
-
-    #[test]
     fn a_search_without_a_query() {
         assert_eq!(rejected("search_memory", json!({})), at_most("query", 1000));
-    }
-
-    #[test]
-    fn a_query_of_one_thousand_and_two_utf16_units() {
-        assert_eq!(
-            rejected("search_memory", json!({"query":"😀".repeat(501)})),
-            at_most("query", 1000)
-        );
-    }
-
-    #[test]
-    fn an_empty_session_id() {
-        assert_eq!(
-            rejected("search_memory", json!({"query":"q","sessionId":" "})),
-            at_most("sessionId", 160)
-        );
-    }
-
-    #[test]
-    fn the_current_session_placeholder() {
-        assert_eq!(
-            rejected(
-                "search_memory",
-                json!({"query":"q","sessionId":" current "})
-            ),
-            "sessionId \"current\" is resolved only by the Remnifold Claude Code hook; pass the session ID."
-        );
-    }
-
-    #[test]
-    fn an_unknown_memory_action() {
-        assert_eq!(
-            rejected("add_memory", json!({"content":"c","action":"delete"})),
-            "action must be save or forget."
-        );
-    }
-
-    #[test]
-    fn a_save_without_content() {
-        assert_eq!(
-            rejected("add_memory", json!({})),
-            at_most("content", 200000)
-        );
-    }
-
-    #[test]
-    fn a_save_with_a_document_id() {
-        assert_eq!(
-            rejected("add_memory", json!({"content":"c","documentId":"d"})),
-            "documentId is valid only when action is forget."
-        );
-    }
-
-    #[test]
-    fn a_forget_without_content_or_document_id() {
-        assert_eq!(
-            rejected("add_memory", json!({"action":"forget"})),
-            "forget requires content or documentId."
-        );
-    }
-
-    #[test]
-    fn a_forget_with_a_document_id_of_sixty_five_characters() {
-        assert_eq!(
-            rejected(
-                "add_memory",
-                json!({"action":"forget","documentId":"d".repeat(65)})
-            ),
-            at_most("documentId", 64)
-        );
     }
 
     #[test]
@@ -247,78 +161,6 @@ mod call_tool_rejections {
         assert_eq!(
             rejected("consolidate_memory", json!({})),
             "projectId or exactly one workspace root/sourceFolder is required."
-        );
-    }
-
-    #[test]
-    fn an_empty_project_id() {
-        assert_eq!(
-            rejected("consolidate_memory", json!({"projectId":""})),
-            at_most("projectId", 160)
-        );
-    }
-
-    #[test]
-    fn a_page_of_zero() {
-        assert_eq!(
-            rejected("listMemories", json!({"page":0})),
-            "page must be a positive integer."
-        );
-    }
-
-    #[test]
-    fn a_page_that_is_not_a_number() {
-        assert_eq!(
-            rejected("listDocuments", json!({"page":"2"})),
-            "page must be a positive integer."
-        );
-    }
-
-    #[test]
-    fn a_limit_of_fifty_one_for_documents() {
-        assert_eq!(
-            rejected("listDocuments", json!({"limit":51})),
-            "limit must be an integer from 1 through 50."
-        );
-    }
-
-    #[test]
-    fn a_limit_of_zero_for_memories() {
-        assert_eq!(
-            rejected("listMemories", json!({"limit":0})),
-            "limit must be an integer from 1 through 50."
-        );
-    }
-
-    #[test]
-    fn a_limit_of_one_hundred_and_one_for_topics() {
-        assert_eq!(
-            rejected("listTopics", json!({"limit":101})),
-            "limit must be an integer from 1 through 100."
-        );
-    }
-
-    #[test]
-    fn a_topic_of_eighty_one_characters() {
-        assert_eq!(
-            rejected("listMemories", json!({"topic":"t".repeat(81)})),
-            at_most("topic", 80)
-        );
-    }
-
-    #[test]
-    fn a_document_read_without_an_id() {
-        assert_eq!(
-            rejected("getDocument", json!({})),
-            "documentId must be a nonempty string."
-        );
-    }
-
-    #[test]
-    fn a_document_read_with_a_blank_id() {
-        assert_eq!(
-            rejected("getDocument", json!({"documentId":"  "})),
-            "documentId must be a nonempty string."
         );
     }
 
@@ -331,32 +173,6 @@ mod call_tool_rejections {
     fn a_relative_source_folder() {
         assert_eq!(
             rejected("whoAmI", json!({"sourceFolder":"relative/path"})),
-            "sourceFolder must be an absolute existing directory path."
-        );
-    }
-
-    #[test]
-    fn a_source_folder_that_is_not_a_string() {
-        assert_eq!(
-            rejected("whoAmI", json!({"sourceFolder":3})),
-            "sourceFolder must be an absolute existing directory path."
-        );
-    }
-
-    #[test]
-    fn an_absolute_source_folder_that_does_not_exist() {
-        let missing = std::env::temp_dir().join(format!("remnifold-mcp-missing-{}", uuid::Uuid::new_v4()));
-        assert_eq!(
-            rejected("whoAmI", json!({"sourceFolder":missing.to_string_lossy()})),
-            "sourceFolder must be an absolute existing directory path."
-        );
-    }
-
-    #[test]
-    fn a_source_folder_that_is_a_file() {
-        let file = std::env::current_exe().unwrap();
-        assert_eq!(
-            rejected("whoAmI", json!({"sourceFolder":file.to_string_lossy()})),
             "sourceFolder must be an absolute existing directory path."
         );
     }
@@ -432,13 +248,6 @@ mod message_loop {
     }
 
     #[test]
-    fn a_tool_call_without_arguments_runs_with_an_empty_object() {
-        let mut mcp = spawn_mcp(UNREACHABLE);
-        let result = mcp.exchange(1, "tools/call", json!({"name":"nope"}))["result"].clone();
-        assert_eq!(error_text(&result), "Unknown tool");
-    }
-
-    #[test]
     fn initialize_without_roots_support_means_no_workspace() {
         let mut mcp = spawn_mcp(UNREACHABLE);
         mcp.exchange(1, "initialize", json!({"capabilities":{}}));
@@ -488,35 +297,8 @@ mod roots_context {
     const NO_WORKSPACE: &str = "projectId or exactly one workspace root/sourceFolder is required.";
 
     #[test]
-    fn two_different_root_folders() {
-        let here = std::env::current_dir().unwrap();
-        let parent = here.parent().unwrap().to_path_buf();
-        let result = resolved_source(json!([{"uri":roots_uri(&here)},{"uri":roots_uri(&parent)}]));
-        assert_eq!(error_text(&result), NO_WORKSPACE);
-    }
-
-    #[test]
     fn no_root_folders() {
         assert_eq!(error_text(&resolved_source(json!([]))), NO_WORKSPACE);
-    }
-
-    #[test]
-    fn a_root_folder_that_does_not_exist() {
-        let missing = std::env::temp_dir().join(format!("remnifold-mcp-missing-{}", uuid::Uuid::new_v4()));
-        let result = resolved_source(json!([{"uri":roots_uri(&missing)}]));
-        assert_eq!(error_text(&result), NO_WORKSPACE);
-    }
-
-    #[test]
-    fn the_folder_the_program_is_installed_in_is_not_a_workspace() {
-        let install = std::path::PathBuf::from(env!("CARGO_BIN_EXE_remnifold"))
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .to_path_buf();
-        let result = resolved_source(json!([{"uri":roots_uri(&install)}]));
-        assert_eq!(error_text(&result), NO_WORKSPACE);
     }
 
     #[test]

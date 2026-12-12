@@ -7,6 +7,12 @@ import worker from "../src/index.ts";
 const CRON = "*/15 * * * *";
 const minutesAgo = (minutes) => new Date(Date.now() - minutes * 60_000).toISOString();
 const gate = () => { let release; const promise = new Promise((resolve) => { release = resolve; }); return { promise, release }; };
+// 専用の ctx で cron を始め、その cron の仕事だけを待てるようにする。
+function startCron(event, env) {
+  const tasks = [];
+  worker.scheduled(event, env, { waitUntil: (task) => tasks.push(Promise.resolve(task).then(() => ({ status: "fulfilled" }), (error) => ({ status: "rejected", error: String(error) }))) });
+  return { finished: async () => { const results = []; while (tasks.length) results.push(...await Promise.all(tasks.splice(0))); return results; } };
+}
 const tick = (ms = 10) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until(check, message) {
   for (let i = 0; i < 400; i++) { if (check()) return; await tick(5); }
@@ -179,11 +185,16 @@ withFixture("a persistent failure stops after 5 attempts, honours backoff and do
 });
 
 withFixture("concurrent crons call the AI once for the same row", async (f) => {
-  const s = setup(f, async () => { await tick(30); return { data: [embedding] }; });
+  const hold = gate();
+  const s = setup(f, async () => { await hold.promise; return { data: [embedding] }; });
   const id = await stuck(f, "race", "body race");
-  worker.scheduled({ cron: CRON }, f.env, f.ctx);
-  worker.scheduled({ cron: CRON }, f.env, f.ctx);
-  const results = await f.drain();
+  const crons = [startCron({ cron: CRON }, f.env), startCron({ cron: CRON }, f.env)];
+  await until(() => s.embeds.length >= 1, "embedding started");
+  // 埋め込みが止まっている間に、確保できなかった方の cron だけが終わる。
+  const finished = crons.map((started) => started.finished());
+  await Promise.race(finished);
+  hold.release();
+  const results = (await Promise.all(finished)).flat();
   assert.equal(results.every((result) => result.status === "fulfilled"), true, JSON.stringify(results));
   assert.equal(s.embeds.length, 1);
   assert.equal(row(f, id).embedding_status, "done");
@@ -220,7 +231,8 @@ withFixture("an unresponsive AI does not delay reconcileVectors and a late embed
     assert.equal(cut.embedding_status, "failed");
     assert.match(cut.enrichment_error, /timed out/);
     hang.release();
-    await tick(30);
+    // 解放後の続きは microtask だけで進むので、1 回のマクロタスクの後に結果が出そろう。
+    await tick(0);
     await f.drain();
     const late = row(f, id);
     assert.equal(late.has_embedding, 0);

@@ -340,11 +340,10 @@ mod tests {
         let out = redact_contact(
             "mail taro.example+x@sample.example.jp tel 03-1234-5678 or +81 90 1234 5678 on 2026-11-24 id 1203-9999-56789",
         );
-        assert!(out.contains("[REDACTED_EMAIL]"));
-        assert_eq!(out.matches("[REDACTED_PHONE]").count(), 2);
-        assert!(out.contains("2026-11-24"));
-        assert!(out.contains("1203-9999-56789"));
-        assert!(!out.contains("taro") && !out.contains("03-1234-") && !out.contains("90 1234"));
+        assert_eq!(
+            out,
+            "mail [REDACTED_EMAIL] tel [REDACTED_PHONE] or [REDACTED_PHONE] on 2026-11-24 id 1203-9999-56789"
+        );
     }
 
     #[test]
@@ -425,11 +424,12 @@ mod tests {
         )];
         let docs = build_documents(&candidate(), &events, &json!({}), "T", None);
         let content = docs[0]["content"].as_str().unwrap();
-        assert!(!content.contains("架空 太郎"));
-        assert!(content.contains(REDACTED_ANSWER));
-        assert!(content.contains("A: A, B"));
-        assert!(!content.contains("x@sample") && !content.contains("5678"));
-        assert!(content.contains("[REDACTED_PHONE]"));
+        assert_eq!(
+            content,
+            format!(
+                "# T\n\n### Questions and user answers\n- Q: 氏名は？\n  A: {REDACTED_ANSWER}\n- Q: 住所の種類は？(address)\n  A: A, B\n- Q: 連絡先メールは？\n  A: [REDACTED_EMAIL]\n- Q: 方式は？\n  A: 既存に合わせる [REDACTED_PHONE]"
+            )
+        );
         assert_eq!(
             docs[0]["metadata"]["memoryIndex"]["sourceKind"],
             "question-answer"
@@ -474,21 +474,37 @@ mod tests {
         );
     }
 
-    #[test]
-    fn oversized_text_is_truncated() {
+    fn oversized_documents() -> Vec<Value> {
         let long = "あ".repeat(30_000);
-        let docs = build_documents(
+        build_documents(
             &candidate(),
             &[event(EventKind::Message, "u", &long, vec![])],
             &json!({}),
             "T",
             None,
-        );
-        let content = docs[0]["content"].as_str().unwrap();
-        assert!(content.ends_with("[Truncated]"));
-        assert!(utf16_len(content) < 20_100);
-        assert_eq!(docs[0]["containerTag"], "memories");
-        assert_eq!(docs[0]["metadata"]["sm_scope"], "shared");
+        )
+    }
+
+    #[test]
+    fn oversized_text_ends_with_the_truncation_marker() {
+        let docs = oversized_documents();
+        assert!(docs[0]["content"].as_str().unwrap().ends_with("[Truncated]"));
+    }
+
+    #[test]
+    fn oversized_text_is_cut_to_about_twenty_thousand_units() {
+        let docs = oversized_documents();
+        assert!(utf16_len(docs[0]["content"].as_str().unwrap()) < 20_100);
+    }
+
+    #[test]
+    fn oversized_text_goes_to_the_default_container() {
+        assert_eq!(oversized_documents()[0]["containerTag"], "memories");
+    }
+
+    #[test]
+    fn oversized_text_without_a_project_is_shared() {
+        assert_eq!(oversized_documents()[0]["metadata"]["sm_scope"], "shared");
     }
 
     mod is_domestic_phone {

@@ -861,6 +861,10 @@ fn find_transcript(payload: &Value, home: &Path) -> Result<Candidate> {
         .ok_or_else(|| anyhow::anyhow!("Session transcript was not found."))
 }
 pub fn capture(payload: &Value, config: &Config) -> Result<Value> {
+    capture_within(payload, config, Duration::from_secs(90))
+}
+/// 保存の送信にかける時間の上限を引数にした `capture`（テストで 90 秒待たないため）。
+fn capture_within(payload: &Value, config: &Config, budget: Duration) -> Result<Value> {
     let candidate = stage("transcript", find_transcript(payload, &config.codex_home))?;
     let cwd = text(&candidate.meta["cwd"]);
     let cwd = if cwd.is_empty() {
@@ -942,7 +946,7 @@ pub fn capture(payload: &Value, config: &Config) -> Result<Value> {
     let start = Instant::now();
     let mut saved = 0;
     for doc in &pending {
-        if start.elapsed() >= Duration::from_secs(90) {
+        if start.elapsed() >= budget {
             break;
         }
         let result = stage(
@@ -1229,15 +1233,7 @@ mod tests {
         }
     }
     #[test]
-    fn injection_cleaning() {
-        assert_eq!(
-            clean_user_request("<environment_context>private</environment_context>\nfix this"),
-            "fix this"
-        );
-        assert_eq!(
-            clean_user_request("# AGENTS.md instructions for x\nsecret"),
-            ""
-        );
+    fn a_nul_character_after_an_image_tag_is_kept() {
         assert_eq!(clean_user_request("<image>x</image>hello\0"), "hello\0");
     }
     #[test]
@@ -1250,28 +1246,39 @@ mod tests {
         );
     }
     #[test]
-    fn projection() {
+    fn a_kept_invocation_projects_the_skill_link_to_its_name() {
         let s = "[$gogo](C:/skills/gogo/SKILL.md)\n<skill><name>gogo</name><path>x</path>definition</skill>\n$gogo fix";
         assert_eq!(project_request_text(s, true), "$gogo\n\n$gogo fix");
+    }
+
+    #[test]
+    fn a_dropped_invocation_removes_the_skill_link_definition_and_name() {
+        let s = "[$gogo](C:/skills/gogo/SKILL.md)\n<skill><name>gogo</name><path>x</path>definition</skill>\n$gogo fix";
         assert_eq!(project_request_text(s, false), "\n\n fix");
+    }
+
+    #[test]
+    fn a_dollar_word_that_is_not_an_invocation_is_kept() {
         assert_eq!(
             project_request_text("$HOME /tmp/file", false),
             "$HOME /tmp/file"
         );
     }
     #[test]
-    fn redaction() {
+    fn several_secret_shapes_in_one_text_are_redacted_and_counted() {
         let mut n = 0;
         let s = sanitize_text(
             "password='a b'; $env:API_KEY=\"a`\"b\"; foo=ok\n{\"access_token\":\"secret\"}\nBearer abcdefghijklmnop\nknown",
             &["known"],
             &mut n,
         );
-        assert!(!s.contains("a b"));
-        assert!(!s.contains("secret"));
-        assert!(s.contains("foo=ok"));
-        assert!(!s.contains("a`\"b"));
-        assert_eq!(n, 5);
+        assert_eq!(
+            (s.as_str(), n),
+            (
+                "password='[REDACTED]'; $env:API_KEY=\"[REDACTED]\"; foo=ok\n{\"access_token\":\"[REDACTED]\"}\nBearer [REDACTED]\n[REDACTED]",
+                5
+            )
+        );
     }
     #[test]
     fn redaction_uses_javascript_ascii_boundaries_in_japanese_prose() {
@@ -1290,7 +1297,54 @@ mod tests {
     // 新規の記録は、Codex・Claude Code のどちらも明示的な種別（sm_source / sm_client）を保存する。
     // 種別は捕捉キー・customId に混ぜない（再試行時の重複防止を保つ）ため、同じ本文なら両者で同一になる。
     #[test]
-    fn captures_store_explicit_client_kind_without_changing_identity() {
+    fn a_codex_capture_stores_the_codex_source() {
+        assert_eq!(
+            client_documents(false)[0]["metadata"]["sm_source"],
+            "codex"
+        );
+    }
+
+    #[test]
+    fn a_codex_capture_stores_the_codex_client() {
+        assert_eq!(
+            client_documents(false)[0]["metadata"]["sm_client"],
+            "codex-kagayoi-memory"
+        );
+    }
+
+    #[test]
+    fn a_claude_capture_stores_the_claude_code_source() {
+        assert_eq!(
+            client_documents(true)[0]["metadata"]["sm_source"],
+            "claude-code"
+        );
+    }
+
+    #[test]
+    fn a_claude_capture_stores_the_claude_code_client() {
+        assert_eq!(
+            client_documents(true)[0]["metadata"]["sm_client"],
+            "claude-code-remnifold"
+        );
+    }
+
+    #[test]
+    fn the_client_kind_does_not_change_the_custom_id() {
+        assert_eq!(
+            client_documents(false)[0]["customId"],
+            client_documents(true)[0]["customId"]
+        );
+    }
+
+    #[test]
+    fn the_client_kind_does_not_change_the_capture_key() {
+        assert_eq!(
+            client_documents(false)[0]["metadata"]["captureKey"],
+            client_documents(true)[0]["metadata"]["captureKey"]
+        );
+    }
+
+    fn client_documents(claude: bool) -> Vec<Value> {
         let t = Transcript {
             turns: vec![Turn {
                 user: "request".into(),
@@ -1299,33 +1353,48 @@ mod tests {
             }],
             redactions: 0,
         };
-        let build = |meta: Value| {
-            let c = Candidate {
-                file_path: PathBuf::new(),
-                meta,
-                size: 0,
-                modified: SystemTime::UNIX_EPOCH,
-                recent: false,
-            };
-            build_turn_documents(&c, &t, &json!({"containerTag":"project"}), "Task", 120000, None)
-                .unwrap()
+        let mut meta = json!({"id":"session","rootSessionId":"session","isSubagent":false});
+        if claude {
+            meta["format"] = json!("claude");
+        }
+        let c = Candidate {
+            file_path: PathBuf::new(),
+            meta,
+            size: 0,
+            modified: SystemTime::UNIX_EPOCH,
+            recent: false,
         };
-        let codex = build(json!({"id":"session","rootSessionId":"session","isSubagent":false}));
-        let claude = build(
-            json!({"id":"session","rootSessionId":"session","isSubagent":false,"format":"claude"}),
-        );
-        assert_eq!(codex[0]["metadata"]["sm_source"], "codex");
-        assert_eq!(codex[0]["metadata"]["sm_client"], "codex-kagayoi-memory");
-        assert_eq!(claude[0]["metadata"]["sm_source"], "claude-code");
-        assert_eq!(claude[0]["metadata"]["sm_client"], "claude-code-remnifold");
-        assert_eq!(codex[0]["customId"], claude[0]["customId"]);
-        assert_eq!(
-            codex[0]["metadata"]["captureKey"],
-            claude[0]["metadata"]["captureKey"]
-        );
+        build_turn_documents(&c, &t, &json!({"containerTag":"project"}), "Task", 120000, None)
+            .unwrap()
     }
     #[test]
-    fn stable_ids() {
+    fn a_single_turn_document_has_a_stable_custom_id() {
+        assert_eq!(stable_id_documents()[0]["customId"], stable_id_custom_id());
+    }
+
+    #[test]
+    fn a_single_turn_document_reuses_an_existing_capture() {
+        assert_eq!(stable_id_documents()[0]["reuseExistingCapture"], true);
+    }
+
+    #[test]
+    fn a_single_turn_document_keeps_the_source_timestamp() {
+        assert_eq!(
+            stable_id_documents()[0]["metadata"]["sourceTimestamp"],
+            "2026-01-01T00:00:00Z"
+        );
+    }
+
+    fn stable_id_custom_id() -> String {
+        let body = "### User request\nrequest\n\n### Final assistant response\nresponse";
+        format!(
+            "codex-turn-v2:session:1:{}:1:{}",
+            sha256(body),
+            &sha256(body)[..16]
+        )
+    }
+
+    fn stable_id_documents() -> Vec<Value> {
         let c = Candidate {
             file_path: PathBuf::new(),
             meta: json!({"id":"session","rootSessionId":"session","isSubagent":false}),
@@ -1341,7 +1410,7 @@ mod tests {
             }],
             redactions: 0,
         };
-        let docs = build_turn_documents(
+        build_turn_documents(
             &c,
             &t,
             &json!({"containerTag":"project"}),
@@ -1349,21 +1418,7 @@ mod tests {
             120000,
             None,
         )
-        .unwrap();
-        let body = "### User request\nrequest\n\n### Final assistant response\nresponse";
-        assert_eq!(
-            docs[0]["customId"],
-            format!(
-                "codex-turn-v2:session:1:{}:1:{}",
-                sha256(body),
-                &sha256(body)[..16]
-            )
-        );
-        assert_eq!(docs[0]["reuseExistingCapture"], true);
-        assert_eq!(
-            docs[0]["metadata"]["sourceTimestamp"],
-            "2026-01-01T00:00:00Z"
-        );
+        .unwrap()
     }
     #[test]
     fn continuation_turns_keep_ids_and_get_an_answer_description() {
@@ -1434,11 +1489,15 @@ mod tests {
         assert_eq!(brief["recallable"], true);
     }
     #[test]
-    fn fixed_diagnostic() {
+    fn a_capture_failure_reports_its_stage_and_a_fixed_cause() {
         assert!(
             failure_message(&CaptureFailure("transport").into())
                 .contains("stage=transport; cause=request-failed")
         );
+    }
+
+    #[test]
+    fn an_unclassified_error_never_leaks_its_message() {
         assert!(!failure_message(&anyhow::anyhow!("secret")).contains("secret"));
     }
     #[test]
@@ -1510,10 +1569,19 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let transcript = parse_transcript_reader(std::io::Cursor::new(source), &["known"]).unwrap();
-        assert_eq!(transcript.turns.len(), 1);
-        assert_eq!(transcript.turns[0].user, "request [REDACTED]\n\ncorrection");
-        assert_eq!(transcript.turns[0].assistant, "done\0😀");
-        assert_eq!(transcript.turns[0].source_timestamp, "2026-01-01T00:00:00Z");
+        let turns: Vec<_> = transcript
+            .turns
+            .iter()
+            .map(|t| (t.user.as_str(), t.assistant.as_str(), t.source_timestamp.as_str()))
+            .collect();
+        assert_eq!(
+            turns,
+            vec![(
+                "request [REDACTED]\n\ncorrection",
+                "done\0😀",
+                "2026-01-01T00:00:00Z"
+            )]
+        );
         assert_eq!(transcript.redactions, 2);
     }
 
@@ -2004,8 +2072,11 @@ mod tests {
         fn an_unclosed_quoted_value_with_a_space_does_not_leak() {
             for input in ["?token='secret value", "password=\"secret value", "token=`secret value", "Authorization: \"Bearer abc def"] {
                 let (text, count) = clean(input);
-                assert!(!["secret", "value", "abc", "def"].iter().any(|w| text.contains(w)), "{input}");
-                assert_eq!(count, 1, "{input}");
+                assert_eq!(
+                    (["secret", "value", "abc", "def"].iter().any(|w| text.contains(w)), count),
+                    (false, 1),
+                    "{input}"
+                );
             }
         }
 
@@ -2126,8 +2197,12 @@ mod tests {
         }
 
         #[test]
-        fn edits_outside_the_range_are_ignored() {
+        fn an_edit_after_the_range_is_ignored() {
             assert_eq!(project_slice("abcdefgh", 0, 2, &[edit(4, 6, "X")]), "ab");
+        }
+
+        #[test]
+        fn an_edit_before_the_range_is_ignored() {
             assert_eq!(project_slice("abcdefgh", 6, 8, &[edit(0, 2, "X")]), "gh");
         }
 
@@ -2966,6 +3041,139 @@ mod tests {
             let path = scratch.write("t.jsonl", &lines(&[json!({"type":"session_meta","payload":{"id":"mine"}})]));
             let error = capture(&json!({"session_id":"mine","transcript_path":path}), &config(&scratch)).unwrap_err();
             assert_eq!(stage_of(&error), "transcript");
+        }
+    }
+
+    mod capture_against_a_server {
+        use super::*;
+        use std::net::TcpListener;
+
+        const SESSION: &str = "claude-session";
+
+        fn serve(responses: Vec<Value>) -> (String, std::thread::JoinHandle<()>, crate::test_http::Requests) {
+            crate::test_http::serve(responses, "key")
+        }
+
+        fn config(scratch: &Scratch, base_url: &str) -> Config {
+            Config {
+                base_url: base_url.into(),
+                api_key: "key".into(),
+                raw: json!({}),
+                codex_home: scratch.0.join("home"),
+                roots: crate::paths::Roots { config: scratch.0.join("config"), state: scratch.0.join("state") },
+            }
+        }
+
+        fn human() -> Value {
+            json!({"type":"user","sessionId":SESSION,"cwd":"__CWD__","timestamp":"2026-02-02T00:00:00Z","origin":{"kind":"human"},"message":{"role":"user","content":"Await request"}})
+        }
+        fn compact() -> Value {
+            json!({"type":"user","sessionId":SESSION,"uuid":"c1","isCompactSummary":true,"timestamp":"2026-02-02T00:00:01Z","message":{"role":"user","content":"Checkpoint summary text"}})
+        }
+        fn answer() -> Value {
+            json!({"type":"assistant","sessionId":SESSION,"timestamp":"2026-02-02T00:00:03Z","message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"Final reply"}]}})
+        }
+
+        /// 作業フォルダー自身を cwd にした Claude 形式の記録と、それを指す payload。
+        fn session(scratch: &Scratch, rows: &[Value]) -> Value {
+            let cwd = scratch.0.to_string_lossy().into_owned();
+            let rows: Vec<Value> = rows
+                .iter()
+                .cloned()
+                .map(|mut r| {
+                    if r["cwd"] == "__CWD__" {
+                        r["cwd"] = json!(cwd);
+                    }
+                    r
+                })
+                .collect();
+            let path = scratch.write("t.jsonl", &lines(&rows));
+            json!({"session_id":SESSION,"transcript_path":path})
+        }
+
+        fn stage_of(error: &anyhow::Error) -> String {
+            let message = failure_message(error);
+            message.split("stage=").nth(1).unwrap().split(';').next().unwrap().to_owned()
+        }
+
+        #[test]
+        fn a_completed_turn_is_saved_and_no_event_document_is_added() {
+            let scratch = Scratch::new();
+            let (url, handle, bodies) = serve(vec![json!({"id":"d1"})]);
+            let result = capture(&session(&scratch, &[human(), answer()]), &config(&scratch, &url)).unwrap();
+            handle.join().unwrap();
+            assert_eq!(result, json!({"saved":1,"pending":0,"completedTurns":1,"events":0}));
+            assert_eq!(bodies.lock().unwrap().len(), 1);
+        }
+
+        #[test]
+        fn events_without_a_completed_turn_are_saved_alone() {
+            let scratch = Scratch::new();
+            let (url, handle, _) = serve(vec![json!({"id":"d1"})]);
+            let result = capture(&session(&scratch, &[human(), compact()]), &config(&scratch, &url)).unwrap();
+            handle.join().unwrap();
+            assert_eq!(result, json!({"saved":1,"pending":0,"completedTurns":0,"events":1}));
+        }
+
+        #[test]
+        fn a_second_capture_of_the_same_session_sends_nothing() {
+            let scratch = Scratch::new();
+            let (url, handle, bodies) = serve(vec![json!({"id":"d1"})]);
+            let payload = session(&scratch, &[human(), answer()]);
+            capture(&payload, &config(&scratch, &url)).unwrap();
+            let again = capture(&payload, &config(&scratch, &url)).unwrap();
+            handle.join().unwrap();
+            assert_eq!(
+                (again, bodies.lock().unwrap().len()),
+                (json!({"saved":0,"pending":0,"completedTurns":1,"events":0}), 1)
+            );
+        }
+
+        #[test]
+        fn a_refused_connection_fails_at_the_transport_stage() {
+            let scratch = Scratch::new();
+            let closed = {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                format!("http://{}", listener.local_addr().unwrap())
+            };
+            let error = capture(&session(&scratch, &[human(), answer()]), &config(&scratch, &closed)).unwrap_err();
+            assert_eq!(stage_of(&error), "transport");
+        }
+
+        #[test]
+        fn a_response_without_an_id_fails_at_the_acknowledgement_stage() {
+            let scratch = Scratch::new();
+            let (url, handle, _) = serve(vec![json!({})]);
+            let error = capture(&session(&scratch, &[human(), answer()]), &config(&scratch, &url)).unwrap_err();
+            handle.join().unwrap();
+            assert!(failure_message(&error).contains("stage=transport; cause=invalid-acknowledgement"));
+        }
+
+        #[test]
+        fn an_unwritable_state_folder_fails_at_the_receipt_write_stage() {
+            let scratch = Scratch::new();
+            scratch.write("state", "a file where the state folder should be");
+            let (url, handle, _) = serve(vec![json!({"id":"d1"})]);
+            let error = capture(&session(&scratch, &[human(), answer()]), &config(&scratch, &url)).unwrap_err();
+            handle.join().unwrap();
+            assert!(failure_message(&error).contains("stage=receipt; cause=write-failed"));
+        }
+
+        #[test]
+        fn an_exhausted_budget_stops_before_sending_and_leaves_the_turn_pending() {
+            let scratch = Scratch::new();
+            let (url, handle, bodies) = serve(vec![]);
+            let result = capture_within(
+                &session(&scratch, &[human(), answer()]),
+                &config(&scratch, &url),
+                Duration::ZERO,
+            )
+            .unwrap();
+            handle.join().unwrap();
+            assert_eq!(
+                (result, bodies.lock().unwrap().len()),
+                (json!({"saved":0,"pending":1,"completedTurns":1,"events":0}), 0)
+            );
         }
     }
 

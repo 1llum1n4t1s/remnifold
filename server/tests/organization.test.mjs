@@ -53,122 +53,247 @@ function scenario(name, run) { test(`organization: ${name}`, async () => {
   try { await run({ ...f, save, prepare, payload,cleanup:callback=>cleanup.push(callback) }); } finally { for(const callback of cleanup)callback();await f.drain(); f.db.close(); }
 }); }
 
-scenario('atomic publication hides ordinary search while recent awareness, direct access and lists preserve originals', async f => {
+// 会話の元記録を1件整理して公開する。pending は公開前のスナップショット。
+async function publishedConversation(f) {
   const id = await f.save(undefined, { type: 'conversation', sessionId: 'old-task' });
   const batch = await f.prepare(); const body = f.payload(batch);
   const pending = JSON.parse(f.db.prepare('SELECT snapshot_json FROM memory_organization_batches WHERE id=?').get(batch.batchId).snapshot_json);
-  assert.equal(pending.sources[0].content, undefined); assert.equal(pending.sources[0].metadata, undefined); assert.equal(pending.sources[0].memo, undefined);
   const first = await f.api('/v4/organize/commit', body); assert.equal(first.status, 200, JSON.stringify(first.body));
+  return { id, batch, body, pending, first };
+}
+
+scenario('atomic publication: the pending snapshot omits content, metadata and memo', async f => {
+  const { pending } = await publishedConversation(f);
+  assert.deepEqual({ content: pending.sources[0].content, metadata: pending.sources[0].metadata, memo: pending.sources[0].memo }, { content: undefined, metadata: undefined, memo: undefined });
+});
+scenario('atomic publication: the receipt keeps a request hash and an emptied snapshot', async f => {
+  const { batch } = await publishedConversation(f);
   const receipt = f.db.prepare('SELECT request_json,snapshot_json FROM memory_organization_batches WHERE id=?').get(batch.batchId);
-  assert.match(receipt.request_json, /^[0-9a-f]{64}$/u); assert.deepEqual(JSON.parse(receipt.snapshot_json), { sources: [], summaries: [] });
+  assert.deepEqual({ hashed: /^[0-9a-f]{64}$/u.test(receipt.request_json), snapshot: JSON.parse(receipt.snapshot_json) }, { hashed: true, snapshot: { sources: [], summaries: [] } });
+});
+scenario('atomic publication: replaying the same commit returns the same body', async f => {
+  const { body, first } = await publishedConversation(f);
   assert.deepEqual((await f.api('/v4/organize/commit', body)).body, first.body);
+});
+scenario('atomic publication: replaying a commit with different content answers 409', async f => {
+  const { body } = await publishedConversation(f);
   assert.equal((await f.api('/v4/organize/commit', { ...body, summaries: [{ ...body.summaries[0], content: 'different' }] })).status, 409);
+});
+scenario('atomic publication: the original stays readable by ID', async f => {
+  const { id } = await publishedConversation(f);
   assert.equal((await f.api(`/v3/documents/${id}`, undefined, 'GET')).status, 200);
+});
+scenario('atomic publication: the original stays in document lists', async f => {
+  const { id } = await publishedConversation(f);
   assert.ok((await f.api('/v3/documents/list', {})).body.documents.some(d => d.id === id));
-  for (const indexOnly of [false, true]) {
-    const result = await f.api('/v4/search', { q: 'Original conclusion', allContainers: true, indexOnly });
-    assert.equal(result.status, 200); assert.ok(!result.body.results.some(d => d.id === id));
-  }
+});
+for (const indexOnly of [false, true]) scenario(`atomic publication: ordinary search hides the original (indexOnly ${indexOnly})`, async f => {
+  const { id } = await publishedConversation(f);
+  const result = await f.api('/v4/search', { q: 'Original conclusion', allContainers: true, indexOnly });
+  assert.deepEqual({ status: result.status, listed: result.body.results.some(d => d.id === id) }, { status: 200, listed: false });
+});
+scenario('atomic publication: recent-task awareness still lists the original', async f => {
+  const { id } = await publishedConversation(f);
   const recent = await f.api('/v3/documents/list', { projection: 'index', recentTasks: true });
   assert.ok(recent.body.documents.some(d => d.id === id));
+});
+scenario('atomic publication: patching a published summary answers 409', async f => {
+  const { first } = await publishedConversation(f);
+  assert.equal((await f.api(`/v3/documents/${first.body.summaries[0].memoryId}`, { content: 'edit' }, 'PATCH')).status, 409);
+});
+scenario('atomic publication: upserting a published summary by its custom ID answers 409', async f => {
+  const { first } = await publishedConversation(f);
   const summary = first.body.summaries[0];
-  assert.equal((await f.api(`/v3/documents/${summary.memoryId}`, { content: 'edit' }, 'PATCH')).status, 409);
   assert.equal((await f.api('/v3/documents', { containerTag: 'memories', customId: `organization:${summary.id}:${summary.revision}`, content: 'edit' })).status, 409);
+});
+scenario('atomic publication: no AI call is made', async f => {
+  await publishedConversation(f);
   assert.equal(f.calls.length, 0);
 });
 
-scenario('automatic authored summaries retain recall eligibility when their index is reconstructed', async f => {
+async function publishedAutomaticSummary(f) {
   const id = await f.save('OrganizationRecall original evidence and decision', { memoryIndex: {
     version: 1, title: 'OrganizationRecall original decision', description: 'OrganizationRecall retain the verified decision and evidence', sourceKind: 'conversation', recallable: true,
   } });
   const batch = await f.prepare();
-  assert.equal(batch.sources[0].recallClass, 'automatic');
   const body = f.payload(batch);
   body.summaries[0].title = 'OrganizationRecall final decision';
   body.summaries[0].content = 'はい';
   const committed = await f.api('/v4/organize/commit', body);
   assert.equal(committed.status, 200, JSON.stringify(committed.body));
-  const summaryId = committed.body.summaries[0].memoryId;
+  return { id, batch, summaryId: committed.body.summaries[0].memoryId };
+}
+scenario('automatic authored summary: the source is classified automatic', async f => {
+  assert.equal((await publishedAutomaticSummary(f)).batch.sources[0].recallClass, 'automatic');
+});
+scenario('automatic authored summary: the original is hidden', async f => {
+  const { id } = await publishedAutomaticSummary(f);
   assert.equal(f.db.prepare('SELECT COUNT(*) n FROM memory_organization_hidden WHERE memory_id=?').get(id).n, 1);
+});
+scenario('automatic authored summary: index-only search omits the original', async f => {
+  const { id } = await publishedAutomaticSummary(f);
   const result = await f.api('/v4/search', { q: 'OrganizationRecall', allContainers: true, indexOnly: true });
-  assert.equal(result.status, 200);
-  assert.ok(!result.body.results.some(row => row.id === id));
-  const summary = result.body.results.find(row => row.id === summaryId);
-  assert.ok(summary);
-  assert.equal(summary.metadata.memoryIndex.recallable, true);
+  assert.deepEqual({ status: result.status, listed: result.body.results.some(row => row.id === id) }, { status: 200, listed: false });
+});
+scenario('automatic authored summary: index-only search returns the summary as recallable', async f => {
+  const { summaryId } = await publishedAutomaticSummary(f);
+  const result = await f.api('/v4/search', { q: 'OrganizationRecall', allContainers: true, indexOnly: true });
+  assert.equal(result.body.results.find(row => row.id === summaryId)?.metadata.memoryIndex.recallable, true);
+});
+scenario('automatic authored summary: the summary is readable with its content', async f => {
+  const { summaryId } = await publishedAutomaticSummary(f);
   const retrieved = await f.api(`/v3/documents/${summaryId}`, undefined, 'GET');
-  assert.equal(retrieved.status, 200);
-  assert.equal(retrieved.body.content, 'はい');
+  assert.deepEqual({ status: retrieved.status, content: retrieved.body.content }, { status: 200, content: 'はい' });
 });
 
-scenario('all required summaries must remain valid; forgetting one restores original visibility', async f => {
-  const id = await f.save(); const batch = await f.prepare(); const result = await f.api('/v4/organize/commit', f.payload(batch, 2));
-  assert.equal(result.status, 200); assert.equal(f.db.prepare('SELECT COUNT(*) n FROM memory_organization_hidden').get().n, 1);
+async function forgottenSecondSummary(f) {
+  const id = await f.save(); const result = await f.api('/v4/organize/commit', f.payload(await f.prepare(), 2));
+  assert.equal(result.status, 200);
+  const hiddenBefore = f.db.prepare('SELECT COUNT(*) n FROM memory_organization_hidden').get().n;
   await f.api('/v4/memories', { containerTag: 'memories', documentId: result.body.summaries[1].memoryId }, 'DELETE');
+  return { id, hiddenBefore };
+}
+scenario('two required summaries: publishing hides the original', async f => {
+  assert.equal((await forgottenSecondSummary(f)).hiddenBefore, 1);
+});
+scenario('two required summaries: forgetting one restores the original mark', async f => {
+  await forgottenSecondSummary(f);
   assert.equal(f.db.prepare('SELECT COUNT(*) n FROM memory_organization_hidden').get().n, 0);
+});
+scenario('two required summaries: the original stays readable after forgetting one', async f => {
+  const { id } = await forgottenSecondSummary(f);
   assert.equal((await f.api(`/v3/documents/${id}`, undefined, 'GET')).status, 200);
 });
 
-for (const mutation of ['update', 'forget', 'delete', 'reenrich']) scenario(`${mutation} invalidates derived memories without reviving forgotten originals`, async f => {
+// 元記録を1件整理して公開し、その後に変更を1つ加える。
+async function mutatedAfterPublication(f, mutation) {
   const id = await f.save(); const result = await f.api('/v4/organize/commit', f.payload(await f.prepare()));
   assert.equal(result.status, 200); const summary = result.body.summaries[0];
   if (mutation === 'update') assert.equal((await f.api(`/v3/documents/${id}`, { content: 'Changed reason' }, 'PATCH')).status, 200);
   if (mutation === 'forget') assert.equal((await f.api('/v4/memories', { containerTag: 'memories', documentId: id }, 'DELETE')).status, 200);
   if (mutation === 'delete') assert.equal((await f.api(`/v3/documents/${id}`, undefined, 'DELETE')).status, 204);
   if (mutation === 'reenrich') { f.env.AI_ENRICHMENT_MODE = 'on'; assert.equal((await f.api('/v4/enrich', { id })).status, 202); }
-  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM memory_organization_hidden').get().n, 0);
-  assert.equal((await f.api(`/v3/documents/${summary.memoryId}`, undefined, 'GET')).status, 409);
-  if (mutation === 'forget' || mutation === 'delete') assert.equal((await f.api(`/v3/documents/${id}`, undefined, 'GET')).status, 404);
+  return { id, summary };
+}
+for (const mutation of ['update', 'forget', 'delete', 'reenrich']) {
+  scenario(`${mutation} removes the original's hidden mark`, async f => {
+    await mutatedAfterPublication(f, mutation);
+    assert.equal(f.db.prepare('SELECT COUNT(*) n FROM memory_organization_hidden').get().n, 0);
+  });
+  scenario(`${mutation} makes the derived summary unreadable with 409`, async f => {
+    const { summary } = await mutatedAfterPublication(f, mutation);
+    assert.equal((await f.api(`/v3/documents/${summary.memoryId}`, undefined, 'GET')).status, 409);
+  });
+}
+for (const mutation of ['forget', 'delete']) scenario(`${mutation} does not revive the original`, async f => {
+  const { id } = await mutatedAfterPublication(f, mutation);
+  assert.equal((await f.api(`/v3/documents/${id}`, undefined, 'GET')).status, 404);
 });
 
-scenario('late mutation, expired lease and injected failure publish nothing', async f => {
-  const id = await f.save(); const batch = await f.prepare(); const body = f.payload(batch);
+// 公開前に失敗する3つの経路。どれも要約と非表示印を残さない。
+scenario('a commit after a late mutation answers 409', async f => {
+  const id = await f.save(); const body = f.payload(await f.prepare());
   await f.api(`/v3/documents/${id}`, { content: 'New revision' }, 'PATCH');
   assert.equal((await f.api('/v4/organize/commit', body)).status, 409);
+});
+scenario('a commit with an expired lease answers 409', async f => {
+  await f.save(); const body = f.payload(await f.prepare());
   f.db.prepare("UPDATE memory_organization_batches SET expires_at='2000-01-01T00:00:00Z'").run();
   assert.equal((await f.api('/v4/organize/commit', body)).status, 409);
-  const next = await f.prepare();
+});
+async function injectedCoverageFailure(f) {
+  await f.save(); const next = await f.prepare();
   f.DB.hooks.execute = sql => { if (sql.includes('INSERT INTO memory_organization_coverage(')) throw Error('injected-private-failure'); };
-  assert.equal((await f.api('/v4/organize/commit', f.payload(next))).status, 500);
-  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM memory_organization_summaries').get().n, 0);
-  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM memory_organization_hidden').get().n, 0);
+  const failed = await f.api('/v4/organize/commit', f.payload(next));
   f.DB.hooks.execute = undefined;
+  return { failed, next };
+}
+scenario('an injected coverage failure answers 500', async f => {
+  assert.equal((await injectedCoverageFailure(f)).failed.status, 500);
+});
+scenario('an injected coverage failure publishes no summary and hides nothing', async f => {
+  await injectedCoverageFailure(f);
+  assert.deepEqual(
+    { summaries: f.db.prepare('SELECT COUNT(*) n FROM memory_organization_summaries').get().n, hidden: f.db.prepare('SELECT COUNT(*) n FROM memory_organization_hidden').get().n },
+    { summaries: 0, hidden: 0 },
+  );
+});
+scenario('the same batch commits after an injected coverage failure is cleared', async f => {
+  const { next } = await injectedCoverageFailure(f);
   assert.equal((await f.api('/v4/organize/commit', f.payload(next))).status, 200);
 });
 
-scenario('chunk progress stays private, resumes exact revision and resets after edit', async f => {
+async function partialChunk(f) {
   const id = await f.save('a'.repeat(7999) + '😀' + 'b'.repeat(9000));
-  const first = await f.prepare(); const s = first.sources[0]; assert.equal(s.end, 7999);
+  const first = await f.prepare(); const s = first.sources[0];
   const body = { batchId: first.batchId, summaries: [], coverage: [{ id, revision: s.revision, status: 'partial', summaries: [], memo: 'Conclusion and reasons so far; further topics unresolved.' }] };
-  assert.equal((await f.api('/v4/organize/commit', body)).status, 200);
-  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM memory_organization_hidden').get().n, 0);
-  const next = await f.prepare(); assert.equal(next.sources[0].offset, 7999); assert.ok(next.sources[0].content.startsWith('😀')); assert.ok(next.sources[0].memo);
+  const committed = await f.api('/v4/organize/commit', body);
+  return { id, first: s, committed };
+}
+scenario('chunk progress: the first chunk ends at 7999 before the emoji', async f => {
+  assert.equal((await partialChunk(f)).first.end, 7999);
+});
+scenario('chunk progress: committing a partial chunk answers 200 and hides nothing', async f => {
+  const { committed } = await partialChunk(f);
+  assert.deepEqual({ status: committed.status, hidden: f.db.prepare('SELECT COUNT(*) n FROM memory_organization_hidden').get().n }, { status: 200, hidden: 0 });
+});
+scenario('chunk progress: the next batch resumes at the exact offset with the emoji and the memo', async f => {
+  await partialChunk(f);
+  const next = (await f.prepare()).sources[0];
+  assert.deepEqual({ offset: next.offset, emojiFirst: next.content.startsWith('😀'), hasMemo: Boolean(next.memo) }, { offset: 7999, emojiFirst: true, hasMemo: true });
+});
+scenario('chunk progress: an edit with an expired batch resets offset and memo', async f => {
+  const { id } = await partialChunk(f);
+  await f.prepare();
   await f.api(`/v3/documents/${id}`, { content: 'Changed complete source' }, 'PATCH');
   f.db.prepare("UPDATE memory_organization_batches SET expires_at='2000-01-01T00:00:00Z'").run();
-  const reset = await f.prepare(); assert.equal(reset.sources[0].offset, 0); assert.equal(reset.sources[0].memo, '');
+  const reset = (await f.prepare()).sources[0];
+  assert.deepEqual({ offset: reset.offset, memo: reset.memo }, { offset: 0, memo: '' });
 });
 
-scenario('incomplete multipart and opt-outs remain visible and unmodified', async f => {
-  const optedOut=await f.save('Opted out', { memoryIndex: { recallable: false } });
+async function incompleteMultipart(f) {
+  const optedOut = await f.save('Opted out', { memoryIndex: { recallable: false } });
   const id = await f.save('Only part one', { captureVersion: 2, sessionId: 's', turn: 1, part: 1, parts: 2, captureKey: 's:1:hash:1:part-hash' });
-  let batch=await f.prepare();
-  if(!batch.group){assert.equal((await f.api('/v4/organize/commit',{batchId:batch.batchId,summaries:[],coverage:batch.sources.map(source=>({id:source.id,revision:source.revision,status:'deferred',summaries:[]}))})).status,200);batch=await f.prepare()}
-  assert.ok(batch.group);assert.equal(batch.sources.length,0);
-  assert.equal((await f.api('/v4/organize/commit', f.payload(batch))).status, 400);
+  let batch = await f.prepare();
+  if (!batch.group) { assert.equal((await f.api('/v4/organize/commit', { batchId: batch.batchId, summaries: [], coverage: batch.sources.map(source => ({ id: source.id, revision: source.revision, status: 'deferred', summaries: [] })) })).status, 200); batch = await f.prepare(); }
+  return { optedOut, id, batch, committed: await f.api('/v4/organize/commit', f.payload(batch)) };
+}
+scenario('incomplete multipart: the batch carries the capture group and no sources', async f => {
+  const { batch } = await incompleteMultipart(f);
+  assert.deepEqual({ group: Boolean(batch.group), sources: batch.sources.length }, { group: true, sources: 0 });
+});
+scenario('incomplete multipart: committing it answers 400', async f => {
+  assert.equal((await incompleteMultipart(f)).committed.status, 400);
+});
+scenario('incomplete multipart: nothing is hidden', async f => {
+  await incompleteMultipart(f);
   assert.equal(f.db.prepare('SELECT COUNT(*) n FROM memory_organization_hidden').get().n, 0);
+});
+scenario('incomplete multipart: the part stays readable', async f => {
+  const { id } = await incompleteMultipart(f);
   assert.equal((await f.api(`/v3/documents/${id}`, undefined, 'GET')).status, 200);
-  assert.equal(JSON.parse(f.db.prepare('SELECT metadata_json FROM memories WHERE id=?').get(optedOut).metadata_json).memoryIndex.recallable,false);
+});
+scenario('incomplete multipart: the opted-out original keeps recallable false', async f => {
+  const { optedOut } = await incompleteMultipart(f);
+  assert.equal(JSON.parse(f.db.prepare('SELECT metadata_json FROM memories WHERE id=?').get(optedOut).metadata_json).memoryIndex.recallable, false);
 });
 
-scenario('vector bookkeeping does not invalidate coverage, direct SQL content changes do', async f => {
+async function publishedOriginal(f) {
   const id = await f.save(); assert.equal((await f.api('/v4/organize/commit', f.payload(await f.prepare()))).status, 200);
+  return id;
+}
+scenario('vector bookkeeping updates keep the coverage hidden mark', async f => {
+  const id = await publishedOriginal(f);
   f.db.prepare("UPDATE memories SET vector_status='pending',vector_attempted_at='later' WHERE id=?").run(id);
   assert.equal(f.db.prepare('SELECT COUNT(*) n FROM memory_organization_hidden').get().n, 1);
+});
+scenario('a direct SQL content change removes the hidden mark', async f => {
+  const id = await publishedOriginal(f);
   f.db.prepare("UPDATE memories SET content='Direct SQL change' WHERE id=?").run(id);
   assert.equal(f.db.prepare('SELECT COUNT(*) n FROM memory_organization_hidden').get().n, 0);
 });
 
-scenario('summary replacement preserves prior exact coverage and rejects stale writers', async f => {
+async function replacedSummary(f) {
   const firstId = await f.save('First evidence');
   const first = await f.api('/v4/organize/commit', f.payload(await f.prepare())); assert.equal(first.status, 200);
   const secondId = await f.save('Second evidence'); let next;
@@ -185,38 +310,80 @@ scenario('summary replacement preserves prior exact coverage and rejects stale w
   Object.assign(update.summaries[0], { id: first.body.summaries[0].id, revision: first.body.summaries[0].revision,
     content: 'Final conclusion retaining both first and second evidence and all reasons.' });
   const replaced = await f.api('/v4/organize/commit', update); assert.equal(replaced.status, 200, JSON.stringify(replaced.body));
+  return { firstId, first, replaced };
+}
+scenario('summary replacement: both exact coverages stay hidden', async f => {
+  await replacedSummary(f);
   assert.equal(f.db.prepare('SELECT COUNT(*) n FROM memory_organization_hidden').get().n, 2);
+});
+scenario('summary replacement: the replaced summary answers 409 on read', async f => {
+  const { first } = await replacedSummary(f);
   assert.equal((await f.api(`/v3/documents/${first.body.summaries[0].memoryId}`, undefined, 'GET')).status, 409);
+});
+scenario('summary replacement: a stale writer restoring the obsolete summary answers 409', async f => {
+  const { first } = await replacedSummary(f);
   assert.equal((await f.api('/v3/documents', { containerTag: 'memories', customId: `organization:${first.body.summaries[0].id}:${first.body.summaries[0].revision}`, content: 'restore obsolete generated summary' })).status, 409);
+});
+scenario('summary replacement: mutating the first evidence clears every hidden mark', async f => {
+  const { firstId } = await replacedSummary(f);
   await f.api(`/v3/documents/${firstId}`, { content: 'Mutated first evidence' }, 'PATCH');
   assert.equal(f.db.prepare('SELECT COUNT(*) n FROM memory_organization_hidden').get().n, 0);
+});
+scenario('summary replacement: mutating the first evidence makes the replacement answer 409', async f => {
+  const { firstId, replaced } = await replacedSummary(f);
+  await f.api(`/v3/documents/${firstId}`, { content: 'Mutated first evidence' }, 'PATCH');
   assert.equal((await f.api(`/v3/documents/${replaced.body.summaries[0].memoryId}`, undefined, 'GET')).status, 409);
 });
 
-scenario('concurrent publication is retry-safe and incomplete batches never hide sources', async f => {
+async function concurrentCommits(f) {
   await f.save(); const batch = await f.prepare(); const body = f.payload(batch);
-  assert.equal((await f.prepare()).sources.length, 0);
+  const followUp = await f.prepare();
   const results = await Promise.all([f.api('/v4/organize/commit', body), f.api('/v4/organize/commit', body)]);
-  assert.deepEqual(results[0], results[1]); assert.equal(results[0].status, 200);
+  return { followUp, results };
+}
+scenario('concurrent publication: a second prepare during the open batch returns no sources', async f => {
+  assert.equal((await concurrentCommits(f)).followUp.sources.length, 0);
+});
+scenario('concurrent publication: two identical commits answer identically with 200', async f => {
+  const { results } = await concurrentCommits(f);
+  assert.deepEqual([results[0].status, results[0]], [200, results[1]]);
+});
+scenario('concurrent publication: only one summary is stored', async f => {
+  await concurrentCommits(f);
   assert.equal(f.db.prepare('SELECT COUNT(*) n FROM memory_organization_summaries').get().n, 1);
 });
 
-for (const recursive of [false, true]) scenario(`checkpoint provenance invalidation with recursive triggers ${recursive}`, async f => {
+async function checkpointProvenance(f, recursive) {
   f.db.exec(`PRAGMA recursive_triggers=${recursive ? 'ON' : 'OFF'}`);
   const ids = await f.seed(2); const old = (await f.consolidate()).body; await f.drain();
   assert.equal(old.status, 'consolidated');
-  const batch = await f.prepare(); const checkpoint = batch.sources.find(s => s.id === old.memoryId); assert.ok(checkpoint);
-  const body = f.payload(batch); assert.equal((await f.api('/v4/organize/commit', body)).status, 200);
+  const batch = await f.prepare(); assert.ok(batch.sources.find(s => s.id === old.memoryId));
+  assert.equal((await f.api('/v4/organize/commit', f.payload(batch))).status, 200);
   await f.drain();
   // This fixture represents confirmed vector visibility; dedicated semantic
   // scenarios below exercise the actual reconciliation path.
   f.db.prepare("UPDATE memories SET vector_status='indexed' WHERE embedding_status='done' AND embedding_json IS NOT NULL").run();
-  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM memory_organization_hidden').get().n, 3);
+  const hiddenBefore = f.db.prepare('SELECT COUNT(*) n FROM memory_organization_hidden').get().n;
   await f.api(`/v3/documents/${ids[0]}`, undefined, 'DELETE');
-  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM memory_organization_hidden').get().n, 0);
-  assert.equal(f.db.prepare("SELECT COUNT(*) n FROM memory_organization_summaries WHERE status='active'").get().n, 0);
-  assert.equal((await f.api(`/v3/documents/${ids[1]}`, undefined, 'GET')).status, 200);
-});
+  return { ids, hiddenBefore };
+}
+for (const recursive of [false, true]) {
+  scenario(`checkpoint provenance (recursive triggers ${recursive}): the checkpoint and both sources are hidden`, async f => {
+    assert.equal((await checkpointProvenance(f, recursive)).hiddenBefore, 3);
+  });
+  scenario(`checkpoint provenance (recursive triggers ${recursive}): deleting a source clears every hidden mark`, async f => {
+    await checkpointProvenance(f, recursive);
+    assert.equal(f.db.prepare('SELECT COUNT(*) n FROM memory_organization_hidden').get().n, 0);
+  });
+  scenario(`checkpoint provenance (recursive triggers ${recursive}): deleting a source leaves no active summary`, async f => {
+    await checkpointProvenance(f, recursive);
+    assert.equal(f.db.prepare("SELECT COUNT(*) n FROM memory_organization_summaries WHERE status='active'").get().n, 0);
+  });
+  scenario(`checkpoint provenance (recursive triggers ${recursive}): the other source stays readable`, async f => {
+    const { ids } = await checkpointProvenance(f, recursive);
+    assert.equal((await f.api(`/v3/documents/${ids[1]}`, undefined, 'GET')).status, 200);
+  });
+}
 
 scenario('incomplete or mixed capture identities cannot be hidden', async f => {
   await f.save('New revision part one', { sessionId: 's', turn: 1, captureVersion: 2, part: 1, parts: 2, captureKey: 's:1:new-body:1:a' });
@@ -280,66 +447,123 @@ scenario('large checkpoint membership stays normalized and can be deferred indep
   assert.equal(f.db.prepare('SELECT status FROM memory_organization_summaries WHERE id=?').get(summary.id).status, 'invalid');
 });
 
-scenario('physical space, scope, project ID and historical display names stay partitioned', async f => {
-  const partitions = [
-    { containerTag: 'legacy-space', metadata: { sm_scope: 'private', sm_project_id: 'repo', project: '旧プロジェクト' } },
-    { containerTag: 'legacy-space', metadata: { sm_scope: 'project', sm_project_id: 'repo', project: '旧プロジェクト' } },
-    { containerTag: 'legacy-space', metadata: { sm_project_id: 'repo', project: '旧プロジェクト' } },
-    { containerTag: 'other-space', metadata: { sm_scope: 'private', sm_project_id: 'repo', project: '旧プロジェクト' } },
-    { containerTag: 'legacy-space', metadata: { sm_scope: 'private', sm_project_id: 'repo', project: '新プロジェクト' } },
-  ];
+const PARTITIONS = [
+  { containerTag: 'legacy-space', metadata: { sm_scope: 'private', sm_project_id: 'repo', project: '旧プロジェクト' } },
+  { containerTag: 'legacy-space', metadata: { sm_scope: 'project', sm_project_id: 'repo', project: '旧プロジェクト' } },
+  { containerTag: 'legacy-space', metadata: { sm_project_id: 'repo', project: '旧プロジェクト' } },
+  { containerTag: 'other-space', metadata: { sm_scope: 'private', sm_project_id: 'repo', project: '旧プロジェクト' } },
+  { containerTag: 'legacy-space', metadata: { sm_scope: 'private', sm_project_id: 'repo', project: '新プロジェクト' } },
+];
+async function partitionedSources(f) {
   const originals = new Map();
-  for (const partition of partitions) {
+  for (const partition of PARTITIONS) {
     const saved = await f.api('/v3/documents', { ...partition, content: 'PartitionNeedle 結論と理由 😀', metadata: { title: 'PartitionNeedle', ...partition.metadata } });
     assert.equal(saved.status, 201); originals.set(saved.body.id, partition);
   }
-  const batch = await f.prepare(); assert.equal(new Set(batch.sources.map(source => source.partition)).size, 5);
+  return { originals, batch: await f.prepare() };
+}
+async function publishedPartitions(f) {
+  const { originals, batch } = await partitionedSources(f);
+  const body = f.payload(batch); body.summaries.forEach(summary => { summary.content = '# PartitionNeedle 結論\n## 理由: 証拠を保存 😀'; });
+  const committed = await f.api('/v4/organize/commit', body); assert.equal(committed.status, 200, JSON.stringify(committed.body));
+  const published = committed.body.summaries.map(summary => {
+    const sourceId = body.summaries.find(candidate => candidate.ref === summary.ref).sources[0];
+    const stored = f.db.prepare('SELECT container_tag,metadata_json FROM memories WHERE id=?').get(summary.memoryId);
+    return { summary, sourceId, original: originals.get(sourceId), container: stored.container_tag, metadata: JSON.parse(stored.metadata_json) };
+  });
+  assert.equal(published.length, PARTITIONS.length);
+  return { published };
+}
+scenario('partitions: five physical-space, scope, project and display-name combinations make five partitions', async f => {
+  assert.equal(new Set((await partitionedSources(f)).batch.sources.map(source => source.partition)).size, 5);
+});
+scenario('partitions: one summary mixing every partition is rejected with 409', async f => {
+  const { batch } = await partitionedSources(f);
   const mixed = f.payload(batch);
   mixed.summaries = [{ ...mixed.summaries[0], sources: batch.sources.map(source => source.id) }];
   mixed.coverage.forEach(source => { source.summaries = [mixed.summaries[0].ref]; });
   assert.equal((await f.api('/v4/organize/commit', mixed)).status, 409);
-  const body = f.payload(batch); body.summaries.forEach(summary => { summary.content = '# PartitionNeedle 結論\n## 理由: 証拠を保存 😀'; });
-  const committed = await f.api('/v4/organize/commit', body); assert.equal(committed.status, 200, JSON.stringify(committed.body));
-  for (const summary of committed.body.summaries) {
-    const sourceId = body.summaries.find(candidate => candidate.ref === summary.ref).sources[0];
-    const original = originals.get(sourceId); const stored = f.db.prepare('SELECT container_tag,metadata_json FROM memories WHERE id=?').get(summary.memoryId);
-    assert.equal(stored.container_tag, original.containerTag);
-    const metadata = JSON.parse(stored.metadata_json);
-    for (const key of ['sm_scope', 'sm_project_id', 'project']) assert.deepEqual(metadata[key], original.metadata[key]);
-    assert.equal(metadata.memoryIndex.recallable, true); assert.ok(metadata.memoryIndex.description.includes('PartitionNeedle'));
-    for (const version of ['v3', 'v4']) {
-      const response = await f.api(`/${version}/search`, { q: 'PartitionNeedle', containerTag: original.containerTag,
-        ...(original.metadata.sm_scope ? { filters: { AND: [{ key: 'sm_scope', filterType: 'metadata', value: original.metadata.sm_scope }] } } : {}) });
-      assert.equal(response.status, 200); assert.ok(response.body.results.some(result => result.id === summary.memoryId));
-      assert.ok(!response.body.results.some(result => result.id === sourceId));
-    }
-  }
+});
+scenario('partitions: every summary is stored in its source container', async f => {
+  const { published } = await publishedPartitions(f);
+  assert.deepEqual(published.map(entry => entry.container), published.map(entry => entry.original.containerTag));
+});
+scenario('partitions: every summary keeps its source scope, project ID and display name', async f => {
+  const { published } = await publishedPartitions(f);
+  const pick = metadata => ({ scope: metadata.sm_scope, project: metadata.sm_project_id, name: metadata.project });
+  assert.deepEqual(published.map(entry => pick(entry.metadata)), published.map(entry => pick(entry.original.metadata)));
+});
+scenario('partitions: every summary is recallable and its description names the evidence', async f => {
+  const { published } = await publishedPartitions(f);
+  assert.deepEqual(
+    published.map(entry => ({ recallable: entry.metadata.memoryIndex.recallable, named: entry.metadata.memoryIndex.description.includes('PartitionNeedle') })),
+    published.map(() => ({ recallable: true, named: true })),
+  );
+});
+for (const version of ['v3', 'v4']) {
+  const searchFor = (f, original) => f.api(`/${version}/search`, { q: 'PartitionNeedle', containerTag: original.containerTag,
+    ...(original.metadata.sm_scope ? { filters: { AND: [{ key: 'sm_scope', filterType: 'metadata', value: original.metadata.sm_scope }] } } : {}) });
+  scenario(`partitions: ${version} search inside each partition returns its summary`, async f => {
+    const { published } = await publishedPartitions(f);
+    const found = [];
+    for (const entry of published) { const response = await searchFor(f, entry.original); found.push([response.status, response.body.results.some(result => result.id === entry.summary.memoryId)]); }
+    assert.deepEqual(found, published.map(() => [200, true]));
+  });
+  scenario(`partitions: ${version} search inside each partition omits its hidden original`, async f => {
+    const { published } = await publishedPartitions(f);
+    const found = [];
+    for (const entry of published) { const response = await searchFor(f, entry.original); found.push(response.body.results.some(result => result.id === entry.sourceId)); }
+    assert.deepEqual(found, published.map(() => false));
+  });
+}
+scenario('partitions: a search under a foreign scope returns nothing', async f => {
+  await publishedPartitions(f);
   const foreign = await f.api('/v4/search', { q: 'PartitionNeedle', containerTag: 'legacy-space', filters: { AND: [{ key: 'sm_scope', filterType: 'metadata', value: 'foreign' }] } });
   assert.deepEqual(foreign.body.results, []);
 });
 
-scenario('prepare projects large escaped Unicode metadata without changing originals', async f => {
+async function paddedSources(f) {
   const padding = '資料日本語😀'.repeat(7500) + '\u0001'.repeat(500);
   for (let n = 0; n < 20; n++) await f.save(`# ByteNeedle ${n}\n結論と理由 😀`, { title: 'ByteNeedle', padding, project: '旧名', sm_scope: 'private' });
-  const batch = await f.prepare(); assert.equal(batch.sources.length, 20);
+  return { padding, batch: await f.prepare() };
+}
+scenario('large escaped Unicode metadata: prepare returns all 20 sources', async f => {
+  assert.equal((await paddedSources(f)).batch.sources.length, 20);
+});
+scenario('large escaped Unicode metadata: the prepared batch stays under 1 MiB', async f => {
+  const { batch } = await paddedSources(f);
   assert.ok(new TextEncoder().encode(JSON.stringify(batch)).byteLength < 1024 * 1024);
-  assert.ok(batch.sources.every(source => source.metadata.padding === undefined));
-  const response = await f.api('/v4/organize/commit', f.payload(batch)); assert.equal(response.status, 200, JSON.stringify(response.body));
-  for (const source of batch.sources) assert.equal(JSON.parse(f.db.prepare('SELECT metadata_json FROM memories WHERE id=?').get(source.id).metadata_json).padding, padding);
+});
+scenario('large escaped Unicode metadata: prepared sources omit the padding', async f => {
+  const { batch } = await paddedSources(f);
+  assert.deepEqual(batch.sources.map(source => source.metadata.padding), batch.sources.map(() => undefined));
+});
+scenario('large escaped Unicode metadata: commit answers 200 and leaves every original padding unchanged', async f => {
+  const { padding, batch } = await paddedSources(f);
+  const response = await f.api('/v4/organize/commit', f.payload(batch));
+  const stored = batch.sources.map(source => JSON.parse(f.db.prepare('SELECT metadata_json FROM memories WHERE id=?').get(source.id).metadata_json).padding);
+  assert.deepEqual({ status: response.status, stored }, { status: 200, stored: batch.sources.map(() => padding) });
 });
 
-for (const content of ['# 結論: 検証済み方式を採用 😀\n## 理由: 出典を保持', '結論: 検証済み方式を採用\n- 理由: 根拠を保持 😀']) scenario('organization index retains meaningful authored headings and bullets: ' + content.slice(0, 5), async f => {
-  await f.save('# Verified source\nThe selected approach retains provenance.', { title: 'Verified source' });
-  const batch = await f.prepare(); const body = f.payload(batch); body.summaries[0].content = content;
-  const result = await f.api('/v4/organize/commit', body); assert.equal(result.status, 200);
-  const metadata = JSON.parse(f.db.prepare('SELECT metadata_json FROM memories WHERE id=?').get(result.body.summaries[0].memoryId).metadata_json);
-  assert.equal(metadata.memoryIndex.recallable, true); assert.ok(metadata.memoryIndex.description); assert.ok(metadata.memoryIndex.sections.length);
-});
-for (const content of ['###\n---\n***', '   ', '```\n___\n```']) scenario('empty display content rejects publication: ' + JSON.stringify(content), async f => {
-  await f.save(); const body = f.payload(await f.prepare()); body.summaries[0].content = content;
-  assert.equal((await f.api('/v4/organize/commit', body)).status, 400);
-  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM memory_organization_hidden').get().n, 0);
-});
+for (const content of ['# 結論: 検証済み方式を採用 😀\n## 理由: 出典を保持', '結論: 検証済み方式を採用\n- 理由: 根拠を保持 😀']) {
+  const authoredIndex = async f => {
+    await f.save('# Verified source\nThe selected approach retains provenance.', { title: 'Verified source' });
+    const batch = await f.prepare(); const body = f.payload(batch); body.summaries[0].content = content;
+    const result = await f.api('/v4/organize/commit', body); assert.equal(result.status, 200);
+    return JSON.parse(f.db.prepare('SELECT metadata_json FROM memories WHERE id=?').get(result.body.summaries[0].memoryId).metadata_json).memoryIndex;
+  };
+  scenario('authored index keeps the summary recallable: ' + content.slice(0, 5), async f => { assert.equal((await authoredIndex(f)).recallable, true); });
+  scenario('authored index keeps a description: ' + content.slice(0, 5), async f => { assert.ok((await authoredIndex(f)).description); });
+  scenario('authored index keeps its sections: ' + content.slice(0, 5), async f => { assert.ok((await authoredIndex(f)).sections.length); });
+}
+for (const content of ['###\n---\n***', '   ', '```\n___\n```']) {
+  const emptyDisplay = async f => { await f.save(); const body = f.payload(await f.prepare()); body.summaries[0].content = content; return f.api('/v4/organize/commit', body); };
+  scenario('empty display content answers 400: ' + JSON.stringify(content), async f => { assert.equal((await emptyDisplay(f)).status, 400); });
+  scenario('empty display content hides nothing: ' + JSON.stringify(content), async f => {
+    await emptyDisplay(f);
+    assert.equal(f.db.prepare('SELECT COUNT(*) n FROM memory_organization_hidden').get().n, 0);
+  });
+}
 
 scenario('partial completion and deferred/new progress survive continuing arrivals across queue turns', async f => {
   const partial = await f.save('P'.repeat(32000));
@@ -472,18 +696,24 @@ scenario('AI disabled or failed summary embedding keeps semantic originals visib
   assert.ok(vector.ai.every(input=>input.text));
 });
 
-scenario('concurrent cron, commit replay and manual retry share one live embedding claim', async f => {
+// 埋め込みが止まっている間に、cron・commit の再送・手動の再試行を同時に走らせる。
+async function concurrentClaim(f) {
   await f.save('# ClaimOriginal\nReasons',{title:'ClaimOriginal'});const vector=semanticFixture(f);f.env.AI_ENRICHMENT_MODE='on';
   let release,entered;const blocked=new Promise(resolve=>{release=resolve});f.cleanup(()=>release());const started=new Promise(resolve=>{entered=resolve});
   vector.control.onEmbedding=async()=>{entered();await blocked};
   const body=f.payload(await f.prepare());const result=await f.api('/v4/organize/commit',body);assert.equal(result.status,200);const summary=result.body.summaries[0].memoryId;await waitFor(started);
   const claim=f.db.prepare('SELECT token FROM memory_organization_embedding_attempts WHERE memory_id=?').get(summary).token;
   await waitFor(Promise.all([tick(f),f.api('/v4/organize/commit',body),f.api('/v4/enrich',{id:summary})]));
-  assert.equal(vector.ai.length,1);assert.equal(f.db.prepare('SELECT token FROM memory_organization_embedding_attempts WHERE memory_id=?').get(summary).token,claim);
-  release();await f.drain();assert.equal(f.db.prepare('SELECT embedding_status FROM memories WHERE id=?').get(summary).embedding_status,'done');
-});
+  const aiCalls=vector.ai.length;const tokenAfter=f.db.prepare('SELECT token FROM memory_organization_embedding_attempts WHERE memory_id=?').get(summary).token;
+  release();await f.drain();
+  return {claim,aiCalls,tokenAfter,finalStatus:f.db.prepare('SELECT embedding_status FROM memories WHERE id=?').get(summary).embedding_status};
+}
+scenario('concurrent cron, commit replay and manual retry call the embedding AI once', async f => { assert.equal((await concurrentClaim(f)).aiCalls,1); });
+scenario('concurrent cron, commit replay and manual retry keep the live claim token', async f => { const r=await concurrentClaim(f);assert.equal(r.tokenAfter,r.claim); });
+scenario('concurrent cron, commit replay and manual retry end with the embedding done', async f => { assert.equal((await concurrentClaim(f)).finalStatus,'done'); });
 
-for(const failOld of [false,true])scenario(`expired embedding attempt cannot overwrite its successor (${failOld?'old failure':'old success'})`,async f=>{
+// 期限切れの古い埋め込み試行が止まっている間に、後継の試行が走る。
+async function expiredAttempt(f,failOld) {
   await f.save('# StaleClaim\nReasons',{title:'StaleClaim'});const vector=semanticFixture(f);f.env.AI_ENRICHMENT_MODE='on';
   let release,entered;const blocked=new Promise(resolve=>{release=resolve});f.cleanup(()=>release());const started=new Promise(resolve=>{entered=resolve});let count=0;
   vector.control.onEmbedding=async()=>{if(++count===1){entered();await blocked;if(failOld)throw Error('old attempt failure')}};
@@ -491,12 +721,22 @@ for(const failOld of [false,true])scenario(`expired embedding attempt cannot ove
   const old=f.db.prepare('SELECT token FROM memory_organization_embedding_attempts WHERE memory_id=?').get(summary).token;
   f.db.prepare("UPDATE memory_organization_embedding_attempts SET expires_at='2000-01-01' WHERE memory_id=?").run(summary);
   f.db.prepare("UPDATE memories SET vector_attempted_at='2000-01-01' WHERE id=?").run(summary);
-  await tick(f);const current=f.db.prepare('SELECT token FROM memory_organization_embedding_attempts WHERE memory_id=?').get(summary).token;assert.notEqual(old,current);assert.equal(vector.ai.length,2);
-  release();await f.drain();const row=f.db.prepare('SELECT embedding_status,vector_status,enrichment_error FROM memories WHERE id=?').get(summary);
-  assert.equal(row.embedding_status,'done');assert.equal(row.vector_status,'indexed');assert.equal(row.enrichment_error,null);assert.equal(vector.vectors.get(summary).metadata.organization_attempt,current);
-});
+  await tick(f);const current=f.db.prepare('SELECT token FROM memory_organization_embedding_attempts WHERE memory_id=?').get(summary).token;const aiCalls=vector.ai.length;
+  release();await f.drain();
+  return {old,current,aiCalls,row:f.db.prepare('SELECT embedding_status,vector_status,enrichment_error FROM memories WHERE id=?').get(summary),vectorAttempt:vector.vectors.get(summary).metadata.organization_attempt};
+}
+for(const failOld of [false,true]){
+  const label=failOld?'old failure':'old success';
+  scenario(`expired embedding attempt (${label}): the successor takes a new claim token`,async f=>{const r=await expiredAttempt(f,failOld);assert.notEqual(r.old,r.current);});
+  scenario(`expired embedding attempt (${label}): the AI is called twice`,async f=>{assert.equal((await expiredAttempt(f,failOld)).aiCalls,2);});
+  scenario(`expired embedding attempt (${label}): the old result does not overwrite the stored state`,async f=>{
+    assert.deepEqual((await expiredAttempt(f,failOld)).row,{embedding_status:'done',vector_status:'indexed',enrichment_error:null});
+  });
+  scenario(`expired embedding attempt (${label}): the vector carries the successor claim token`,async f=>{const r=await expiredAttempt(f,failOld);assert.equal(r.vectorAttempt,r.current);});
+}
 
-scenario('a stale upsert repairs the authoritative successor embedding and attempt token',async f=>{
+// 古い試行のベクトル書き込みが止まっている間に、後継が走る。
+async function staleUpsert(f) {
   await f.save('# LateClaimVector\nReasons',{title:'LateClaimVector'});const vector=semanticFixture(f);f.env.AI_ENRICHMENT_MODE='on';
   let release,entered,next;const blocked=new Promise(resolve=>{release=resolve});f.cleanup(()=>release());const started=new Promise(resolve=>{entered=resolve});const successor=new Promise(resolve=>{next=resolve});let writes=0;
   vector.control.onUpsert=async()=>{if(++writes===1){entered();await blocked}else next()};
@@ -504,17 +744,24 @@ scenario('a stale upsert repairs the authoritative successor embedding and attem
   const old=f.db.prepare('SELECT token FROM memory_organization_embedding_attempts WHERE memory_id=?').get(summary).token;
   f.db.prepare("UPDATE memory_organization_embedding_attempts SET expires_at='2000-01-01' WHERE memory_id=?").run(summary);
   assert.equal((await f.api('/v4/enrich',{id:summary})).status,202);await waitFor(successor);await tick(f);
-  const current=f.db.prepare('SELECT token FROM memory_organization_embedding_attempts WHERE memory_id=?').get(summary).token;assert.notEqual(old,current);
-  release();await f.drain();assert.equal(vector.vectors.get(summary).metadata.organization_attempt,current);assert.equal(f.db.prepare('SELECT embedding_status FROM memories WHERE id=?').get(summary).embedding_status,'done');
-});
+  const current=f.db.prepare('SELECT token FROM memory_organization_embedding_attempts WHERE memory_id=?').get(summary).token;
+  release();await f.drain();
+  return {old,current,vectorAttempt:vector.vectors.get(summary).metadata.organization_attempt,status:f.db.prepare('SELECT embedding_status FROM memories WHERE id=?').get(summary).embedding_status};
+}
+scenario('a stale upsert: the successor takes a new attempt token',async f=>{const r=await staleUpsert(f);assert.notEqual(r.old,r.current);});
+scenario('a stale upsert: the stored vector is repaired to the successor token',async f=>{const r=await staleUpsert(f);assert.equal(r.vectorAttempt,r.current);});
+scenario('a stale upsert: the summary embedding ends done',async f=>{assert.equal((await staleUpsert(f)).status,'done');});
 
-scenario('forgetting a summary fences its in-flight embedding result and vector write',async f=>{
+async function forgottenInFlight(f) {
   const original=await f.save('# ForgottenClaim\nReasons',{title:'ForgottenClaim'});const vector=semanticFixture(f);f.env.AI_ENRICHMENT_MODE='on';
   let release,entered;const blocked=new Promise(resolve=>{release=resolve});f.cleanup(()=>release());const started=new Promise(resolve=>{entered=resolve});vector.control.onEmbedding=async()=>{entered();await blocked};
   const result=await f.api('/v4/organize/commit',f.payload(await f.prepare()));assert.equal(result.status,200);const summary=result.body.summaries[0].memoryId;await waitFor(started);
   assert.equal((await f.api('/v4/memories',{containerTag:'memories',documentId:summary},'DELETE')).status,200);release();await f.drain();
-  assert.ok(!vector.vectors.has(summary));assert.equal(f.db.prepare('SELECT is_forgotten FROM memories WHERE id=?').get(summary).is_forgotten,1);assert.equal((await f.api(`/v3/documents/${original}`,undefined,'GET')).status,200);
-});
+  return {original,summary,vector};
+}
+scenario('forgetting a summary fences its in-flight vector write',async f=>{const r=await forgottenInFlight(f);assert.equal(r.vector.vectors.has(r.summary),false);});
+scenario('forgetting a summary keeps it forgotten after its in-flight embedding finishes',async f=>{const r=await forgottenInFlight(f);assert.equal(f.db.prepare('SELECT is_forgotten FROM memories WHERE id=?').get(r.summary).is_forgotten,1);});
+scenario('forgetting a summary leaves the original readable',async f=>{const r=await forgottenInFlight(f);assert.equal((await f.api(`/v3/documents/${r.original}`,undefined,'GET')).status,200);});
 
 scenario('late current-revision source upsert after coverage is removed again', async f => {
   const original=await f.save('# LateOriginal\nEvidence and reasons',{title:'LateOriginal',topics:['Evidence']});const vector=semanticFixture(f);vector.seedEmbedding(original);
@@ -537,43 +784,93 @@ scenario('deletion racing with reappearance repairs the current vector even with
   assert.equal(f.db.prepare('SELECT COUNT(*) n FROM memory_organization_hidden').get().n,0);assert.ok(vector.vectors.has(original));
 });
 
-scenario('explicit exclusion, legacy manual-only and automatic summaries preserve retrieval eligibility', async f => {
+// 明示除外・旧手動のみ・自動の3種類の元記録を、種類ごとの要約として公開する。
+async function classedSummaries(f) {
   await f.save('ClassNeedle explicit excluded',{memoryIndex:{version:1,title:'ClassNeedle',description:'ClassNeedle excluded',recallable:false}});
   await f.save('ClassNeedle legacy text');
   await f.save('# ClassNeedle automatic\nEvidence and reasons',{title:'ClassNeedle automatic'});
   const vector=semanticFixture(f);f.env.AI_ENRICHMENT_MODE='on';const batch=await f.prepare();
-  assert.deepEqual(new Set(batch.sources.map(source=>source.recallClass)),new Set(['excluded','manual','automatic']));
   const body=f.payload(batch);body.summaries.forEach(summary=>{summary.content='# ClassNeedle conclusion\n## Evidence and reasons 😀'});
   const mixed={...body,summaries:[{...body.summaries[0],sources:batch.sources.map(source=>source.id)}],coverage:body.coverage.map(source=>({...source,summaries:[body.summaries[0].ref]}))};
-  assert.equal((await f.api('/v4/organize/commit',mixed)).status,409);
+  const mixedStatus=(await f.api('/v4/organize/commit',mixed)).status;
   const result=await f.api('/v4/organize/commit',body);assert.equal(result.status,200);await f.drain();
   const byClass=new Map(result.body.summaries.map(summary=>{const sourceId=body.summaries.find(item=>item.ref===summary.ref).sources[0];return [batch.sources.find(source=>source.id===sourceId).recallClass,summary.memoryId]}));
-  const excluded=f.db.prepare('SELECT embedding_status,fact_status,metadata_json FROM memories WHERE id=?').get(byClass.get('excluded'));
-  assert.equal(excluded.embedding_status,'disabled');assert.equal(excluded.fact_status,'disabled');assert.equal(JSON.parse(excluded.metadata_json).memoryIndex.recallable,false);
+  return {vector,batch,mixedStatus,byClass};
+}
+const classSearch = async (f, byClass, indexOnly) => (await f.api('/v4/search',{q:'ClassNeedle',allContainers:true,...(indexOnly?{indexOnly:true}:{})})).body.results.map(item=>item.id);
+scenario('class summaries: the three originals are classified excluded, manual and automatic', async f => {
+  const {batch}=await classedSummaries(f);
+  assert.deepEqual(new Set(batch.sources.map(source=>source.recallClass)),new Set(['excluded','manual','automatic']));
+});
+scenario('class summaries: one summary mixing the classes is rejected with 409', async f => {
+  assert.equal((await classedSummaries(f)).mixedStatus,409);
+});
+scenario('class summaries: the excluded summary disables embedding and facts', async f => {
+  const {byClass}=await classedSummaries(f);
+  const row=f.db.prepare('SELECT embedding_status,fact_status FROM memories WHERE id=?').get(byClass.get('excluded'));
+  assert.deepEqual(row,{embedding_status:'disabled',fact_status:'disabled'});
+});
+scenario('class summaries: the excluded summary stays recallable false', async f => {
+  const {byClass}=await classedSummaries(f);
+  assert.equal(JSON.parse(f.db.prepare('SELECT metadata_json FROM memories WHERE id=?').get(byClass.get('excluded')).metadata_json).memoryIndex.recallable,false);
+});
+scenario('class summaries: the manual summary is marked manual-only and recallable', async f => {
+  const {byClass}=await classedSummaries(f);
   const manual=JSON.parse(f.db.prepare('SELECT metadata_json FROM memories WHERE id=?').get(byClass.get('manual')).metadata_json);
-  assert.equal(manual.sm_organization_manual_only,true);assert.equal(manual.memoryIndex.recallable,true);
-  const automatic=await f.api('/v4/search',{q:'ClassNeedle',allContainers:true,indexOnly:true});
-  assert.ok(automatic.body.results.some(item=>item.id===byClass.get('automatic')));assert.ok(!automatic.body.results.some(item=>item.id===byClass.get('manual')||item.id===byClass.get('excluded')));
-  const manualSearch=await f.api('/v4/search',{q:'ClassNeedle',allContainers:true});
-  for(const id of byClass.values())assert.ok(manualSearch.body.results.some(item=>item.id===id));
+  assert.deepEqual({manualOnly:manual.sm_organization_manual_only,recallable:manual.memoryIndex.recallable},{manualOnly:true,recallable:true});
+});
+scenario('class summaries: index-only search returns the automatic summary', async f => {
+  const {byClass}=await classedSummaries(f);
+  assert.ok((await classSearch(f,byClass,true)).includes(byClass.get('automatic')));
+});
+scenario('class summaries: index-only search omits the manual and excluded summaries', async f => {
+  const {byClass}=await classedSummaries(f);
+  const ids=await classSearch(f,byClass,true);
+  assert.deepEqual([ids.includes(byClass.get('manual')),ids.includes(byClass.get('excluded'))],[false,false]);
+});
+scenario('class summaries: a manual search returns all three summaries', async f => {
+  const {byClass}=await classedSummaries(f);
+  const ids=await classSearch(f,byClass,false);
+  assert.deepEqual([...byClass.values()].map(id=>ids.includes(id)),[true,true,true]);
+});
+scenario('class summaries: the MCP search returns the manual and automatic summaries but not the excluded one', async f => {
+  const {byClass}=await classedSummaries(f);
   const rpc=await worker.fetch(new Request('https://local.example/mcp',{method:'POST',headers:{Authorization:'Bearer local-fixture','Content-Type':'application/json',Accept:'application/json, text/event-stream'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'search_memory',arguments:{query:'ClassNeedle'}}})}),f.env,f.ctx);
-  const remote=(await rpc.json()).result.structuredContent;
-  assert.ok(remote.results.some(item=>item.id===byClass.get('manual')));assert.ok(remote.results.some(item=>item.id===byClass.get('automatic')));assert.ok(!remote.results.some(item=>item.id===byClass.get('excluded')));
+  const remote=(await rpc.json()).result.structuredContent.results.map(item=>item.id);
+  assert.deepEqual(['manual','automatic','excluded'].map(name=>remote.includes(byClass.get(name))),[true,true,false]);
+});
+scenario('class summaries: every embedding call carries text only', async f => {
+  const {vector}=await classedSummaries(f);
   assert.ok(vector.ai.every(input=>input.text));
 });
 
-scenario('registered summary getDocument races return conflict, forged metadata remains ordinary', async f => {
+// 登録済み要約を getDocument が読む途中で、別の要求が要約を差し替える。
+async function replacedDuringGetDocument(f) {
   const source=await f.save();const first=await f.api('/v4/organize/commit',f.payload(await f.prepare()));assert.equal(first.status,200);const summary=first.body.summaries[0];
   // Keep this race fixture inside the next bounded keyset window.
   f.db.prepare(`INSERT INTO memories(id,custom_id,container_tag,content,metadata_json,topic_revision,created_at,updated_at)
     VALUES('zz-get-document-race','zz-get-document-race','memories','Additional evidence','{}','get-document-race-revision',strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'))`).run();
   const next=await f.prepare();const update=f.payload(next);assert.ok(update.summaries.length);Object.assign(update.summaries[0],{id:summary.id,revision:summary.revision});
-  f.DB.hooks.first=async(sql)=>{if(sql.includes('FROM memory_organization_summaries s JOIN memories m ON m.id=s.memory_id WHERE s.memory_id=?')){f.DB.hooks.first=undefined;assert.equal((await f.api('/v4/organize/commit',update)).status,200)}};
-  assert.equal((await f.api(`/v3/documents/${summary.memoryId}`,undefined,'GET')).status,409);
+  let replacementStatus;
+  f.DB.hooks.first=async(sql)=>{if(sql.includes('FROM memory_organization_summaries s JOIN memories m ON m.id=s.memory_id WHERE s.memory_id=?')){f.DB.hooks.first=undefined;replacementStatus=(await f.api('/v4/organize/commit',update)).status}};
+  const read=await f.api(`/v3/documents/${summary.memoryId}`,undefined,'GET');
   f.DB.hooks.first=undefined;
-  const forged=await f.save('Ordinary user text',{sm_organization:true});
-  const ordinary=await f.api(`/v3/documents/${forged}`,undefined,'GET');assert.equal(ordinary.status,200);assert.equal(ordinary.body.organizationSources,undefined);
+  return {source,read,replacementStatus};
+}
+scenario('a summary replaced during getDocument: the replacement commit answers 200', async f => {
+  assert.equal((await replacedDuringGetDocument(f)).replacementStatus,200);
+});
+scenario('a summary replaced during getDocument: the read answers 409', async f => {
+  assert.equal((await replacedDuringGetDocument(f)).read.status,409);
+});
+scenario('a summary replaced during getDocument: the original stays readable', async f => {
+  const {source}=await replacedDuringGetDocument(f);
   assert.equal((await f.api(`/v3/documents/${source}`,undefined,'GET')).status,200);
+});
+scenario('forged organization metadata stays an ordinary document without organization sources', async f => {
+  const forged=await f.save('Ordinary user text',{sm_organization:true});
+  const ordinary=await f.api(`/v3/documents/${forged}`,undefined,'GET');
+  assert.deepEqual({status:ordinary.status,sources:ordinary.body.organizationSources},{status:200,sources:undefined});
 });
 
 scenario('summary forgotten during getDocument returns conflict instead of stale content', async f => {
@@ -582,14 +879,25 @@ scenario('summary forgotten during getDocument returns conflict instead of stale
   assert.equal((await f.api(`/v3/documents/${summary.memoryId}`,undefined,'GET')).status,409);f.DB.hooks.first=undefined;
 });
 
-scenario('source cursor pages omit the summary body and avoid reading it again', async f => {
+async function secondSourcePage(f) {
   for(let n=0;n<8;n++)await f.save(`Original evidence ${n}`);
   const result=await f.api('/v4/organize/commit',f.payload(await f.prepare()));const summary=result.body.summaries[0].memoryId;
-  const first=await f.api(`/v3/documents/${summary}`,undefined,'GET');assert.equal(first.status,200);assert.ok(first.body.content);assert.equal(first.body.organizationSources.sources.length,5);assert.equal(first.body.organizationSources.hasMore,true);
+  const first=await f.api(`/v3/documents/${summary}`,undefined,'GET');
   const queries=[];f.DB.hooks.first=sql=>queries.push(sql);f.DB.hooks.all=sql=>queries.push(sql);
   const more=await f.api(`/v3/documents/${summary}?sourceCursor=${encodeURIComponent(first.body.organizationSources.nextCursor)}`,undefined,'GET');
   f.DB.hooks.first=undefined;f.DB.hooks.all=undefined;
-  assert.equal(more.status,200);assert.deepEqual(Object.keys(more.body),['organizationSources']);assert.equal(more.body.organizationSources.sources.length,3);assert.equal(more.body.organizationSources.hasMore,false);
+  return {first,more,queries};
+}
+scenario('source cursor pages: the first read returns the content and five sources with more to come', async f => {
+  const {first}=await secondSourcePage(f);
+  assert.deepEqual({status:first.status,content:Boolean(first.body.content),sources:first.body.organizationSources.sources.length,hasMore:first.body.organizationSources.hasMore},{status:200,content:true,sources:5,hasMore:true});
+});
+scenario('source cursor pages: the cursor page returns only the remaining three sources', async f => {
+  const {more}=await secondSourcePage(f);
+  assert.deepEqual({status:more.status,keys:Object.keys(more.body),sources:more.body.organizationSources.sources.length,hasMore:more.body.organizationSources.hasMore},{status:200,keys:['organizationSources'],sources:3,hasMore:false});
+});
+scenario('source cursor pages: the cursor page reads no content column', async f => {
+  const {queries}=await secondSourcePage(f);
   assert.ok(queries.every(sql=>!(/\bcontent\b/u.test(sql))));
 });
 

@@ -1823,8 +1823,6 @@ fn organization_source_page(page: &Value, id: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
     // REMNIFOLD_KEEP_TEST_STATE=1 のときは調査用に残す。
@@ -1838,72 +1836,7 @@ mod tests {
     fn fixture(
         responses: Vec<Value>,
     ) -> (Config, std::thread::JoinHandle<()>, Arc<Mutex<Vec<Value>>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let base_url = format!("http://{}", listener.local_addr().unwrap());
-        let requests = Arc::new(Mutex::new(vec![]));
-        let received = requests.clone();
-        let handle = std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-            for response in responses {
-                let mut stream = loop {
-                    match listener.accept() {
-                        Ok((stream, _)) => break stream,
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            assert!(
-                                std::time::Instant::now() < deadline,
-                                "fixture request deadline"
-                            );
-                            std::thread::sleep(std::time::Duration::from_millis(10));
-                        }
-                        Err(e) => panic!("{e}"),
-                    }
-                };
-                stream.set_nonblocking(false).unwrap();
-                stream
-                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                    .unwrap();
-                let mut bytes = vec![];
-                let mut buffer = [0; 4096];
-                loop {
-                    let n = stream.read(&mut buffer).unwrap();
-                    assert!(n > 0);
-                    bytes.extend_from_slice(&buffer[..n]);
-                    if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let headers = String::from_utf8_lossy(&bytes[..end]);
-                        let length = headers
-                            .lines()
-                            .find_map(|l| {
-                                l.split_once(':')
-                                    .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-                                    .and_then(|(_, v)| v.trim().parse::<usize>().ok())
-                            })
-                            .unwrap_or(0);
-                        if bytes.len() >= end + 4 + length {
-                            assert!(
-                                headers
-                                    .to_lowercase()
-                                    .contains("authorization: bearer fixture-key")
-                            );
-                            let body =
-                                serde_json::from_slice::<Value>(&bytes[end + 4..end + 4 + length])
-                                    .unwrap_or(Value::Null);
-                            received.lock().unwrap().push(json!({"path":headers.lines().next().unwrap().split_whitespace().nth(1).unwrap(),"body":body}));
-                            break;
-                        }
-                    }
-                }
-                // 応答の "__status" は HTTP ステータスの指定で、本文には含めない（既定は 200）。
-                let mut response = response;
-                let status = response
-                    .as_object_mut()
-                    .and_then(|o| o.remove("__status"))
-                    .and_then(|s| s.as_u64())
-                    .unwrap_or(200);
-                let body = response.to_string();
-                write!(stream,"HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
-            }
-        });
+        let (base_url, handle, requests) = crate::test_http::serve(responses, "fixture-key");
         (
             Config {
                 base_url,
@@ -1923,464 +1856,805 @@ mod tests {
         json!({"id":id,"containerTag":"memories","metadata":{"memoryIndex":build_memory_index(title,title,"","2026-10-01T00:00:00.000Z","conversation")}})
     }
 
+    const GENERIC_REPAIR_QUERY: &str = r#""C:\Users\IMT\dev\remnifold" メモリー機能側で修正で最適化が出来そうな部分が発見できていたら修正してください"#;
+
     #[test]
-    fn project_path_recall_excludes_generic_repair_request() {
-        let query = r#""C:\Users\IMT\dev\remnifold" メモリー機能側で修正で最適化が出来そうな部分が発見できていたら修正してください"#;
-        let terms = recall_topic_terms(query);
+    fn a_project_path_topic_matches_a_title_naming_the_project() {
+        let terms = recall_topic_terms(GENERIC_REPAIR_QUERY);
         assert!(
             matching_topic_terms("Remnifold 索引の読込", &terms).contains(&"remnifold".to_owned())
         );
-        assert!(
-            matching_topic_terms("請求書 修正してください", &terms).is_empty(),
-            "terms: {terms:?}"
+    }
+
+    #[test]
+    fn a_project_path_topic_does_not_match_a_title_sharing_only_the_repair_request() {
+        let terms = recall_topic_terms(GENERIC_REPAIR_QUERY);
+        assert_eq!(
+            matching_topic_terms("請求書 修正してください", &terms),
+            Vec::<String>::new()
         );
-        assert!(recall_topic_terms("修正してください").is_empty());
-        let adjacent = recall_topic_terms("Kirihaを修正してください Rust_api-v2 拡張機能");
-        assert_eq!(adjacent, vec!["rust_api-v2", "kiriha", "拡張"]);
-        assert_eq!(query_terms("改善 修正", false), vec!["改善", "修正"]);
+    }
+
+    #[test]
+    fn a_bare_repair_request_has_no_topic_terms() {
+        assert_eq!(recall_topic_terms("修正してください"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn latin_words_next_to_japanese_text_are_separate_topic_terms() {
+        assert_eq!(
+            recall_topic_terms("Kirihaを修正してください Rust_api-v2 拡張機能"),
+            vec!["rust_api-v2", "kiriha", "拡張"]
+        );
+    }
+
+    #[test]
+    fn a_repair_word_inside_a_latin_word_stays_a_topic_term() {
         assert_eq!(recall_topic_terms("fixkit"), vec!["fixkit"]);
     }
+
     #[test]
-    fn japanese_topics_and_technical_boundaries() {
+    fn repair_words_are_kept_by_manual_query_terms() {
+        assert_eq!(query_terms("改善 修正", false), vec!["改善", "修正"]);
+    }
+
+    #[test]
+    fn particles_and_demonstratives_are_not_manual_query_terms() {
         assert_eq!(
             query_terms("この その あの どの ここ そこ this that", false),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn a_japanese_suffix_after_a_latin_word_is_split_from_it() {
         assert_eq!(
             query_terms("Chrome拡張機能を実装して", false),
             vec!["chrome", "拡張機能"]
         );
+    }
+
+    #[test]
+    fn an_automatic_query_keeps_only_the_identifier() {
         assert_eq!(
             query_terms("fix Rust_api-v2 please", true),
             vec!["rust_api-v2"]
         );
-        assert!(recall_topic_terms("まだ同じエラーが発生").is_empty());
+    }
+
+    #[test]
+    fn a_complaint_about_a_repeated_error_has_no_topic_terms() {
+        assert_eq!(
+            recall_topic_terms("まだ同じエラーが発生"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn the_single_word_timeout_is_a_topic_term() {
         assert_eq!(recall_topic_terms("timeout"), vec!["timeout"]);
-        let terms = vec!["net".into(), "net8".into(), "rust".into()];
-        assert_eq!(
-            matching_topic_terms(".NET8 RUST_analyzer rustacean", &terms),
-            terms
-        );
-        let compatibility = vec!["ＲＵＳＴ_api-v2".into(), "net٣".into(), "net8".into()];
-        assert_eq!(
-            matching_topic_terms("Rust-api_v2 net٣2 net8x", &compatibility),
-            compatibility[..2]
-        );
-        assert!(matching_topic_terms("xnet٣x", &["net٣".into()]).is_empty());
-        let terms = vec!["ﬃ".into(), "ﬃ".into(), "rust".into()];
-        assert_eq!(matching_topic_terms("ffi rust", &terms), terms);
-        let (prepared, total) = prepare_terms(&terms);
-        let mut candidate = Candidate {
-            row: json!({}),
-            index: json!({"title":"ffi","searchExcerpt":"rust"}),
-            rank: 0,
-            relevance: 0.,
-            index_relevance: 0.,
-            matches: vec![],
-            project_only: false,
-        };
-        score(&mut candidate, &prepared, total, false);
-        assert_eq!(candidate.matches, terms);
-        assert_eq!(candidate.index_relevance, 2. / 6.);
-        assert_eq!(candidate.relevance, 1.);
-        candidate.index = json!({"provenance":{"project":"rust"}});
-        let terms = vec!["rust".into()];
-        let (prepared, total) = prepare_terms(&terms);
-        score(&mut candidate, &prepared, total, false);
-        assert!(candidate.project_only);
-        assert_eq!(candidate.index_relevance, 1.);
-        score(&mut candidate, &prepared, total, true);
-        assert!(!candidate.project_only);
-        assert_eq!(candidate.relevance, 0.);
-        candidate.index = json!({"provenance":{"project":"base"},"searchExcerpt":"excerpt"});
-        let terms = vec!["base excerpt".into()];
-        let (prepared, total) = prepare_terms(&terms);
-        score(&mut candidate, &prepared, total, false);
-        assert_eq!(candidate.index_relevance, 0.);
-        assert_eq!(candidate.relevance, 1.);
-        assert_eq!(candidate.matches, terms);
-        let terms = vec![String::new()];
-        let (prepared, total) = prepare_terms(&terms);
-        score(&mut candidate, &prepared, total, false);
-        assert!(candidate.relevance.is_nan() && candidate.index_relevance.is_nan());
-        assert_eq!(candidate.matches, terms);
-        let (prepared, total) = prepare_terms(&[]);
-        score(&mut candidate, &prepared, total, false);
-        assert_eq!(candidate.relevance, 0.);
-        assert!(candidate.matches.is_empty() && !candidate.project_only);
+    }
+
+    mod matching_topic_terms {
+        use super::*;
+
+        fn terms(t: &[&str]) -> Vec<String> {
+            t.iter().map(|s| s.to_string()).collect()
+        }
+
+        #[test]
+        fn dotnet_and_identifier_boundaries() {
+            let terms = terms(&["net", "net8", "rust"]);
+            assert_eq!(
+                matching_topic_terms(".NET8 RUST_analyzer rustacean", &terms),
+                terms
+            );
+        }
+
+        #[test]
+        fn compatibility_forms_match_their_normalised_text() {
+            let terms = terms(&["ＲＵＳＴ_api-v2", "net٣", "net8"]);
+            assert_eq!(
+                matching_topic_terms("Rust-api_v2 net٣2 net8x", &terms),
+                terms[..2]
+            );
+        }
+
+        #[test]
+        fn a_term_inside_a_longer_word_does_not_match() {
+            assert_eq!(
+                matching_topic_terms("xnet٣x", &terms(&["net٣"])),
+                Vec::<String>::new()
+            );
+        }
+
+        #[test]
+        fn a_ligature_term_matches_its_expansion_and_duplicates_are_kept() {
+            let terms = terms(&["ﬃ", "ﬃ", "rust"]);
+            assert_eq!(matching_topic_terms("ffi rust", &terms), terms);
+        }
+    }
+
+    mod score {
+        use super::*;
+
+        fn candidate(index: Value) -> Candidate {
+            Candidate {
+                row: json!({}),
+                index,
+                rank: 0,
+                relevance: 0.,
+                index_relevance: 0.,
+                matches: vec![],
+                project_only: false,
+            }
+        }
+
+        fn scored(index: Value, terms: &[&str], automatic: bool) -> Candidate {
+            let terms: Vec<String> = terms.iter().map(|s| s.to_string()).collect();
+            let (prepared, total) = prepare_terms(&terms);
+            let mut candidate = candidate(index);
+            score(&mut candidate, &prepared, total, automatic);
+            candidate
+        }
+
+        #[test]
+        fn terms_found_in_the_title_and_the_excerpt() {
+            let c = scored(
+                json!({"title":"ffi","searchExcerpt":"rust"}),
+                &["ﬃ", "ﬃ", "rust"],
+                false,
+            );
+            assert_eq!(c.matches, vec!["ﬃ", "ﬃ", "rust"]);
+        }
+
+        #[test]
+        fn the_index_relevance_counts_only_title_and_description_terms() {
+            let c = scored(
+                json!({"title":"ffi","searchExcerpt":"rust"}),
+                &["ﬃ", "ﬃ", "rust"],
+                false,
+            );
+            assert_eq!(c.index_relevance, 2. / 6.);
+        }
+
+        #[test]
+        fn the_relevance_counts_the_excerpt_too() {
+            let c = scored(
+                json!({"title":"ffi","searchExcerpt":"rust"}),
+                &["ﬃ", "ﬃ", "rust"],
+                false,
+            );
+            assert_eq!(c.relevance, 1.);
+        }
+
+        #[test]
+        fn a_manual_query_matching_only_the_project_is_project_only() {
+            let c = scored(json!({"provenance":{"project":"rust"}}), &["rust"], false);
+            assert!(c.project_only);
+        }
+
+        #[test]
+        fn a_project_match_counts_in_the_index_relevance() {
+            let c = scored(json!({"provenance":{"project":"rust"}}), &["rust"], false);
+            assert_eq!(c.index_relevance, 1.);
+        }
+
+        #[test]
+        fn an_automatic_query_ignores_the_project() {
+            let c = scored(json!({"provenance":{"project":"rust"}}), &["rust"], true);
+            assert!(!c.project_only);
+        }
+
+        #[test]
+        fn an_automatic_query_has_no_relevance_from_the_project() {
+            let c = scored(json!({"provenance":{"project":"rust"}}), &["rust"], true);
+            assert_eq!(c.relevance, 0.);
+        }
+
+        #[test]
+        fn a_term_spanning_the_project_and_the_excerpt() {
+            let index = json!({"provenance":{"project":"base"},"searchExcerpt":"excerpt"});
+            let c = scored(index, &["base excerpt"], false);
+            assert_eq!(c.matches, vec!["base excerpt"]);
+        }
+
+        #[test]
+        fn a_term_spanning_the_project_and_the_excerpt_scores_outside_the_index() {
+            let index = json!({"provenance":{"project":"base"},"searchExcerpt":"excerpt"});
+            let c = scored(index, &["base excerpt"], false);
+            assert_eq!((c.index_relevance, c.relevance), (0., 1.));
+        }
+
+        #[test]
+        fn an_empty_term_has_an_undefined_score() {
+            let c = scored(json!({"title":"x"}), &[""], false);
+            assert!(c.relevance.is_nan() && c.index_relevance.is_nan());
+        }
+
+        #[test]
+        fn rescoring_the_same_candidate_resets_the_project_flag_and_matches() {
+            let index = json!({"provenance":{"project":"rust"}});
+            let mut c = scored(index, &["rust"], false);
+            let (prepared, total) = prepare_terms(&[]);
+            score(&mut c, &prepared, total, true);
+            assert_eq!((c.project_only, c.matches), (false, Vec::<String>::new()));
+        }
+
+        #[test]
+        fn no_terms_score_zero_and_match_nothing() {
+            let c = scored(json!({"title":"x"}), &[], false);
+            assert_eq!(
+                (c.relevance, c.matches, c.project_only),
+                (0., Vec::<String>::new(), false)
+            );
+        }
+    }
+
+    #[test]
+    fn a_path_in_quotes_is_reduced_to_its_project_name() {
         assert_eq!(
             automatic_search_text(r#"修正 "D:\Dev\Remnifold\native\src\main.rs""#),
             "修正 Remnifold"
         );
+    }
+
+    #[test]
+    fn a_windows_path_after_japanese_text_is_reduced_to_its_project_name() {
         assert_eq!(
             automatic_search_text(r"参照C:\Users\Alice\Dev\Repo\src"),
             "参照Repo"
         );
+    }
+
+    #[test]
+    fn a_unix_path_after_japanese_text_is_reduced_to_its_project_name() {
         assert_eq!(
             automatic_search_text("参照/home/alice/Dev/Repo/src"),
             "参照Repo"
         );
     }
-    #[test]
-    fn japanese_adjacent_paths_are_projected_before_authenticated_search() {
-        let empty = json!({"searchScope":"all-containers","searchedContainers":[],"spaceDiscoveryComplete":true,"results":[]});
-        let (config, handle, requests) = fixture(vec![empty.clone(), empty]);
-        for query in [
-            r"参照C:\Users\Alice\Dev\Repo\src",
-            "参照/home/alice/Dev/Repo/src",
-        ] {
+
+    mod japanese_adjacent_paths {
+        use super::*;
+
+        fn searched(query: &str) -> (Value, Vec<Value>) {
+            let empty = json!({"searchScope":"all-containers","searchedContainers":[],"spaceDiscoveryComplete":true,"results":[]});
+            let (config, handle, requests) = fixture(vec![empty]);
             let result = search_index(&config, &json!({"query":query,"automatic":true})).unwrap();
+            handle.join().unwrap();
+            let sent = requests.lock().unwrap().clone();
+            (result, sent)
+        }
+
+        #[test]
+        fn a_windows_path_is_projected_in_the_result_query() {
+            let (result, _) = searched(r"参照C:\Users\Alice\Dev\Repo\src");
             assert_eq!(result["query"], "参照Repo");
         }
-        handle.join().unwrap();
-        for request in requests.lock().unwrap().iter() {
-            assert_eq!(request["body"]["q"], "参照Repo");
-            assert!(!request.to_string().to_lowercase().contains("alice"));
+
+        #[test]
+        fn a_windows_path_is_projected_before_the_request() {
+            let (_, sent) = searched(r"参照C:\Users\Alice\Dev\Repo\src");
+            assert_eq!(sent[0]["body"]["q"], "参照Repo");
+        }
+
+        #[test]
+        fn a_windows_path_never_reaches_the_server() {
+            let (_, sent) = searched(r"参照C:\Users\Alice\Dev\Repo\src");
+            assert!(!sent[0].to_string().to_lowercase().contains("alice"));
+        }
+
+        #[test]
+        fn a_unix_path_is_projected_in_the_result_query() {
+            let (result, _) = searched("参照/home/alice/Dev/Repo/src");
+            assert_eq!(result["query"], "参照Repo");
+        }
+
+        #[test]
+        fn a_unix_path_is_projected_before_the_request() {
+            let (_, sent) = searched("参照/home/alice/Dev/Repo/src");
+            assert_eq!(sent[0]["body"]["q"], "参照Repo");
+        }
+
+        #[test]
+        fn a_unix_path_never_reaches_the_server() {
+            let (_, sent) = searched("参照/home/alice/Dev/Repo/src");
+            assert!(!sent[0].to_string().to_lowercase().contains("alice"));
         }
     }
-    #[test]
-    fn legacy_projection_and_provenance() {
-        let doc = json!({"id":"legacy","containerTags":["legacy-space"],"content":"# Old memory\nupdated_at: 2025-04-01T00:00:00Z\n### User request\nKiriha の選択を直す\n### Final assistant response\n## 検証\n修正済み", "metadata":{"sm_project_id":"repo_kiriha__1234567890abcdef","project":"Kiriha","filepath":"src/main.rs"},"topics":[" UI ","UI",""]});
-        let index = document_index(&doc, "", &[]);
-        assert_eq!(index["title"], "Old memory");
-        assert_eq!(index["description"], "Kiriha の選択を直す");
-        assert_eq!(index["sourceUpdatedAt"], "2025-04-01T00:00:00Z");
-        assert_eq!(index["topics"], json!(["UI"]));
-        assert_eq!(index["provenance"]["project"], "Kiriha");
-        assert_eq!(index["recallable"], true);
-        assert!(public_index(&index).get("provenance").is_none());
-        let expected = |title: &str, description: &str, sections: &[&str], recallable| {
-            json!({"version":1,"title":title,"description":description,"sections":sections,
-                "recallable":recallable,"sourceKind":"conversation","sourceUpdatedAt":"2026-10-01T00:00:00Z"})
-        };
-        let below = format!("{}x", "😀".repeat(79));
-        let boundary = "😀".repeat(80);
-        let invocation = "<skill><name>gogo</name><path>x</path>definition</skill>\n/gogo";
-        let long_response = format!(
-            "## 検証\n```rust\nignored answer\n```\nSession: metadata\n[task](codex://thread/old)\nありがとう。\n了解です。\n- [保持した根拠](https://example.test)\n## 理由\n{}",
-            "後続の詳しい説明。\n".repeat(100)
-        );
-        for (title, request, response, output) in [
-            (
-                "Kiriha",
-                "選択を直す",
-                long_response.clone(),
-                expected("Kiriha", "選択を直す", &["検証", "理由"], true),
-            ),
-            (
-                "Kiriha",
-                "はい",
-                "完了です。".to_owned(),
-                expected("Kiriha", "はい", &[], false),
-            ),
-            (
-                "Kiriha",
-                "はい",
-                "## 検証\n修正済み".to_owned(),
-                expected("Kiriha", "Kirihaの継続結果・詳細", &["検証"], true),
-            ),
-            (
-                "Kiriha",
-                "はい",
-                below,
-                expected("Kiriha", "はい", &[], false),
-            ),
-            (
-                "Kiriha",
-                "はい",
-                boundary.clone(),
-                expected("Kiriha", "Kirihaの継続結果・詳細", &[], true),
-            ),
-            (
-                "Kiriha",
-                invocation,
-                boundary.clone(),
-                expected("Kiriha", &boundary, &[], true),
-            ),
-            (
-                "Kiriha",
-                invocation,
-                "完了です。".to_owned(),
-                expected("Kiriha", "完了です。", &[], false),
-            ),
-            (
-                "Kiriha",
-                "/gogo",
-                "完了です。".to_owned(),
-                expected("Kiriha", "/gogo", &[], true),
-            ),
-            (
-                "Kiriha",
-                "ありがとう。",
-                "完了です。".to_owned(),
-                expected("Kiriha", "完了です。", &[], false),
-            ),
-            (
-                "Kiriha",
-                "",
-                long_response,
-                expected("Kiriha", "保持した根拠", &["検証", "理由"], false),
-            ),
-            (
-                "Codex task",
-                "",
-                String::new(),
-                expected("保存された記録", "", &[], false),
-            ),
-            (
-                "",
-                "手動記録を保存",
-                "未使用の回答\n".repeat(100),
-                expected("手動記録を保存", "手動記録を保存", &[], true),
-            ),
-        ] {
-            assert_eq!(
-                build_memory_index(
-                    title,
-                    request,
-                    &response,
-                    "2026-10-01T00:00:00Z",
-                    "conversation"
-                ),
-                output,
-                "request={request:?}"
-            );
+    mod legacy_document_projection {
+        use super::*;
+
+        fn legacy() -> Value {
+            let doc = json!({"id":"legacy","containerTags":["legacy-space"],"content":"# Old memory\nupdated_at: 2025-04-01T00:00:00Z\n### User request\nKiriha の選択を直す\n### Final assistant response\n## 検証\n修正済み", "metadata":{"sm_project_id":"repo_kiriha__1234567890abcdef","project":"Kiriha","filepath":"src/main.rs"},"topics":[" UI ","UI",""]});
+            document_index(&doc, "", &[])
+        }
+
+        #[test]
+        fn the_title_comes_from_the_heading() {
+            assert_eq!(legacy()["title"], "Old memory");
+        }
+
+        #[test]
+        fn the_description_comes_from_the_user_request() {
+            assert_eq!(legacy()["description"], "Kiriha の選択を直す");
+        }
+
+        #[test]
+        fn the_source_date_comes_from_the_updated_at_line() {
+            assert_eq!(legacy()["sourceUpdatedAt"], "2025-04-01T00:00:00Z");
+        }
+
+        #[test]
+        fn topics_are_trimmed_and_deduplicated() {
+            assert_eq!(legacy()["topics"], json!(["UI"]));
+        }
+
+        #[test]
+        fn the_project_is_kept_as_provenance() {
+            assert_eq!(legacy()["provenance"]["project"], "Kiriha");
+        }
+
+        #[test]
+        fn the_record_is_recallable() {
+            assert_eq!(legacy()["recallable"], true);
+        }
+
+        #[test]
+        fn the_public_projection_drops_the_provenance() {
+            assert_eq!(public_index(&legacy()).get("provenance"), None);
         }
     }
-    #[test]
-    fn authored_organization_recall_survives_index_reconstruction() {
-        for (version, kind, stored, expected) in [
-            (1, "organization", true, true),
-            (2, "organization", true, false),
-            (1, "conversation", true, false),
-            (1, "organization", false, false),
-        ] {
+
+    mod authored_organization_recall {
+        use super::*;
+
+        fn reconstructed(version: u64, kind: &str, stored: bool) -> Value {
             let document = json!({"id":"summary","content":"はい","metadata":{"memoryIndex":{
                 "version":version,"title":"OrganizationNative final conclusion","description":"はい",
                 "sections":["はい"],"sourceKind":kind,"recallable":stored}}});
-            let index = document_index(&document, "memories", &[]);
+            document_index(&document, "memories", &[])
+        }
+
+        #[test]
+        fn a_stored_organization_record_stays_recallable() {
+            assert_eq!(reconstructed(1, "organization", true)["recallable"], true);
+        }
+
+        #[test]
+        fn a_stored_organization_record_keeps_its_description() {
+            assert_eq!(reconstructed(1, "organization", true)["description"], "はい");
+        }
+
+        #[test]
+        fn a_stored_organization_record_keeps_its_sections() {
             assert_eq!(
-                index["recallable"], expected,
-                "version={version}, kind={kind}, stored={stored}"
+                reconstructed(1, "organization", true)["sections"],
+                json!(["はい"])
             );
-            if version == 1 {
-                assert_eq!(index["description"], "はい");
-                assert_eq!(index["sections"], json!(["はい"]));
-            }
+        }
+
+        #[test]
+        fn an_index_of_another_version_is_rebuilt_as_not_recallable() {
+            assert_eq!(reconstructed(2, "organization", true)["recallable"], false);
+        }
+
+        #[test]
+        fn a_stored_conversation_record_is_not_recallable_after_reconstruction() {
+            assert_eq!(reconstructed(1, "conversation", true)["recallable"], false);
+        }
+
+        #[test]
+        fn a_conversation_record_keeps_its_description() {
+            assert_eq!(reconstructed(1, "conversation", true)["description"], "はい");
+        }
+
+        #[test]
+        fn a_conversation_record_keeps_its_sections() {
+            assert_eq!(
+                reconstructed(1, "conversation", true)["sections"],
+                json!(["はい"])
+            );
+        }
+
+        #[test]
+        fn an_organization_record_stored_as_not_recallable_stays_so() {
+            assert_eq!(reconstructed(1, "organization", false)["recallable"], false);
+        }
+
+        #[test]
+        fn a_not_recallable_organization_record_keeps_its_description() {
+            assert_eq!(reconstructed(1, "organization", false)["description"], "はい");
+        }
+
+        #[test]
+        fn a_not_recallable_organization_record_keeps_its_sections() {
+            assert_eq!(
+                reconstructed(1, "organization", false)["sections"],
+                json!(["はい"])
+            );
         }
     }
-    #[test]
-    fn generated_summary_storage_date_does_not_become_the_source_date() {
-        let source_date = "2020-04-01T00:00:00Z";
-        let stored_date = "2026-11-06T00:00:00Z";
-        let original = json!({"id":"original-2020","containerTag":"memories","content":"2020年に確認した根拠と採用理由。",
-            "createdAt":source_date,"updatedAt":source_date,
-            "metadata":{"memoryIndex":{"version":1,"title":"Original evidence","description":"2020年の根拠","recallable":true,"sourceUpdatedAt":source_date}}});
-        let summary = json!({"id":"summary-2026","containerTag":"memories","content":"2020年の原文を根拠に採用した結論。要約の生成日は2026年。",
-            "createdAt":stored_date,"updatedAt":stored_date,
-            "metadata":{"sm_organization":true,"memoryIndex":{"version":1,"title":"Generated summary","description":"2020年の根拠から整理した結論","recallable":true}}});
-        let (config, handle, requests) = fixture(vec![summary, original]);
-        let generated = read_document(&config, "summary-2026").unwrap();
-        let source = read_document(&config, "original-2020").unwrap();
-        handle.join().unwrap();
-        let index = &generated["document"]["index"];
-        assert!(index.get("sourceUpdatedAt").is_none());
-        assert_eq!(index["updatedAt"], stored_date);
-        assert_eq!(index["createdAt"], stored_date);
-        assert!(text(&generated["text"]).contains(&format!("storedDate={stored_date}")));
-        assert!(!text(&generated["text"]).contains("sourceDate="));
-        assert!(text(&generated["document"]["content"]).contains("2020年の原文"));
-        assert!(text(&generated["document"]["content"]).contains("生成日は2026年"));
-        assert_eq!(source["document"]["index"]["sourceUpdatedAt"], source_date);
-        assert!(text(&source["text"]).contains(&format!("sourceDate={source_date}")));
-        assert_eq!(requests.lock().unwrap().len(), 2);
+    mod read_document_dates {
+        use super::*;
+
+        const SOURCE_DATE: &str = "2020-04-01T00:00:00Z";
+        const STORED_DATE: &str = "2026-11-06T00:00:00Z";
+
+        fn read(id: &str) -> Value {
+            let original = json!({"id":"original-2020","containerTag":"memories","content":"2020年に確認した根拠と採用理由。",
+                "createdAt":SOURCE_DATE,"updatedAt":SOURCE_DATE,
+                "metadata":{"memoryIndex":{"version":1,"title":"Original evidence","description":"2020年の根拠","recallable":true,"sourceUpdatedAt":SOURCE_DATE}}});
+            let summary = json!({"id":"summary-2026","containerTag":"memories","content":"2020年の原文を根拠に採用した結論。要約の生成日は2026年。",
+                "createdAt":STORED_DATE,"updatedAt":STORED_DATE,
+                "metadata":{"sm_organization":true,"memoryIndex":{"version":1,"title":"Generated summary","description":"2020年の根拠から整理した結論","recallable":true}}});
+            let (config, handle, _) = fixture(vec![if id == "summary-2026" { summary } else { original }]);
+            let result = read_document(&config, id).unwrap();
+            handle.join().unwrap();
+            result
+        }
+
+        #[test]
+        fn a_generated_summary_has_no_source_date() {
+            let generated = read("summary-2026");
+            assert_eq!(generated["document"]["index"].get("sourceUpdatedAt"), None);
+        }
+
+        #[test]
+        fn a_generated_summary_is_updated_on_its_storage_date() {
+            let generated = read("summary-2026");
+            assert_eq!(generated["document"]["index"]["updatedAt"], STORED_DATE);
+        }
+
+        #[test]
+        fn a_generated_summary_is_created_on_its_storage_date() {
+            let generated = read("summary-2026");
+            assert_eq!(generated["document"]["index"]["createdAt"], STORED_DATE);
+        }
+
+        #[test]
+        fn a_generated_summary_text_names_its_stored_date() {
+            let generated = read("summary-2026");
+            assert!(text(&generated["text"]).contains(&format!("storedDate={STORED_DATE}")));
+        }
+
+        #[test]
+        fn a_generated_summary_text_names_no_source_date() {
+            let generated = read("summary-2026");
+            assert!(!text(&generated["text"]).contains("sourceDate="));
+        }
+
+        #[test]
+        fn a_generated_summary_keeps_its_content_dates_in_the_body() {
+            let generated = read("summary-2026");
+            assert_eq!(
+                text(&generated["document"]["content"]),
+                "2020年の原文を根拠に採用した結論。要約の生成日は2026年。"
+            );
+        }
+
+        #[test]
+        fn an_original_record_keeps_its_source_date() {
+            let source = read("original-2020");
+            assert_eq!(source["document"]["index"]["sourceUpdatedAt"], SOURCE_DATE);
+        }
+
+        #[test]
+        fn an_original_record_text_names_its_source_date() {
+            let source = read("original-2020");
+            assert!(text(&source["text"]).contains(&format!("sourceDate={SOURCE_DATE}")));
+        }
     }
-    #[test]
-    fn ordinary_metadata_markers_do_not_disable_automatic_recall() {
-        let ordinary = row("ordinary", "Kiriha 選択解除");
-        let mut manual_marker = ordinary.clone();
-        manual_marker["metadata"]["sm_organization_manual_only"] = json!(true);
-        let mut both_markers = manual_marker.clone();
-        both_markers["metadata"]["sm_organization"] = json!(true);
-        let mut opted_out = both_markers.clone();
-        opted_out["metadata"]["memoryIndex"]["recallable"] = json!(false);
-        let responses = [ordinary, manual_marker, both_markers, opted_out]
-            .into_iter().map(|document| json!({"searchScope":"all-containers","searchedContainers":["memories"],"spaceDiscoveryComplete":true,"results":[document]})).collect();
-        let (config, handle, requests) = fixture(responses);
-        for expected in [true, true, true, false] {
+
+    mod ordinary_metadata_markers {
+        use super::*;
+
+        fn automatic_search(document: Value) -> Value {
+            let response = json!({"searchScope":"all-containers","searchedContainers":["memories"],"spaceDiscoveryComplete":true,"results":[document]});
+            let (config, handle, _) = fixture(vec![response]);
             let result = search_index(
                 &config,
                 &json!({"query":"Kiriha 選択解除","automatic":true}),
             )
             .unwrap();
-            let rows = result["results"].as_array().unwrap();
-            assert_eq!(!rows.is_empty(), expected);
-            if expected {
-                assert_eq!(rows[0]["id"], "ordinary");
-                assert_eq!(rows[0]["recallable"], true);
-            }
+            handle.join().unwrap();
+            result["results"].clone()
         }
-        handle.join().unwrap();
-        assert_eq!(requests.lock().unwrap().len(), 4);
+
+        fn ordinary() -> Value {
+            row("ordinary", "Kiriha 選択解除")
+        }
+
+        #[test]
+        fn an_ordinary_record_is_recalled() {
+            let rows = automatic_search(ordinary());
+            assert_eq!(rows[0]["id"], "ordinary");
+        }
+
+        #[test]
+        fn an_ordinary_record_is_recallable() {
+            let rows = automatic_search(ordinary());
+            assert_eq!(rows[0]["recallable"], true);
+        }
+
+        #[test]
+        fn a_manual_only_marker_does_not_disable_recall() {
+            let mut document = ordinary();
+            document["metadata"]["sm_organization_manual_only"] = json!(true);
+            assert_eq!(automatic_search(document)[0]["id"], "ordinary");
+        }
+
+        #[test]
+        fn a_manual_only_and_organization_marker_do_not_disable_recall() {
+            let mut document = ordinary();
+            document["metadata"]["sm_organization_manual_only"] = json!(true);
+            document["metadata"]["sm_organization"] = json!(true);
+            assert_eq!(automatic_search(document)[0]["id"], "ordinary");
+        }
+
+        #[test]
+        fn an_explicit_opt_out_disables_recall() {
+            let mut document = ordinary();
+            document["metadata"]["sm_organization_manual_only"] = json!(true);
+            document["metadata"]["sm_organization"] = json!(true);
+            document["metadata"]["memoryIndex"]["recallable"] = json!(false);
+            assert_eq!(automatic_search(document), json!([]));
+        }
     }
-    #[test]
-    fn structured_answers_and_prompt_escaping() {
-        let request = r#"<send_user_message_question_reply>[{"question":"Which database?","answer":"Cloudflare D1"}]</send_user_message_question_reply>"#;
-        assert_eq!(
-            index_request_text(request),
-            "回答: Cloudflare D1（質問: Which database?）"
-        );
-        let mut index = document_index(&row("x", "<b>unsafe</b> & title"), "", &[]);
-        index["description"] = json!("<img src=x>description & data");
-        let output = format_index_item(&index);
-        assert!(!output.contains("<img"));
-        assert!(output.contains("&amp;"));
-        assert_eq!(short_text("a😀b", 3), "a…");
-        assert_eq!(short_text("a😀b", 4), "a😀b");
+
+    mod index_request_text {
+        use super::*;
+
+        #[test]
+        fn a_structured_answer_is_rendered_with_its_question() {
+            let request = r#"<send_user_message_question_reply>[{"question":"Which database?","answer":"Cloudflare D1"}]</send_user_message_question_reply>"#;
+            assert_eq!(
+                index_request_text(request),
+                "回答: Cloudflare D1（質問: Which database?）"
+            );
+        }
     }
-    #[test]
-    fn authenticated_search_selects_latest_revision_and_checkpoint() {
-        let mut old = row("old", "UNLHA32 実装");
-        old["metadata"]["sessionId"] = json!("prior");
-        old["metadata"]["turn"] = json!(1);
-        old["metadata"]["part"] = json!(1);
-        old["metadata"]["memoryIndex"]["sourceUpdatedAt"] = json!("2026-09-01T00:00:00Z");
-        let mut source = old.clone();
-        source["id"] = json!("new");
-        source["metadata"]["memoryIndex"]["sourceUpdatedAt"] = json!("2026-10-01T00:00:00Z");
-        let mut checkpoint = row("checkpoint", "UNLHA32 実装");
-        checkpoint["metadata"]["sm_consolidation"] = json!(true);
-        checkpoint["metadata"]["sourceMemoryIds"] =
-            json!([" new ", "new", "", " ", null, 7, "new"]);
-        let (config, handle, requests) = fixture(vec![
-            json!({"searchScope":"all-containers","searchedContainers":["memories"],"spaceDiscoveryComplete":true,"results":[old,source,checkpoint]}),
-        ]);
-        let result = search_index(
-            &config,
-            &json!({"query":"UNLHA32 実装","automatic":true,"limit":5}),
-        )
-        .unwrap();
-        handle.join().unwrap();
-        assert_eq!(
-            result["results"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|i| text(&i["id"]))
-                .collect::<Vec<_>>(),
-            vec!["checkpoint"]
-        );
-        assert_eq!(requests.lock().unwrap()[0]["body"]["indexOnly"], true);
-        assert!(format_search_result(&result).contains("kind=consolidated-checkpoint"));
+
+    mod prompt_escaping {
+        use super::*;
+
+        fn output() -> String {
+            let mut index = document_index(&row("x", "<b>unsafe</b> & title"), "", &[]);
+            index["description"] = json!("<img src=x>description & data");
+            format_index_item(&index)
+        }
+
+        #[test]
+        fn markup_in_a_description_is_removed() {
+            assert!(!output().contains("<img"));
+        }
+
+        #[test]
+        fn an_ampersand_in_a_description_is_escaped() {
+            assert!(output().contains("&amp;"));
+        }
     }
-    #[test]
-    fn authenticated_legacy_hydration_and_document_sanitization() {
-        let doc = json!({"id":"legacy","containerTag":"memories","content":"# Kiriha\n\nSession: old\nTurn: 1\n\nPart: 1/2\n\n### User request\nKiriha 選択解除\n### Final assistant response\n完了", "metadata":{"captureVersion":2,"title":"Kiriha","sessionId":"old","turn":1,"part":1,"parts":2}});
-        let (config, handle, requests) = fixture(vec![
-            json!({"searchScope":"all-containers","searchedContainers":["memories"],"spaceDiscoveryComplete":true,"results":[{"id":"legacy","containerTag":"memories","semanticSimilarity":0.9}]}),
-            doc.clone(),
-            doc,
-        ]);
-        let result = search_index(&config, &json!({"query":"Kiriha","automatic":true})).unwrap();
-        assert_eq!(result["results"][0]["description"], "Kiriha 選択解除");
-        let read = read_document(&config, "legacy").unwrap();
-        handle.join().unwrap();
-        assert!(!text(&read["document"]["content"]).contains("Session:"));
-        assert!(!text(&read["document"]["content"]).contains("Part:"));
-        assert_eq!(requests.lock().unwrap().len(), 3);
+
+    mod short_text {
+        use super::*;
+
+        #[test]
+        fn an_astral_character_cut_by_the_limit_is_replaced_by_an_ellipsis() {
+            assert_eq!(short_text("a😀b", 3), "a…");
+        }
+
+        #[test]
+        fn an_astral_character_inside_the_limit_is_kept() {
+            assert_eq!(short_text("a😀b", 4), "a😀b");
+        }
     }
-    #[test]
-    fn authenticated_organization_source_pages_and_legacy_server() {
-        let page = json!({"protocol":1,"documentId":"summary","revision":"r1","sources":[
-            {"id":"original","containerTag":"legacy/記憶","createdAt":"2026-11-01","updatedAt":"2026-11-02","sourceKind":"capturePart","groupId":"capture-group","part":21,"filepath":"D:/記憶/😀.md","content":"must not project"},
-            {"id":"long-path","containerTag":"legacy/記憶","createdAt":"2026-11-01","updatedAt":"2026-11-02","sourceKind":"checkpoint","filepathTruncated":true}
-        ],"hasMore":true,"nextCursor":"cursor&😀%"});
-        let doc = json!({"id":"summary","content":"Summary conclusion","organizationSources":page});
-        let mut empty_page = page.clone();
-        empty_page["sources"] = json!([]);
-        let (config, handle, requests) = fixture(vec![
-            doc.clone(),
-            json!({"organizationSources":page.clone()}),
-            json!({"organizationSources":empty_page}),
-            doc,
-            json!({"id":"old","content":"Old server document"}),
-        ]);
-        let preview = read_document(&config, "summary").unwrap();
-        assert_eq!(
-            preview["document"]["organizationSources"]["sources"][0]["containerTag"],
-            "legacy/記憶"
-        );
-        assert!(
-            preview["document"]["organizationSources"]["sources"][0]
-                .get("content")
-                .is_none()
-        );
-        assert!(text(&preview["text"]).contains("original"));
-        assert!(text(&preview["text"]).contains("nextCursor"));
-        assert_eq!(
-            preview["document"]["organizationSources"]["sources"][0]["filepath"],
-            "D:/記憶/😀.md"
-        );
-        assert_eq!(
-            preview["document"]["organizationSources"]["sources"][1]["filepathTruncated"],
-            true
-        );
-        assert!(text(&preview["text"]).contains("D:/記憶/😀.md"));
-        assert!(text(&preview["text"]).contains("filepathTruncated"));
-        assert_eq!(
-            preview["document"]["organizationSources"]["sources"][0]["sourceKind"],
-            "capturePart"
-        );
-        assert_eq!(
-            preview["document"]["organizationSources"]["sources"][0]["groupId"],
-            "capture-group"
-        );
-        assert_eq!(
-            preview["document"]["organizationSources"]["sources"][0]["part"],
-            21
-        );
-        assert_eq!(
-            preview["document"]["organizationSources"]["sources"][1]["sourceKind"],
-            "checkpoint"
-        );
-        let next = read_document_page(&config, "summary", Some("cursor&😀%")).unwrap();
-        assert!(next["document"].get("content").is_none());
-        let empty = read_document_page(&config, "summary", Some("cursor")).unwrap();
-        assert_eq!(empty["document"]["organizationSources"]["hasMore"], true);
-        assert_eq!(
-            empty["document"]["organizationSources"]["sources"],
-            json!([])
-        );
-        assert!(
-            read_document_page(&config, "summary", Some("cursor"))
-                .unwrap_err()
-                .to_string()
-                .contains("Organization source paging is unavailable")
-        );
-        let error = read_document_page(&config, "old", Some("cursor")).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Organization source paging is unavailable; retrieve the summary again with a supported server."
-        );
-        handle.join().unwrap();
-        assert_eq!(
-            requests.lock().unwrap()[1]["path"],
-            "/v3/documents/summary?sourceCursor=cursor%26%F0%9F%98%80%25"
-        );
-        let mut oversized = page;
-        oversized["sources"] = json!(vec![oversized["sources"][0].clone(); 51]);
-        assert!(organization_source_page(&oversized, "summary").is_err());
-        oversized["sources"] = json!([]);
-        assert!(organization_source_page(&oversized, "summary").is_ok());
+    mod latest_revision_and_checkpoint {
+        use super::*;
+
+        fn searched() -> (Value, Vec<Value>) {
+            let mut old = row("old", "UNLHA32 実装");
+            old["metadata"]["sessionId"] = json!("prior");
+            old["metadata"]["turn"] = json!(1);
+            old["metadata"]["part"] = json!(1);
+            old["metadata"]["memoryIndex"]["sourceUpdatedAt"] = json!("2026-09-01T00:00:00Z");
+            let mut source = old.clone();
+            source["id"] = json!("new");
+            source["metadata"]["memoryIndex"]["sourceUpdatedAt"] = json!("2026-10-01T00:00:00Z");
+            let mut checkpoint = row("checkpoint", "UNLHA32 実装");
+            checkpoint["metadata"]["sm_consolidation"] = json!(true);
+            checkpoint["metadata"]["sourceMemoryIds"] =
+                json!([" new ", "new", "", " ", null, 7, "new"]);
+            let (config, handle, requests) = fixture(vec![
+                json!({"searchScope":"all-containers","searchedContainers":["memories"],"spaceDiscoveryComplete":true,"results":[old,source,checkpoint]}),
+            ]);
+            let result = search_index(
+                &config,
+                &json!({"query":"UNLHA32 実装","automatic":true,"limit":5}),
+            )
+            .unwrap();
+            handle.join().unwrap();
+            let sent = requests.lock().unwrap().clone();
+            (result, sent)
+        }
+
+        #[test]
+        fn a_checkpoint_replaces_the_revisions_it_consolidates() {
+            let (result, _) = searched();
+            assert_eq!(
+                result["results"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|i| text(&i["id"]))
+                    .collect::<Vec<_>>(),
+                vec!["checkpoint"]
+            );
+        }
+
+        #[test]
+        fn an_automatic_search_asks_the_server_for_the_index_only() {
+            let (_, sent) = searched();
+            assert_eq!(sent[0]["body"]["indexOnly"], true);
+        }
+
+        #[test]
+        fn the_checkpoint_is_labelled_in_the_rendered_result() {
+            let (result, _) = searched();
+            assert!(format_search_result(&result).contains("kind=consolidated-checkpoint"));
+        }
     }
-    #[test]
-    fn mixed_index_and_legacy_hydration_keeps_results_and_failures_aligned() {
-        for valid in [true, false] {
-            let document = if valid {
-                json!({"id":"legacy","containerTag":"memories","content":"### User request\nKiriha legacy detail\n### Final assistant response\n完了","metadata":{"title":"Kiriha legacy"}})
-            } else {
-                json!({"id":"wrong-document","content":"Kiriha"})
-            };
+
+    mod legacy_hydration {
+        use super::*;
+
+        fn searched_and_read() -> (Value, Value, usize) {
+            let doc = json!({"id":"legacy","containerTag":"memories","content":"# Kiriha\n\nSession: old\nTurn: 1\n\nPart: 1/2\n\n### User request\nKiriha 選択解除\n### Final assistant response\n完了", "metadata":{"captureVersion":2,"title":"Kiriha","sessionId":"old","turn":1,"part":1,"parts":2}});
+            let (config, handle, requests) = fixture(vec![
+                json!({"searchScope":"all-containers","searchedContainers":["memories"],"spaceDiscoveryComplete":true,"results":[{"id":"legacy","containerTag":"memories","semanticSimilarity":0.9}]}),
+                doc.clone(),
+                doc,
+            ]);
+            let result =
+                search_index(&config, &json!({"query":"Kiriha","automatic":true})).unwrap();
+            let read = read_document(&config, "legacy").unwrap();
+            handle.join().unwrap();
+            let count = requests.lock().unwrap().len();
+            (result, read, count)
+        }
+
+        #[test]
+        fn a_legacy_hit_is_described_by_its_user_request() {
+            let (result, _, _) = searched_and_read();
+            assert_eq!(result["results"][0]["description"], "Kiriha 選択解除");
+        }
+
+        #[test]
+        fn a_read_document_drops_the_session_header() {
+            let (_, read, _) = searched_and_read();
+            assert!(!text(&read["document"]["content"]).contains("Session:"));
+        }
+
+        #[test]
+        fn a_read_document_drops_the_part_header() {
+            let (_, read, _) = searched_and_read();
+            assert!(!text(&read["document"]["content"]).contains("Part:"));
+        }
+
+        #[test]
+        fn a_search_and_a_read_make_three_requests() {
+            let (_, _, count) = searched_and_read();
+            assert_eq!(count, 3);
+        }
+    }
+    mod organization_source_paging {
+        use super::*;
+
+        fn page() -> Value {
+            json!({"protocol":1,"documentId":"summary","revision":"r1","sources":[
+                {"id":"original","containerTag":"legacy/記憶","createdAt":"2026-11-01","updatedAt":"2026-11-02","sourceKind":"capturePart","groupId":"capture-group","part":21,"filepath":"D:/記憶/😀.md","content":"must not project"},
+                {"id":"long-path","containerTag":"legacy/記憶","createdAt":"2026-11-01","updatedAt":"2026-11-02","sourceKind":"checkpoint","filepathTruncated":true}
+            ],"hasMore":true,"nextCursor":"cursor&😀%"})
+        }
+
+        fn preview() -> Value {
+            let doc = json!({"id":"summary","content":"Summary conclusion","organizationSources":page()});
+            let (config, handle, _) = fixture(vec![doc]);
+            let preview = read_document(&config, "summary").unwrap();
+            handle.join().unwrap();
+            preview
+        }
+
+        #[test]
+        fn a_preview_projects_a_capture_part_source_without_its_content() {
+            assert_eq!(
+                preview()["document"]["organizationSources"]["sources"][0],
+                json!({"id":"original","containerTag":"legacy/記憶","createdAt":"2026-11-01","updatedAt":"2026-11-02","sourceKind":"capturePart","groupId":"capture-group","part":21,"filepath":"D:/記憶/😀.md"})
+            );
+        }
+
+        #[test]
+        fn a_preview_projects_a_source_with_a_truncated_path() {
+            assert_eq!(
+                preview()["document"]["organizationSources"]["sources"][1],
+                json!({"id":"long-path","containerTag":"legacy/記憶","createdAt":"2026-11-01","updatedAt":"2026-11-02","sourceKind":"checkpoint","filepathTruncated":true})
+            );
+        }
+
+        #[test]
+        fn a_preview_text_names_the_first_source() {
+            assert!(text(&preview()["text"]).contains("original"));
+        }
+
+        #[test]
+        fn a_preview_text_names_the_next_cursor() {
+            assert!(text(&preview()["text"]).contains("nextCursor"));
+        }
+
+        #[test]
+        fn a_preview_text_shows_the_file_path() {
+            assert!(text(&preview()["text"]).contains("D:/記憶/😀.md"));
+        }
+
+        #[test]
+        fn a_preview_text_flags_the_truncated_path() {
+            assert!(text(&preview()["text"]).contains("filepathTruncated"));
+        }
+
+        #[test]
+        fn a_page_has_no_document_content() {
+            let (config, handle, _) = fixture(vec![json!({"organizationSources":page()})]);
+            let next = read_document_page(&config, "summary", Some("cursor&😀%")).unwrap();
+            handle.join().unwrap();
+            assert_eq!(next["document"].get("content"), None);
+        }
+
+        #[test]
+        fn a_page_cursor_is_percent_encoded_in_the_request_path() {
+            let (config, handle, requests) = fixture(vec![json!({"organizationSources":page()})]);
+            read_document_page(&config, "summary", Some("cursor&😀%")).unwrap();
+            handle.join().unwrap();
+            assert_eq!(
+                requests.lock().unwrap()[0]["path"],
+                "/v3/documents/summary?sourceCursor=cursor%26%F0%9F%98%80%25"
+            );
+        }
+
+        fn empty_page() -> Value {
+            let mut empty = page();
+            empty["sources"] = json!([]);
+            let (config, handle, _) = fixture(vec![json!({"organizationSources":empty})]);
+            let read = read_document_page(&config, "summary", Some("cursor")).unwrap();
+            handle.join().unwrap();
+            read["document"]["organizationSources"].clone()
+        }
+
+        #[test]
+        fn an_empty_page_keeps_the_has_more_flag() {
+            assert_eq!(empty_page()["hasMore"], true);
+        }
+
+        #[test]
+        fn an_empty_page_lists_no_sources() {
+            assert_eq!(empty_page()["sources"], json!([]));
+        }
+
+        #[test]
+        fn a_server_without_source_paging_is_reported() {
+            let (config, handle, _) =
+                fixture(vec![json!({"id":"old","content":"Old server document"})]);
+            let error = read_document_page(&config, "old", Some("cursor")).unwrap_err();
+            handle.join().unwrap();
+            assert_eq!(
+                error.to_string(),
+                "Organization source paging is unavailable; retrieve the summary again with a supported server."
+            );
+        }
+    }
+    mod mixed_index_and_legacy_hydration {
+        use super::*;
+
+        fn searched(document: Value) -> (Value, Vec<Value>) {
             let (config, handle, requests) = fixture(vec![
                 json!({"searchScope":"all-containers","searchedContainers":["memories"],"spaceDiscoveryComplete":true,"results":[row("first","Kiriha first"),{"id":"legacy","containerTag":"memories","semanticSimilarity":0.9},row("last","Kiriha last")]}),
                 document,
@@ -2388,47 +2662,125 @@ mod tests {
             let result =
                 search_index(&config, &json!({"query":"Kiriha","automatic":true})).unwrap();
             handle.join().unwrap();
-            let ids: Vec<_> = result["results"]
+            let sent = requests.lock().unwrap().clone();
+            (result, sent)
+        }
+
+        fn valid() -> Value {
+            json!({"id":"legacy","containerTag":"memories","content":"### User request\nKiriha legacy detail\n### Final assistant response\n完了","metadata":{"title":"Kiriha legacy"}})
+        }
+
+        fn wrong() -> Value {
+            json!({"id":"wrong-document","content":"Kiriha"})
+        }
+
+        fn ids(result: &Value) -> Vec<String> {
+            result["results"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .map(|r| text(&r["id"]))
-                .collect();
-            assert!(ids.contains(&"first") && ids.contains(&"last"));
-            assert_eq!(ids.contains(&"legacy"), valid);
+                .map(|r| text(&r["id"]).to_owned())
+                .collect()
+        }
+
+        #[test]
+        fn a_hydrated_legacy_hit_joins_the_index_hits() {
+            let (result, _) = searched(valid());
+            let mut found = ids(&result);
+            found.sort();
+            assert_eq!(found, vec!["first", "last", "legacy"]);
+        }
+
+        #[test]
+        fn a_hydrated_legacy_hit_is_not_a_failure() {
+            let (result, _) = searched(valid());
+            assert_eq!(result["failedDocuments"], json!([]));
+        }
+
+        #[test]
+        fn a_hydrated_legacy_hit_is_read_by_its_id() {
+            let (_, sent) = searched(valid());
             assert_eq!(
-                result["failedDocuments"],
-                if valid { json!([]) } else { json!(["legacy"]) }
+                sent.iter().map(|r| r["path"].clone()).collect::<Vec<_>>(),
+                vec![json!("/v4/search"), json!("/v3/documents/legacy")]
             );
-            let requests = requests.lock().unwrap();
-            assert_eq!(requests.len(), 2);
-            assert_eq!(requests[1]["path"], "/v3/documents/legacy");
+        }
+
+        #[test]
+        fn a_wrong_document_leaves_the_index_hits_in_place() {
+            let (result, _) = searched(wrong());
+            let mut found = ids(&result);
+            found.sort();
+            assert_eq!(found, vec!["first", "last"]);
+        }
+
+        #[test]
+        fn a_wrong_document_is_reported_as_a_failed_document() {
+            let (result, _) = searched(wrong());
+            assert_eq!(result["failedDocuments"], json!(["legacy"]));
+        }
+
+        #[test]
+        fn a_wrong_document_is_read_once() {
+            let (_, sent) = searched(wrong());
+            assert_eq!(sent[1]["path"], "/v3/documents/legacy");
         }
     }
+
     #[test]
     fn older_server_recent_list_is_not_recent_work() {
         let (config, handle, _) = fixture(vec![json!({"documents":[row("x","Kiriha")]})]);
         assert_eq!(recent_task_index(&config, &json!({})).unwrap(), json!([]));
         handle.join().unwrap();
     }
-    #[test]
-    fn legacy_global_shape_discovers_spaces_and_keeps_explicit_search_body() {
-        let (config, handle, requests) = fixture(vec![
-            json!({"results":[]}),
-            json!({"spaces":[{"containerTag":"memories","memoryCount":2},{"containerTag":"empty","memoryCount":0}]}),
-            json!({"results":[row("kiriha","Kiriha 選択解除")]}),
-        ]);
-        let result = search_index(&config, &json!({"query":"Kiriha"})).unwrap();
-        handle.join().unwrap();
-        assert_eq!(result["searchScope"], "all-discovered-containers");
-        assert_eq!(result["searchedContainers"], json!(["memories"]));
-        assert_eq!(result["results"][0]["id"], "kiriha");
-        let requests = requests.lock().unwrap();
-        assert_eq!(requests[1]["path"], "/v3/container-tags");
-        assert_eq!(
-            requests[2]["body"],
-            json!({"containerTag":"memories","q":"Kiriha","limit":20})
-        );
+
+    mod legacy_global_shape {
+        use super::*;
+
+        fn searched() -> (Value, Vec<Value>) {
+            let (config, handle, requests) = fixture(vec![
+                json!({"results":[]}),
+                json!({"spaces":[{"containerTag":"memories","memoryCount":2},{"containerTag":"empty","memoryCount":0}]}),
+                json!({"results":[row("kiriha","Kiriha 選択解除")]}),
+            ]);
+            let result = search_index(&config, &json!({"query":"Kiriha"})).unwrap();
+            handle.join().unwrap();
+            let sent = requests.lock().unwrap().clone();
+            (result, sent)
+        }
+
+        #[test]
+        fn the_scope_is_the_discovered_containers() {
+            let (result, _) = searched();
+            assert_eq!(result["searchScope"], "all-discovered-containers");
+        }
+
+        #[test]
+        fn only_non_empty_spaces_are_searched() {
+            let (result, _) = searched();
+            assert_eq!(result["searchedContainers"], json!(["memories"]));
+        }
+
+        #[test]
+        fn the_hit_is_returned() {
+            let (result, _) = searched();
+            assert_eq!(result["results"][0]["id"], "kiriha");
+        }
+
+        #[test]
+        fn spaces_are_discovered_from_the_container_tags() {
+            let (_, sent) = searched();
+            assert_eq!(sent[1]["path"], "/v3/container-tags");
+        }
+
+        #[test]
+        fn the_explicit_search_body_is_sent_to_each_space() {
+            let (_, sent) = searched();
+            assert_eq!(
+                sent[2]["body"],
+                json!({"containerTag":"memories","q":"Kiriha","limit":20})
+            );
+        }
     }
     #[test]
     fn historical_dates_preserve_source_text_and_use_javascript_timezones() {
@@ -2586,55 +2938,26 @@ mod tests {
             }
         }
     }
-    #[test]
-    fn session_filter_reads_options_with_bounds() {
-        // 今の ID が空なら、追加 ID・種別があっても絞り込みなし。
-        let none = SessionFilter::from_options(&json!({
-            "onlySessionId": "  ",
-            "onlySessionIds": [{"id": "old"}],
-            "onlySessionSource": "codex"
-        }));
-        assert!(!none.is_active() && none.request_fields() == json!({}));
-        // 今の ID は 160 バイトを超えても使い、追加 ID の長さだけを検査する。
-        let long = "x".repeat(200);
-        let filter = SessionFilter::from_options(&json!({
-            "onlySessionId": long,
-            "onlySessionIds": [
-                {"id": "y".repeat(161)}, {"id": "y".repeat(160)}, {"id": long},
-                {"id": "bad", "until": "not a date"}, {"id": "ok", "until": "2026-01-01T00:00:00Z"}
-            ]
-        }));
-        let ids: Vec<_> = filter.ids.iter().map(|(id, _)| id.len()).collect();
-        assert_eq!(ids, [200, 160, 2]);
-        // 今の ID を含めて最大 8 件。
-        let many: Vec<_> = (0..20).map(|i| json!({"id": format!("s{i}")})).collect();
-        let filter = SessionFilter::from_options(&json!({"onlySessionId": "now", "onlySessionIds": many}));
-        assert_eq!(filter.ids.len(), 8);
-        assert_eq!(filter.ids[7].0, "s6");
-    }
-    #[test]
-    fn session_filter_request_fields_keep_the_wire_shape() {
-        let one = SessionFilter::from_options(&json!({"onlySessionId": "a"}));
-        assert_eq!(one.request_fields(), json!({"sessionId": "a"}));
-        let one = SessionFilter::from_options(&json!({"onlySessionId": "a", "onlySessionSource": "codex"}));
-        assert_eq!(one.request_fields(), json!({"sessionId": "a", "sessionSource": "codex"}));
-        let two = SessionFilter::from_options(&json!({
-            "onlySessionId": "a",
-            "onlySessionIds": [{"id": "b", "until": " 2026-01-01T00:00:00.000Z "}, {"id": "c"}, {"id": "a"}]
-        }));
-        assert_eq!(
-            two.request_fields(),
-            json!({"sessionIds": ["a", "b", "c"], "sessionUntil": {"b": "2026-01-01T00:00:00.000Z"}})
-        );
-    }
-    #[test]
-    fn session_filter_accepts_fail_closed() {
-        let filter = SessionFilter::from_options(&json!({
-            "onlySessionId": "now",
-            "onlySessionIds": [{"id": "old", "until": "2026-01-01T00:00:00Z"}],
-            "onlySessionSource": "codex"
-        }));
-        let doc = |id: &str, source: Option<&str>, at: Option<&str>| {
+    mod session_filter {
+        use super::*;
+
+        fn filter(options: Value) -> SessionFilter {
+            SessionFilter::from_options(&options)
+        }
+
+        fn id_lengths(filter: &SessionFilter) -> Vec<usize> {
+            filter.ids.iter().map(|(id, _)| id.len()).collect()
+        }
+
+        fn current_codex() -> SessionFilter {
+            filter(json!({
+                "onlySessionId": "now",
+                "onlySessionIds": [{"id": "old", "until": "2026-01-01T00:00:00Z"}],
+                "onlySessionSource": "codex"
+            }))
+        }
+
+        fn doc(id: &str, source: Option<&str>, at: Option<&str>) -> Value {
             let mut v = json!({"sessionId": id});
             if let Some(source) = source {
                 v["sessionSource"] = json!(source)
@@ -2643,128 +2966,387 @@ mod tests {
                 v["sourceUpdatedAt"] = json!(at)
             }
             v
-        };
-        // 今の ID に上限は無く、時刻が無くても通る。種別が無い旧記録は ID の一致だけで通る。
-        assert!(filter.accepts(&doc("now", Some("codex"), None)));
-        assert!(filter.accepts(&doc("now", None, None)));
-        assert!(!filter.accepts(&doc("now", Some("claude-code"), None)));
-        assert!(!filter.accepts(&doc("other", Some("codex"), None)));
-        assert!(!filter.accepts(&json!({})));
-        // 旧 ID は上限以下の元ターンだけ。時刻が無い・解釈できない記録は落とす。
-        assert!(filter.accepts(&doc("old", None, Some("2026-01-01T00:00:00Z"))));
-        assert!(!filter.accepts(&doc("old", None, Some("2026-01-01T00:00:01Z"))));
-        assert!(!filter.accepts(&doc("old", None, None)));
-        assert!(!filter.accepts(&doc("old", None, Some("garbage"))));
-        // 上限が空の旧 ID は上限なしで採用するので、時刻が無い記録も通る。
-        let unbounded = SessionFilter::from_options(&json!({
-            "onlySessionId": "now",
-            "onlySessionIds": [{"id": "nolimit"}]
-        }));
-        assert!(unbounded.accepts(&doc("nolimit", None, None)));
-        assert!(unbounded.accepts(&doc("nolimit", None, Some("garbage"))));
-    }
-    #[test]
-    fn manual_session_id_filters_request_and_old_server_rows() {
-        // 手動検索の sessionId は今の ID として扱う。自動想起は onlySessionId だけを見る。
-        let manual = SessionFilter::from_options(&json!({"sessionId": " mine "}));
-        assert_eq!(manual.request_fields(), json!({"sessionId": "mine"}));
-        let automatic = SessionFilter::from_options(&json!({"sessionId": "mine", "automatic": true}));
-        assert!(!automatic.is_active());
-        let both = SessionFilter::from_options(&json!({"sessionId": "mine", "onlySessionId": "now"}));
-        assert_eq!(both.request_fields(), json!({"sessionId": "now"}));
-        // 絞らず返す旧サーバーでも、他セッションの行は結果に出ない。
-        let session_row = |id: &str, session: &str| {
-            let mut row = row(id, "Selection state");
-            row["metadata"]["sessionId"] = json!(session);
-            row
-        };
-        let (config, handle, requests) = fixture(vec![
-            json!({"searchScope":"all-containers","searchedContainers":["memories"],"spaceDiscoveryComplete":true,"results":[session_row("other", "elsewhere"), session_row("mine", "mine")]}),
-        ]);
-        let result = search_index(&config, &json!({"query":"Selection state","sessionId":"mine"})).unwrap();
-        handle.join().unwrap();
-        let ids: Vec<_> = result["results"].as_array().unwrap().iter().map(|i| text(&i["id"])).collect();
-        assert_eq!(ids, vec!["mine"]);
-        let body = requests.lock().unwrap()[0]["body"].clone();
-        assert_eq!(body["sessionId"], "mine");
-        assert!(body.get("indexOnly").is_none());
-    }
-    #[test]
-    fn continuation_wait_judges_waiting_but_not_results() {
-        for wait in [
-            "テストの完了を待っています。",
-            "審査待ちです。",
-            "まだ実行中です。",
-            "バックグラウンドで待機します。",
-            "Waiting for the build.",
-            "The job is still running.",
-            "実行を開始しました。完了を待っています。🙂",
-            "了解しました。結果が出たら報告します。まだ実行中です。",
-        ] {
-            assert!(continuation_wait(wait), "{wait}");
         }
-        for result in [
-            "テストは終わりました。",
-            "変更していません。待機はしていません。",
-            "片付け済みです。",
-            "問題は見つかりませんでした。",
-            "処理は取り消されました。待っています。",
-            "60分待っても完了しなかった。",
-            "CIの結果を待ってから修正を入れました。",
-            "実行を開始しました。",
-            "bootstrap も受理されたよ 🎉 Setup の run を待ってるね ⏳",
-            "Draft is 230 weighted characters ✅ Waiting for CI to finish.",
-            "待っています。\n- 項目",
-            "テストが完了し、次は審査待ちです。",
-            "ビルドに失敗したので、再実行を待ちます。",
-            "Build completed. Waiting for review.",
-            "Tests passed; waiting for CI.",
-            "どちらにするか待っていますが、どちらですか？",
-            "",
-        ] {
-            assert!(!continuation_wait(result), "{result}");
+
+        mod from_options {
+            use super::*;
+
+            #[test]
+            fn a_blank_current_id_disables_the_filter_despite_other_options() {
+                let none = filter(json!({
+                    "onlySessionId": "  ",
+                    "onlySessionIds": [{"id": "old"}],
+                    "onlySessionSource": "codex"
+                }));
+                assert!(!none.is_active());
+            }
+
+            #[test]
+            fn a_blank_current_id_sends_no_request_fields() {
+                let none = filter(json!({
+                    "onlySessionId": "  ",
+                    "onlySessionIds": [{"id": "old"}],
+                    "onlySessionSource": "codex"
+                }));
+                assert_eq!(none.request_fields(), json!({}));
+            }
+
+            #[test]
+            fn extra_ids_are_kept_only_when_within_160_bytes_and_a_valid_limit() {
+                let long = "x".repeat(200);
+                let filter = filter(json!({
+                    "onlySessionId": long,
+                    "onlySessionIds": [
+                        {"id": "y".repeat(161)}, {"id": "y".repeat(160)}, {"id": long},
+                        {"id": "bad", "until": "not a date"}, {"id": "ok", "until": "2026-01-01T00:00:00Z"}
+                    ]
+                }));
+                assert_eq!(id_lengths(&filter), [200, 160, 2]);
+            }
+
+            fn many() -> SessionFilter {
+                let many: Vec<_> = (0..20).map(|i| json!({"id": format!("s{i}")})).collect();
+                filter(json!({"onlySessionId": "now", "onlySessionIds": many}))
+            }
+
+            #[test]
+            fn at_most_eight_ids_are_kept_including_the_current_one() {
+                assert_eq!(many().ids.len(), 8);
+            }
+
+            #[test]
+            fn the_ids_past_the_limit_are_the_last_ones_dropped() {
+                assert_eq!(many().ids[7].0, "s6");
+            }
         }
-        assert!(!continuation_wait("### 結果\n待機します。"));
-        assert!(!continuation_wait(&format!("待機します。{}", "あ".repeat(300))));
+
+        mod request_fields {
+            use super::*;
+
+            #[test]
+            fn one_id() {
+                let one = filter(json!({"onlySessionId": "a"}));
+                assert_eq!(one.request_fields(), json!({"sessionId": "a"}));
+            }
+
+            #[test]
+            fn one_id_with_a_source() {
+                let one = filter(json!({"onlySessionId": "a", "onlySessionSource": "codex"}));
+                assert_eq!(
+                    one.request_fields(),
+                    json!({"sessionId": "a", "sessionSource": "codex"})
+                );
+            }
+
+            #[test]
+            fn several_ids_with_a_limit() {
+                let two = filter(json!({
+                    "onlySessionId": "a",
+                    "onlySessionIds": [{"id": "b", "until": " 2026-01-01T00:00:00.000Z "}, {"id": "c"}, {"id": "a"}]
+                }));
+                assert_eq!(
+                    two.request_fields(),
+                    json!({"sessionIds": ["a", "b", "c"], "sessionUntil": {"b": "2026-01-01T00:00:00.000Z"}})
+                );
+            }
+        }
+
+        mod accepts {
+            use super::*;
+
+            #[test]
+            fn the_current_session_needs_no_time() {
+                assert!(current_codex().accepts(&doc("now", Some("codex"), None)));
+            }
+
+            #[test]
+            fn a_legacy_record_without_a_source_passes_on_its_id() {
+                assert!(current_codex().accepts(&doc("now", None, None)));
+            }
+
+            #[test]
+            fn the_current_session_from_another_source() {
+                assert!(!current_codex().accepts(&doc("now", Some("claude-code"), None)));
+            }
+
+            #[test]
+            fn another_session() {
+                assert!(!current_codex().accepts(&doc("other", Some("codex"), None)));
+            }
+
+            #[test]
+            fn a_record_without_a_session() {
+                assert!(!current_codex().accepts(&json!({})));
+            }
+
+            #[test]
+            fn an_older_session_at_its_limit() {
+                assert!(current_codex().accepts(&doc("old", None, Some("2026-01-01T00:00:00Z"))));
+            }
+
+            #[test]
+            fn an_older_session_after_its_limit() {
+                assert!(!current_codex().accepts(&doc("old", None, Some("2026-01-01T00:00:01Z"))));
+            }
+
+            #[test]
+            fn an_older_session_without_a_time() {
+                assert!(!current_codex().accepts(&doc("old", None, None)));
+            }
+
+            #[test]
+            fn an_older_session_with_an_unparsable_time() {
+                assert!(!current_codex().accepts(&doc("old", None, Some("garbage"))));
+            }
+
+            fn unbounded() -> SessionFilter {
+                filter(json!({"onlySessionId": "now", "onlySessionIds": [{"id": "nolimit"}]}))
+            }
+
+            #[test]
+            fn an_older_session_without_a_limit_passes_without_a_time() {
+                assert!(unbounded().accepts(&doc("nolimit", None, None)));
+            }
+
+            #[test]
+            fn an_older_session_without_a_limit_passes_with_an_unparsable_time() {
+                assert!(unbounded().accepts(&doc("nolimit", None, Some("garbage"))));
+            }
+        }
     }
-    #[test]
-    fn continuation_label_description_is_rebuilt_only_with_content() {
-        let label = crate::claude_transcript::CONTINUATION_LABEL;
-        let doc = |content: &str| {
+    mod manual_session_id {
+        use super::*;
+
+        #[test]
+        fn a_manual_session_id_is_the_current_session_id() {
+            let manual = SessionFilter::from_options(&json!({"sessionId": " mine "}));
+            assert_eq!(manual.request_fields(), json!({"sessionId": "mine"}));
+        }
+
+        #[test]
+        fn an_automatic_recall_ignores_the_manual_session_id() {
+            let automatic =
+                SessionFilter::from_options(&json!({"sessionId": "mine", "automatic": true}));
+            assert!(!automatic.is_active());
+        }
+
+        #[test]
+        fn the_only_session_id_wins_over_the_manual_one() {
+            let both =
+                SessionFilter::from_options(&json!({"sessionId": "mine", "onlySessionId": "now"}));
+            assert_eq!(both.request_fields(), json!({"sessionId": "now"}));
+        }
+
+        fn searched() -> (Value, Vec<Value>) {
+            let session_row = |id: &str, session: &str| {
+                let mut row = row(id, "Selection state");
+                row["metadata"]["sessionId"] = json!(session);
+                row
+            };
+            let (config, handle, requests) = fixture(vec![
+                json!({"searchScope":"all-containers","searchedContainers":["memories"],"spaceDiscoveryComplete":true,"results":[session_row("other", "elsewhere"), session_row("mine", "mine")]}),
+            ]);
+            let result =
+                search_index(&config, &json!({"query":"Selection state","sessionId":"mine"}))
+                    .unwrap();
+            handle.join().unwrap();
+            let sent = requests.lock().unwrap().clone();
+            (result, sent)
+        }
+
+        #[test]
+        fn an_old_server_row_of_another_session_is_not_returned() {
+            let (result, _) = searched();
+            let ids: Vec<_> = result["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| text(&i["id"]))
+                .collect();
+            assert_eq!(ids, vec!["mine"]);
+        }
+
+        #[test]
+        fn the_request_carries_the_session_id() {
+            let (_, sent) = searched();
+            assert_eq!(sent[0]["body"]["sessionId"], "mine");
+        }
+
+        #[test]
+        fn a_manual_search_does_not_ask_for_the_index_only() {
+            let (_, sent) = searched();
+            assert_eq!(sent[0]["body"].get("indexOnly"), None);
+        }
+    }
+    mod continuation_wait {
+        use super::*;
+
+        macro_rules! waiting {
+            ($($name:ident: $text:expr;)*) => {$(
+                #[test]
+                fn $name() {
+                    assert!(continuation_wait($text));
+                }
+            )*};
+        }
+        macro_rules! not_waiting {
+            ($($name:ident: $text:expr;)*) => {$(
+                #[test]
+                fn $name() {
+                    assert!(!continuation_wait($text));
+                }
+            )*};
+        }
+
+        waiting! {
+            waiting_for_a_test_to_finish: "テストの完了を待っています。";
+            awaiting_review: "審査待ちです。";
+            still_running: "まだ実行中です。";
+            waiting_in_the_background: "バックグラウンドで待機します。";
+            english_waiting_for_the_build: "Waiting for the build.";
+            english_still_running: "The job is still running.";
+            a_start_report_followed_by_waiting_and_an_emoji: "実行を開始しました。完了を待っています。🙂";
+            an_acknowledgement_then_a_promise_to_report_then_running: "了解しました。結果が出たら報告します。まだ実行中です。";
+        }
+
+        not_waiting! {
+            a_finished_test: "テストは終わりました。";
+            a_denied_wait: "変更していません。待機はしていません。";
+            a_cleaned_up_report: "片付け済みです。";
+            nothing_found: "問題は見つかりませんでした。";
+            a_cancelled_process_that_still_says_waiting: "処理は取り消されました。待っています。";
+            a_past_wait_that_ended_without_completion: "60分待っても完了しなかった。";
+            a_wait_followed_by_a_fix: "CIの結果を待ってから修正を入れました。";
+            only_a_start_report: "実行を開始しました。";
+            a_long_report_with_emoji_about_an_accepted_bootstrap: "bootstrap も受理されたよ 🎉 Setup の run を待ってるね ⏳";
+            a_draft_report_that_ends_in_waiting_for_ci: "Draft is 230 weighted characters ✅ Waiting for CI to finish.";
+            a_wait_followed_by_a_list: "待っています。\n- 項目";
+            a_completed_test_followed_by_review_wait: "テストが完了し、次は審査待ちです。";
+            a_failed_build_followed_by_a_rerun_wait: "ビルドに失敗したので、再実行を待ちます。";
+            english_build_completed_then_review_wait: "Build completed. Waiting for review.";
+            english_tests_passed_then_ci_wait: "Tests passed; waiting for CI.";
+            a_question_about_a_choice: "どちらにするか待っていますが、どちらですか？";
+            an_empty_response: "";
+            a_response_with_a_heading: "### 結果\n待機します。";
+        }
+
+        #[test]
+        fn a_wait_followed_by_a_long_text() {
+            assert!(!continuation_wait(&format!(
+                "待機します。{}",
+                "あ".repeat(300)
+            )));
+        }
+    }
+
+    mod continuation_label_description {
+        use super::*;
+
+        const LABEL: &str = crate::claude_transcript::CONTINUATION_LABEL;
+        const CONTINUATION_REQUEST: &str = "### User request\n(Continuation after a background notification)";
+
+        fn doc(content: &str) -> Value {
             json!({"id":"c","content":content,"metadata":{"memoryIndex":{
-                "version":1,"title":"Task","description":label,"recallable":true,"sourceKind":"conversation"}}})
-        };
-        let with = document_index(
-            &doc("### User request\n(Continuation after a background notification)\n\n### Final assistant response\nテストの完了を待っています。"),
-            "memories",
-            &[],
-        );
-        assert_eq!(with["description"], "テストの完了を待っています。");
-        assert_eq!(with["lowInformation"], true);
-        // 保存済みの説明が回答由来でも、本文から続きターンを判定して待ちを付ける。
-        let derived = json!({"id":"c","content":"### User request\n(Continuation after a background notification)\n\n### Final assistant response\n待機します。","metadata":{"memoryIndex":{
-            "version":1,"title":"Task","description":"待機します。","recallable":true,"sourceKind":"conversation"}}});
-        let derived = document_index(&derived, "memories", &[]);
-        assert_eq!(derived["description"], "待機します。");
-        assert_eq!(derived["lowInformation"], true);
-        assert_eq!(derived["recallable"], true);
-        // 複数partの後続など、応答が取れないときは付けない。
-        let partial = doc("### User request\n(Continuation after a background notification)");
-        assert!(document_index(&partial, "memories", &[]).get("lowInformation").is_none());
-        let result = document_index(
-            &doc("### User request\n(Continuation after a background notification)\n\n### Final assistant response\n修正が終わり、全テストが通りました。"),
-            "memories",
-            &[],
-        );
-        assert_eq!(result["description"], "修正が終わり、全テストが通りました。");
-        assert!(result.get("lowInformation").is_none());
-        let without = document_index(&doc(""), "memories", &[]);
-        assert_eq!(without["description"], label);
-        assert!(without.get("lowInformation").is_none());
-        // 保存値の lowInformation は読まない。
-        let stored = json!({"id":"s","content":"x","metadata":{"memoryIndex":{
-            "version":1,"title":"Task","description":"待つだけ","lowInformation":true}}});
-        assert!(document_index(&stored, "memories", &[]).get("lowInformation").is_none());
+                "version":1,"title":"Task","description":LABEL,"recallable":true,"sourceKind":"conversation"}}})
+        }
+
+        fn continuation(response: &str) -> Value {
+            document_index(
+                &doc(&format!(
+                    "{CONTINUATION_REQUEST}\n\n### Final assistant response\n{response}"
+                )),
+                "memories",
+                &[],
+            )
+        }
+
+        fn derived() -> Value {
+            let derived = json!({"id":"c","content":"### User request\n(Continuation after a background notification)\n\n### Final assistant response\n待機します。","metadata":{"memoryIndex":{
+                "version":1,"title":"Task","description":"待機します。","recallable":true,"sourceKind":"conversation"}}});
+            document_index(&derived, "memories", &[])
+        }
+
+        #[test]
+        fn a_waiting_response_replaces_the_label_as_the_description() {
+            assert_eq!(
+                continuation("テストの完了を待っています。")["description"],
+                "テストの完了を待っています。"
+            );
+        }
+
+        #[test]
+        fn a_waiting_response_marks_the_record_low_information() {
+            assert_eq!(
+                continuation("テストの完了を待っています。")["lowInformation"],
+                true
+            );
+        }
+
+        #[test]
+        fn a_stored_description_derived_from_the_response_keeps_it() {
+            assert_eq!(derived()["description"], "待機します。");
+        }
+
+        #[test]
+        fn a_stored_description_derived_from_the_response_still_marks_the_wait() {
+            assert_eq!(derived()["lowInformation"], true);
+        }
+
+        #[test]
+        fn a_waiting_continuation_stays_recallable() {
+            assert_eq!(derived()["recallable"], true);
+        }
+
+        #[test]
+        fn a_continuation_without_a_response_is_not_marked() {
+            let partial = doc(CONTINUATION_REQUEST);
+            assert_eq!(
+                document_index(&partial, "memories", &[]).get("lowInformation"),
+                None
+            );
+        }
+
+        #[test]
+        fn a_result_response_replaces_the_label_as_the_description() {
+            assert_eq!(
+                continuation("修正が終わり、全テストが通りました。")["description"],
+                "修正が終わり、全テストが通りました。"
+            );
+        }
+
+        #[test]
+        fn a_result_response_is_not_marked_low_information() {
+            assert_eq!(
+                continuation("修正が終わり、全テストが通りました。").get("lowInformation"),
+                None
+            );
+        }
+
+        #[test]
+        fn an_empty_body_keeps_the_label() {
+            assert_eq!(
+                document_index(&doc(""), "memories", &[])["description"],
+                LABEL
+            );
+        }
+
+        #[test]
+        fn an_empty_body_is_not_marked_low_information() {
+            assert_eq!(
+                document_index(&doc(""), "memories", &[]).get("lowInformation"),
+                None
+            );
+        }
+
+        #[test]
+        fn a_stored_low_information_flag_is_not_read() {
+            let stored = json!({"id":"s","content":"x","metadata":{"memoryIndex":{
+                "version":1,"title":"Task","description":"待つだけ","lowInformation":true}}});
+            assert_eq!(
+                document_index(&stored, "memories", &[]).get("lowInformation"),
+                None
+            );
+        }
     }
     #[test]
     fn low_information_records_sort_after_equal_relevance_records() {
@@ -2847,6 +3429,15 @@ mod tests {
                 .unwrap()
                 .timestamp_millis();
             assert_eq!(date_millis("2026-10-01 12:30:00"), Some(local));
+        }
+
+        #[test]
+        fn a_time_without_seconds_or_a_zone_is_local() {
+            let local = chrono::Local
+                .with_ymd_and_hms(2026, 10, 1, 12, 30, 0)
+                .earliest()
+                .unwrap()
+                .timestamp_millis();
             assert_eq!(date_millis("2026-10-01T12:30"), Some(local));
         }
 
@@ -3284,6 +3875,122 @@ mod tests {
             build_memory_index(title, request, response, at, "conversation")
         }
 
+        const INVOCATION: &str = "<skill><name>gogo</name><path>x</path>definition</skill>\n/gogo";
+
+        fn expected(title: &str, description: &str, sections: &[&str], recallable: bool) -> Value {
+            json!({"version":1,"title":title,"description":description,"sections":sections,
+                "recallable":recallable,"sourceKind":"conversation","sourceUpdatedAt":"2026-10-01T00:00:00Z"})
+        }
+
+        fn built(title: &str, request: &str, response: &str) -> Value {
+            build(title, request, response, "2026-10-01T00:00:00Z")
+        }
+
+        fn long_response() -> String {
+            format!(
+                "## 検証\n```rust\nignored answer\n```\nSession: metadata\n[task](codex://thread/old)\nありがとう。\n了解です。\n- [保持した根拠](https://example.test)\n## 理由\n{}",
+                "後続の詳しい説明。\n".repeat(100)
+            )
+        }
+
+        #[test]
+        fn a_detailed_response_with_a_request_keeps_the_request_and_its_headings() {
+            assert_eq!(
+                built("Kiriha", "選択を直す", &long_response()),
+                expected("Kiriha", "選択を直す", &["検証", "理由"], true)
+            );
+        }
+
+        #[test]
+        fn a_brief_request_and_a_brief_response_are_not_recallable() {
+            assert_eq!(
+                built("Kiriha", "はい", "完了です。"),
+                expected("Kiriha", "はい", &[], false)
+            );
+        }
+
+        #[test]
+        fn a_brief_request_with_a_sectioned_response_is_described_by_the_title() {
+            assert_eq!(
+                built("Kiriha", "はい", "## 検証\n修正済み"),
+                expected("Kiriha", "Kirihaの継続結果・詳細", &["検証"], true)
+            );
+        }
+
+        #[test]
+        fn a_brief_request_with_a_response_just_below_the_detail_length() {
+            let below = format!("{}x", "😀".repeat(79));
+            assert_eq!(
+                built("Kiriha", "はい", &below),
+                expected("Kiriha", "はい", &[], false)
+            );
+        }
+
+        #[test]
+        fn a_brief_request_with_a_response_at_the_detail_length() {
+            assert_eq!(
+                built("Kiriha", "はい", &"😀".repeat(80)),
+                expected("Kiriha", "Kirihaの継続結果・詳細", &[], true)
+            );
+        }
+
+        #[test]
+        fn a_bare_invocation_with_a_detailed_response_is_described_by_the_response() {
+            let boundary = "😀".repeat(80);
+            assert_eq!(
+                built("Kiriha", INVOCATION, &boundary),
+                expected("Kiriha", &boundary, &[], true)
+            );
+        }
+
+        #[test]
+        fn a_bare_invocation_with_a_brief_response_is_not_recallable() {
+            assert_eq!(
+                built("Kiriha", INVOCATION, "完了です。"),
+                expected("Kiriha", "完了です。", &[], false)
+            );
+        }
+
+        #[test]
+        fn a_bare_slash_command_is_its_own_description() {
+            assert_eq!(
+                built("Kiriha", "/gogo", "完了です。"),
+                expected("Kiriha", "/gogo", &[], true)
+            );
+        }
+
+        #[test]
+        fn a_thanks_request_is_described_by_the_response() {
+            assert_eq!(
+                built("Kiriha", "ありがとう。", "完了です。"),
+                expected("Kiriha", "完了です。", &[], false)
+            );
+        }
+
+        #[test]
+        fn an_empty_request_is_described_by_the_first_kept_response_line() {
+            assert_eq!(
+                built("Kiriha", "", &long_response()),
+                expected("Kiriha", "保持した根拠", &["検証", "理由"], false)
+            );
+        }
+
+        #[test]
+        fn a_placeholder_title_with_nothing_else_reads_saved_record() {
+            assert_eq!(
+                built("Codex task", "", ""),
+                expected("保存された記録", "", &[], false)
+            );
+        }
+
+        #[test]
+        fn a_manual_record_without_a_title_is_named_by_its_request() {
+            assert_eq!(
+                built("", "手動記録を保存", &"未使用の回答\n".repeat(100)),
+                expected("手動記録を保存", "手動記録を保存", &[], true)
+            );
+        }
+
         #[test]
         fn a_request_names_the_description() {
             let index = build("Task", "fix the bug", "", "");
@@ -3363,9 +4070,17 @@ mod tests {
         }
 
         #[test]
-        fn the_container_prefers_the_tag_then_the_first_tag_then_the_fallback() {
+        fn the_container_tag_wins_over_the_tag_list() {
             assert_eq!(index(json!({"id":"a","containerTag":"one","containerTags":["two"]}))["containerTag"], "one");
+        }
+
+        #[test]
+        fn the_first_listed_tag_is_the_container_without_a_container_tag() {
             assert_eq!(index(json!({"id":"a","containerTags":["two"]}))["containerTag"], "two");
+        }
+
+        #[test]
+        fn the_fallback_is_the_container_without_any_tag() {
             assert_eq!(index(json!({"id":"a"}))["containerTag"], "fallback");
         }
 
@@ -3416,10 +4131,15 @@ mod tests {
         }
 
         #[test]
-        fn dates_are_kept_only_when_they_have_the_iso_shape() {
-            let out = index(json!({"id":"a","createdAt":"2026-10-01T00:00:00Z","updatedAt":"2026-10-01"}));
+        fn a_date_with_the_iso_shape_is_kept() {
+            let out = index(json!({"id":"a","createdAt":"2026-10-01T00:00:00Z"}));
             assert_eq!(out["createdAt"], "2026-10-01T00:00:00Z");
-            assert!(out.get("updatedAt").is_none());
+        }
+
+        #[test]
+        fn a_date_without_a_time_is_dropped() {
+            let out = index(json!({"id":"a","updatedAt":"2026-10-01"}));
+            assert_eq!(out.get("updatedAt"), None);
         }
 
         #[test]

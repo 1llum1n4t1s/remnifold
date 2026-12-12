@@ -1026,130 +1026,265 @@ mod tests {
         set_cli_timeout(HOOK_CLI_TIMEOUT);
     }
 
-    #[test]
-    fn hooks_merge_replaces_only_remnifold_entries_and_is_idempotent() {
-        let exe = std::env::temp_dir().join("Remnifold App/bin/remnifold.exe");
-        let mut settings = json!({
-            "model":"keep",
-            "hooks":{
-                "SessionStart":[
-                    {"hooks":[{"type":"command","command":"bash \"C:/Users/u/.claude/hooks/remnifold.sh\" hook SessionStart"}]},
-                    {"hooks":[{"type":"command","command":"other-tool start"}]}
-                ],
-                "Notification":[{"hooks":[{"type":"command","command":"notify"}]}]
-            }
-        });
-        merge_hooks(&mut settings, &exe, true).unwrap();
-        let once = settings.clone();
-        merge_hooks(&mut settings, &exe, true).unwrap();
-        assert_eq!(settings, once);
-        assert_eq!(settings["model"], "keep");
-        assert_eq!(
-            settings["hooks"]["Notification"][0]["hooks"][0]["command"],
-            "notify"
-        );
-        let start = settings["hooks"]["SessionStart"].as_array().unwrap();
-        assert_eq!(start.len(), 2);
-        assert_eq!(start[0]["hooks"][0]["command"], "other-tool start");
-        let expected = format!(
-            "\"{}\" hook SessionStart",
-            exe.to_string_lossy().replace('\\', "/")
-        );
-        assert_eq!(start[1]["hooks"][0]["command"], expected);
-        assert_eq!(
-            settings["hooks"]["PreToolUse"][0]["matcher"],
-            "^mcp__remnifold__|^mcp__toolport__toolport_(call_tool|run_script)$"
-        );
-        assert_eq!(settings["hooks"]["Stop"][0]["hooks"][0]["async"], true);
-        assert_eq!(settings["hooks"]["Stop"][0]["hooks"][0]["timeout"], 120);
+    fn app_exe() -> PathBuf {
+        std::env::temp_dir().join("Remnifold App/bin/remnifold.exe")
     }
 
-    #[test]
-    fn hooks_merge_follows_the_recall_mode_in_both_directions() {
-        let exe = std::env::temp_dir().join("Remnifold App/bin/remnifold.exe");
-        let mut settings = json!({
-            "hooks":{
-                "SessionStart":[{"hooks":[{"type":"command","command":"other-tool start"}]}]
-            }
-        });
-        merge_hooks(&mut settings, &exe, true).unwrap();
-        assert_eq!(
-            settings["hooks"]["SessionStart"].as_array().unwrap().len(),
-            2
-        );
-        assert!(settings["hooks"]["UserPromptSubmit"].is_array());
-        // off にすると想起用の項目だけが外れ、他社の項目・保存・読み取り許可は残る。
-        merge_hooks(&mut settings, &exe, false).unwrap();
-        let off = settings.clone();
-        merge_hooks(&mut settings, &exe, false).unwrap();
-        assert_eq!(settings, off);
-        assert_eq!(
-            settings["hooks"]["SessionStart"],
-            json!([{"hooks":[{"type":"command","command":"other-tool start"}]}])
-        );
-        assert!(settings["hooks"].get("UserPromptSubmit").is_none());
-        assert!(settings["hooks"]["Stop"].is_array());
-        assert!(settings["hooks"]["PreToolUse"].is_array());
-        // 戻すと再び登録される。
-        merge_hooks(&mut settings, &exe, true).unwrap();
-        assert_eq!(
-            settings["hooks"]["SessionStart"].as_array().unwrap().len(),
-            2
-        );
-        assert!(settings["hooks"]["UserPromptSubmit"].is_array());
-        assert_eq!(registered_events(false), ["PreToolUse", "Stop"]);
-        assert_eq!(registered_events(true).len(), 4);
+    fn other_tool_start() -> Value {
+        json!({"hooks":[{"type":"command","command":"other-tool start"}]})
     }
 
-    #[test]
-    fn hooks_merge_refuses_malformed_settings_and_unsafe_paths() {
-        let exe = std::env::temp_dir().join("bin/remnifold");
-        assert!(merge_hooks(&mut json!([]), &exe, true).is_err());
-        assert!(merge_hooks(&mut json!({"hooks":[]}), &exe, true).is_err());
-        assert!(merge_hooks(&mut json!({"hooks":{"Stop":{}}}), &exe, false).is_err());
-        assert!(hook_command(Path::new("/tmp/a\"b/remnifold"), "Stop").is_err());
-        assert!(hook_command(Path::new("/tmp/$HOME/remnifold"), "Stop").is_err());
+    mod merge_hooks {
+        use super::*;
+
+        fn legacy_settings() -> Value {
+            json!({
+                "model":"keep",
+                "hooks":{
+                    "SessionStart":[
+                        {"hooks":[{"type":"command","command":"bash \"C:/Users/u/.claude/hooks/remnifold.sh\" hook SessionStart"}]},
+                        other_tool_start()
+                    ],
+                    "Notification":[{"hooks":[{"type":"command","command":"notify"}]}]
+                }
+            })
+        }
+
+        fn merged(recall: bool) -> Value {
+            let mut settings = legacy_settings();
+            merge_hooks(&mut settings, &app_exe(), recall).unwrap();
+            settings
+        }
+
+        fn only_other_tool() -> Value {
+            json!({"hooks":{"SessionStart":[other_tool_start()]}})
+        }
+
+        #[test]
+        fn a_second_merge_changes_nothing() {
+            let once = merged(true);
+            let mut twice = once.clone();
+            merge_hooks(&mut twice, &app_exe(), true).unwrap();
+            assert_eq!(twice, once);
+        }
+
+        #[test]
+        fn other_settings_are_kept() {
+            assert_eq!(merged(true)["model"], "keep");
+        }
+
+        #[test]
+        fn another_tools_hook_event_is_kept() {
+            assert_eq!(
+                merged(true)["hooks"]["Notification"],
+                json!([{"hooks":[{"type":"command","command":"notify"}]}])
+            );
+        }
+
+        #[test]
+        fn the_legacy_script_entry_is_replaced_and_the_other_tools_entry_stays_first() {
+            let expected = format!(
+                "\"{}\" hook SessionStart",
+                app_exe().to_string_lossy().replace('\\', "/")
+            );
+            assert_eq!(
+                merged(true)["hooks"]["SessionStart"],
+                json!([
+                    other_tool_start(),
+                    {"hooks":[{"type":"command","command":expected,"timeout":30,"statusMessage":"Loading memory index..."}]}
+                ])
+            );
+        }
+
+        #[test]
+        fn the_pre_tool_hook_matches_remnifold_and_toolport_calls() {
+            assert_eq!(
+                merged(true)["hooks"]["PreToolUse"][0]["matcher"],
+                "^mcp__remnifold__|^mcp__toolport__toolport_(call_tool|run_script)$"
+            );
+        }
+
+        #[test]
+        fn the_stop_hook_is_async() {
+            assert_eq!(merged(true)["hooks"]["Stop"][0]["hooks"][0]["async"], true);
+        }
+
+        #[test]
+        fn the_stop_hook_has_a_two_minute_timeout() {
+            assert_eq!(merged(true)["hooks"]["Stop"][0]["hooks"][0]["timeout"], 120);
+        }
+
+        #[test]
+        fn recall_on_registers_the_prompt_hook() {
+            let mut settings = only_other_tool();
+            merge_hooks(&mut settings, &app_exe(), true).unwrap();
+            assert!(settings["hooks"]["UserPromptSubmit"].is_array());
+        }
+
+        #[test]
+        fn recall_off_removes_only_the_recall_entries() {
+            let mut settings = only_other_tool();
+            merge_hooks(&mut settings, &app_exe(), true).unwrap();
+            merge_hooks(&mut settings, &app_exe(), false).unwrap();
+            assert_eq!(
+                (
+                    settings["hooks"]["SessionStart"].clone(),
+                    settings["hooks"].get("UserPromptSubmit").cloned()
+                ),
+                (json!([other_tool_start()]), None)
+            );
+        }
+
+        #[test]
+        fn recall_off_keeps_saving_and_read_permission() {
+            let mut settings = only_other_tool();
+            merge_hooks(&mut settings, &app_exe(), false).unwrap();
+            assert_eq!(
+                (settings["hooks"]["Stop"].is_array(), settings["hooks"]["PreToolUse"].is_array()),
+                (true, true)
+            );
+        }
+
+        #[test]
+        fn a_second_recall_off_merge_changes_nothing() {
+            let mut off = only_other_tool();
+            merge_hooks(&mut off, &app_exe(), false).unwrap();
+            let mut twice = off.clone();
+            merge_hooks(&mut twice, &app_exe(), false).unwrap();
+            assert_eq!(twice, off);
+        }
+
+        #[test]
+        fn turning_recall_back_on_registers_it_again() {
+            let mut settings = only_other_tool();
+            merge_hooks(&mut settings, &app_exe(), false).unwrap();
+            merge_hooks(&mut settings, &app_exe(), true).unwrap();
+            assert_eq!(
+                (
+                    settings["hooks"]["SessionStart"].as_array().unwrap().len(),
+                    settings["hooks"]["UserPromptSubmit"].is_array()
+                ),
+                (2, true)
+            );
+        }
+
+        #[test]
+        fn the_registered_events_without_recall() {
+            assert_eq!(registered_events(false), ["PreToolUse", "Stop"]);
+        }
+
+        #[test]
+        fn the_registered_events_with_recall() {
+            assert_eq!(registered_events(true).len(), 4);
+        }
+
+        #[test]
+        fn settings_that_are_not_an_object_are_refused() {
+            assert!(merge_hooks(&mut json!([]), &app_exe(), true).is_err());
+        }
+
+        #[test]
+        fn a_hooks_value_that_is_not_an_object_is_refused() {
+            assert!(merge_hooks(&mut json!({"hooks":[]}), &app_exe(), true).is_err());
+        }
+
+        #[test]
+        fn an_event_that_is_not_a_list_is_refused() {
+            assert!(merge_hooks(&mut json!({"hooks":{"Stop":{}}}), &app_exe(), false).is_err());
+        }
     }
 
-    #[test]
-    fn hooks_removal_keeps_other_entries_and_is_idempotent() {
-        let exe = std::env::temp_dir().join("Remnifold App/bin/remnifold.exe");
-        let other = std::env::temp_dir().join("Elsewhere/remnifold.exe");
-        let mut settings = json!({
-            "model":"keep",
-            "hooks":{
-                "SessionStart":[{"hooks":[{"type":"command","command":"other-tool start"}]}],
-                "Notification":[{"hooks":[{"type":"command","command":"notify"}]}]
-            }
-        });
-        merge_hooks(&mut settings, &exe, true).unwrap();
-        // 別の実行ファイルを指す指定では何も消えない。
-        let mut untouched = settings.clone();
-        remove_hooks(&mut untouched, Some(&other)).unwrap();
-        assert_eq!(untouched, settings);
-        // 自分の項目だけが消え、他社・他の設定は残る。
-        remove_hooks(&mut settings, Some(&exe)).unwrap();
-        let once = settings.clone();
-        remove_hooks(&mut settings, None).unwrap();
-        assert_eq!(settings, once);
-        assert_eq!(settings["model"], "keep");
-        assert_eq!(
-            settings["hooks"]["Notification"][0]["hooks"][0]["command"],
-            "notify"
-        );
-        assert_eq!(
-            settings["hooks"]["SessionStart"].as_array().unwrap().len(),
-            1
-        );
-        assert!(settings["hooks"].get("Stop").is_none());
-        // Remnifold しか無い設定では hooks ごと消える。
-        let mut only = json!({"hooks":{}});
-        merge_hooks(&mut only, &exe, true).unwrap();
-        remove_hooks(&mut only, None).unwrap();
-        assert_eq!(only, json!({}));
-        // 形が想定外の設定は変更せず拒否する。
-        assert!(remove_hooks(&mut json!({"hooks":{"Stop":{}}}), None).is_err());
-        assert!(remove_hooks(&mut json!([]), None).is_err());
+    mod hook_command {
+        use super::*;
+
+        #[test]
+        fn a_double_quote_in_the_path_is_refused() {
+            assert!(hook_command(Path::new("/tmp/a\"b/remnifold"), "Stop").is_err());
+        }
+
+        #[test]
+        fn a_dollar_sign_in_the_path_is_refused() {
+            assert!(hook_command(Path::new("/tmp/$HOME/remnifold"), "Stop").is_err());
+        }
+    }
+
+    mod remove_hooks {
+        use super::*;
+
+        fn installed() -> Value {
+            let mut settings = json!({
+                "model":"keep",
+                "hooks":{
+                    "SessionStart":[other_tool_start()],
+                    "Notification":[{"hooks":[{"type":"command","command":"notify"}]}]
+                }
+            });
+            merge_hooks(&mut settings, &app_exe(), true).unwrap();
+            settings
+        }
+
+        fn removed() -> Value {
+            let mut settings = installed();
+            remove_hooks(&mut settings, Some(&app_exe())).unwrap();
+            settings
+        }
+
+        #[test]
+        fn another_executable_removes_nothing() {
+            let other = std::env::temp_dir().join("Elsewhere/remnifold.exe");
+            let mut untouched = installed();
+            remove_hooks(&mut untouched, Some(&other)).unwrap();
+            assert_eq!(untouched, installed());
+        }
+
+        #[test]
+        fn removing_again_without_a_filter_changes_nothing() {
+            let once = removed();
+            let mut again = once.clone();
+            remove_hooks(&mut again, None).unwrap();
+            assert_eq!(again, once);
+        }
+
+        #[test]
+        fn other_settings_are_kept() {
+            assert_eq!(removed()["model"], "keep");
+        }
+
+        #[test]
+        fn another_tools_hook_event_is_kept() {
+            assert_eq!(
+                removed()["hooks"]["Notification"],
+                json!([{"hooks":[{"type":"command","command":"notify"}]}])
+            );
+        }
+
+        #[test]
+        fn another_tools_entry_in_a_shared_event_is_kept() {
+            assert_eq!(removed()["hooks"]["SessionStart"], json!([other_tool_start()]));
+        }
+
+        #[test]
+        fn an_event_that_only_held_remnifold_entries_is_dropped() {
+            assert_eq!(removed()["hooks"].get("Stop"), None);
+        }
+
+        #[test]
+        fn a_settings_file_with_only_remnifold_entries_becomes_empty() {
+            let mut only = json!({"hooks":{}});
+            merge_hooks(&mut only, &app_exe(), true).unwrap();
+            remove_hooks(&mut only, None).unwrap();
+            assert_eq!(only, json!({}));
+        }
+
+        #[test]
+        fn an_event_that_is_not_a_list_is_refused() {
+            assert!(remove_hooks(&mut json!({"hooks":{"Stop":{}}}), None).is_err());
+        }
+
+        #[test]
+        fn settings_that_are_not_an_object_are_refused() {
+            assert!(remove_hooks(&mut json!([]), None).is_err());
+        }
     }
 
     /// macOS の代替の探索先は、利用者単位の場所を Homebrew より先に探す（相対の HOME は使わない）。

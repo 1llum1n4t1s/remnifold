@@ -955,11 +955,15 @@ mod tests {
     }
 
     #[test]
-    fn task_mentions_are_not_topics_and_pretool_only_allows_readers() {
+    fn task_mentions_are_not_topics() {
         assert_eq!(
             recall_query("Fix UTF8 [old title](thread://abc) codex://old\n\n\nnow"),
             "Fix UTF8\n\nnow"
         );
+    }
+
+    #[test]
+    fn a_reader_keeps_its_input_when_allowed() {
         let allowed = run_hook(
             "PreToolUse",
             &json!({"tool_name":"mcp__remnifold__getDocument","tool_input":{"id":"a"}}),
@@ -967,6 +971,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(allowed["hookSpecificOutput"]["updatedInput"]["id"], "a");
+    }
+
+    #[test]
+    fn a_tool_that_is_not_a_reader_gets_no_decision() {
         assert_eq!(
             run_hook(
                 "PreToolUse",
@@ -979,35 +987,50 @@ mod tests {
     }
 
     #[test]
-    fn pretool_resolves_current_session_id_only_for_search_memory() {
-        let resolve = |name: &str, session: Value| {
-            run_hook(
-                "PreToolUse",
-                &json!({"tool_name":name,"session_id":session,"tool_input":{"query":"q","sessionId":"current","includeProfile":true}}),
-                None,
-            )
-            .unwrap()["hookSpecificOutput"]["updatedInput"]
-                .clone()
-        };
-        let input = resolve("mcp__remnifold__search_memory", json!(" abc "));
+    fn a_search_memory_call_gets_the_trimmed_current_session_id() {
         assert_eq!(
-            input,
+            resolve_current("mcp__remnifold__search_memory", json!(" abc ")),
             json!({"query":"q","sessionId":"abc","includeProfile":true})
         );
-        // ID が空・無いときと他のツールは "current" のまま返す（MCP が固定エラーにする）。
+    }
+
+    fn resolve_current(name: &str, session: Value) -> Value {
+        run_hook(
+            "PreToolUse",
+            &json!({"tool_name":name,"session_id":session,"tool_input":{"query":"q","sessionId":"current","includeProfile":true}}),
+            None,
+        )
+        .unwrap()["hookSpecificOutput"]["updatedInput"]
+            .clone()
+    }
+
+    // ID が空・無いときと他のツールは "current" のまま返す（MCP が固定エラーにする）。
+    #[test]
+    fn a_blank_session_id_leaves_current_for_the_mcp_to_reject() {
         assert_eq!(
-            resolve("mcp__remnifold__search_memory", json!("  "))["sessionId"],
+            resolve_current("mcp__remnifold__search_memory", json!("  "))["sessionId"],
             "current"
         );
+    }
+
+    #[test]
+    fn a_missing_session_id_leaves_current_for_the_mcp_to_reject() {
         assert_eq!(
-            resolve("mcp__remnifold__search_memory", Value::Null)["sessionId"],
+            resolve_current("mcp__remnifold__search_memory", Value::Null)["sessionId"],
             "current"
         );
+    }
+
+    #[test]
+    fn another_reader_keeps_current_unresolved() {
         assert_eq!(
-            resolve("mcp__remnifold__getDocument", json!("abc"))["sessionId"],
+            resolve_current("mcp__remnifold__getDocument", json!("abc"))["sessionId"],
             "current"
         );
-        // 具体的な ID は変えない。
+    }
+
+    #[test]
+    fn an_explicit_session_id_is_not_changed() {
         let explicit = run_hook(
             "PreToolUse",
             &json!({"tool_name":"mcp__remnifold__search_memory","session_id":"abc","tool_input":{"query":"q","sessionId":"other"}}),
@@ -1030,34 +1053,56 @@ mod tests {
     }
 
     #[test]
-    fn toolport_calls_are_allowed_only_for_this_products_read_only_tools() {
+    fn a_toolport_search_memory_call_is_allowed() {
         let input = json!({"name":"remnifold__search_memory","arguments":{"query":"q","sessionId":"current"},"extra":{"k":1}});
         let allowed = through_toolport(input, &["remnifold"]);
         assert_eq!(allowed["hookSpecificOutput"]["permissionDecision"], "allow");
-        // name など arguments 以外は複製のまま、sessionId だけが解決される。
+    }
+
+    // name など arguments 以外は複製のまま、sessionId だけが解決される。
+    #[test]
+    fn a_toolport_search_memory_call_resolves_only_the_session_id() {
+        let input = json!({"name":"remnifold__search_memory","arguments":{"query":"q","sessionId":"current"},"extra":{"k":1}});
+        let allowed = through_toolport(input, &["remnifold"]);
         assert_eq!(
             allowed["hookSpecificOutput"]["updatedInput"],
             json!({"name":"remnifold__search_memory","arguments":{"query":"q","sessionId":"abc"},"extra":{"k":1}})
         );
-        // arguments が無くても許可し、tool_input をそのまま返す。
+    }
+
+    // arguments が無くても許可し、tool_input をそのまま返す。
+    #[test]
+    fn a_toolport_call_without_arguments_is_returned_unchanged() {
         let bare = json!({"name":"remnifold__whoAmI"});
         assert_eq!(
             through_toolport(bare.clone(), &["remnifold"])["hookSpecificOutput"]["updatedInput"],
             bare
         );
-        // 独自名の id でも、registry の id と一致すれば許可する。
+    }
+
+    // 独自名の id でも、registry の id と一致すれば許可する。
+    #[test]
+    fn a_toolport_call_to_a_custom_server_id_is_allowed() {
         let custom = json!({"name":"my-memory__getDocument","arguments":{"id":"a"}});
         assert_eq!(
             through_toolport(custom, &["my-memory"])["hookSpecificOutput"]["permissionDecision"],
             "allow"
         );
-        // id に - などを含むときは、Toolport の前置き（英数字と _ 以外を _ にした形）で呼ばれる。
+    }
+
+    // id に - などを含むときは、Toolport の前置き（英数字と _ 以外を _ にした形）で呼ばれる。
+    #[test]
+    fn a_toolport_call_uses_the_sanitised_server_prefix() {
         let dashed = json!({"name":"remnifold_dev__search_memory","arguments":{}});
         assert_eq!(
             through_toolport(dashed, &["remnifold_dev"])["hookSpecificOutput"]["permissionDecision"],
             "allow"
         );
-        // search_memory 以外の "current" は変えない。
+    }
+
+    // search_memory 以外の "current" は変えない。
+    #[test]
+    fn a_toolport_call_to_another_reader_keeps_current_unresolved() {
         let other = json!({"name":"remnifold__getDocument","arguments":{"sessionId":"current"}});
         assert_eq!(
             through_toolport(other, &["remnifold"])["hookSpecificOutput"]["updatedInput"]["arguments"]
@@ -1128,52 +1173,156 @@ mod tests {
         "return toolport.call('remnifold__search_memory',{sessionId:'current'});";
 
     #[test]
-    fn toolport_scripts_get_a_prelude_without_a_permission_decision() {
+    fn a_toolport_script_gets_no_permission_decision() {
         let out = through_script(json!({}), SEARCH_SCRIPT, &["remnifold", "a-b"]);
-        assert!(out["hookSpecificOutput"]["permissionDecision"].is_null());
-        let updated = &out["hookSpecificOutput"]["updatedInput"];
-        // script だけが置き換わり、data・input は保たれる。
-        assert_eq!(updated["data"], json!({"w":"save_memory"}));
-        assert_eq!(updated["input"], json!({"k":1}));
-        let script = updated["script"].as_str().unwrap();
-        assert!(script.ends_with(SEARCH_SCRIPT));
-        assert!(!script.contains('\n'));
-        // セッション ID と名前は JSON としてエスケープされる。
-        assert!(script.contains(r#"s="a\"b\\c","#));
-        assert!(script.contains(r#"n=["remnifold__search_memory","remnifold__searchMemory","a-b__search_memory","a-b__searchMemory"]"#));
-        assert!(!script.contains("<SID_JSON>") && !script.contains("<NAMES_JSON>"));
+        assert_eq!(out["hookSpecificOutput"].get("permissionDecision"), None);
+    }
+
+    // script だけが置き換わり、data・input は保たれる。
+    #[test]
+    fn a_toolport_script_keeps_its_data() {
+        let out = through_script(json!({}), SEARCH_SCRIPT, &["remnifold", "a-b"]);
+        assert_eq!(
+            out["hookSpecificOutput"]["updatedInput"]["data"],
+            json!({"w":"save_memory"})
+        );
     }
 
     #[test]
-    fn toolport_scripts_are_left_alone_when_they_cannot_be_resolved_safely() {
-        let none = json!({});
-        let big = format!("{SEARCH_SCRIPT}//{}", "x".repeat(MAX_SCRIPT_BYTES));
-        for (extra, script, ids) in [
-            (json!({"permission_mode":"auto"}), SEARCH_SCRIPT, vec!["remnifold"]),
-            (json!({}), "\"use strict\";current search_memory", vec!["remnifold"]),
-            (json!({}), "  // c\n/* d */\n'use strict';current search_memory", vec!["remnifold"]),
-            (json!({}), "return 1; // search_memory", vec!["remnifold"]),
-            (json!({}), "return 'current'", vec!["remnifold"]),
-            (json!({}), SEARCH_SCRIPT, vec![]),
-            (json!({"session_id":" "}), SEARCH_SCRIPT, vec!["remnifold"]),
-            (json!({}), big.as_str(), vec!["remnifold"]),
-        ] {
-            assert_eq!(through_script(extra.clone(), script, &ids), none, "{extra} {script}");
-        }
-        // auto 以外のモードと、strict でない先頭コメントは前置きを付ける。
-        for (extra, script) in [
-            (json!({"permission_mode":"default"}), SEARCH_SCRIPT.to_owned()),
-            (json!({}), format!("// 'use strict'\n/* x */ {SEARCH_SCRIPT}")),
-            (json!({}), format!("/* open {SEARCH_SCRIPT}")),
-        ] {
-            let out = through_script(extra, &script, &["remnifold"]);
-            assert!(out["hookSpecificOutput"]["updatedInput"]["script"].is_string(), "{script}");
-        }
-        let payload = json!({"tool_name":TOOLPORT_RUN_SCRIPT,"tool_input":{"script":"x"}});
+    fn a_toolport_script_keeps_its_input() {
+        let out = through_script(json!({}), SEARCH_SCRIPT, &["remnifold", "a-b"]);
         assert_eq!(
-            toolport_script_pretool("PreToolUse", &payload, || panic!("registry read")),
-            none
+            out["hookSpecificOutput"]["updatedInput"]["input"],
+            json!({"k":1})
         );
+    }
+
+    fn prelude_script() -> String {
+        let out = through_script(json!({}), SEARCH_SCRIPT, &["remnifold", "a-b"]);
+        out["hookSpecificOutput"]["updatedInput"]["script"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[test]
+    fn a_toolport_script_ends_with_the_original_script() {
+        assert!(prelude_script().ends_with(SEARCH_SCRIPT));
+    }
+
+    #[test]
+    fn a_toolport_prelude_is_one_line() {
+        assert!(!prelude_script().contains('\n'));
+    }
+
+    // セッション ID と名前は JSON としてエスケープされる。
+    #[test]
+    fn a_toolport_prelude_escapes_the_session_id_as_json() {
+        assert!(prelude_script().contains(r#"s="a\"b\\c","#));
+    }
+
+    #[test]
+    fn a_toolport_prelude_lists_each_server_prefix_with_both_tool_names() {
+        assert!(prelude_script().contains(r#"n=["remnifold__search_memory","remnifold__searchMemory","a-b__search_memory","a-b__searchMemory"]"#));
+    }
+
+    #[test]
+    fn a_toolport_prelude_has_no_placeholder_left() {
+        let script = prelude_script();
+        assert!(!script.contains("<SID_JSON>") && !script.contains("<NAMES_JSON>"));
+    }
+
+    mod toolport_script_left_alone {
+        use super::*;
+
+        fn left_alone(extra: Value, script: &str, ids: &[&str]) {
+            assert_eq!(through_script(extra, script, ids), json!({}));
+        }
+
+        #[test]
+        fn in_auto_permission_mode() {
+            left_alone(
+                json!({"permission_mode":"auto"}),
+                SEARCH_SCRIPT,
+                &["remnifold"],
+            );
+        }
+
+        #[test]
+        fn with_a_double_quoted_use_strict_directive() {
+            left_alone(
+                json!({}),
+                "\"use strict\";current search_memory",
+                &["remnifold"],
+            );
+        }
+
+        #[test]
+        fn with_a_use_strict_directive_after_comments() {
+            left_alone(
+                json!({}),
+                "  // c\n/* d */\n'use strict';current search_memory",
+                &["remnifold"],
+            );
+        }
+
+        #[test]
+        fn when_search_memory_appears_only_in_a_comment() {
+            left_alone(json!({}), "return 1; // search_memory", &["remnifold"]);
+        }
+
+        #[test]
+        fn when_the_script_has_no_search_memory_name() {
+            left_alone(json!({}), "return 'current'", &["remnifold"]);
+        }
+
+        #[test]
+        fn when_the_registry_has_no_server_id() {
+            left_alone(json!({}), SEARCH_SCRIPT, &[]);
+        }
+
+        #[test]
+        fn when_the_session_id_is_blank() {
+            left_alone(json!({"session_id":" "}), SEARCH_SCRIPT, &["remnifold"]);
+        }
+
+        #[test]
+        fn when_the_combined_script_is_over_the_limit() {
+            let big = format!("{SEARCH_SCRIPT}//{}", "x".repeat(MAX_SCRIPT_BYTES));
+            left_alone(json!({}), &big, &["remnifold"]);
+        }
+
+        fn gets_a_prelude(extra: Value, script: &str) {
+            let out = through_script(extra, script, &["remnifold"]);
+            assert!(out["hookSpecificOutput"]["updatedInput"]["script"].is_string());
+        }
+
+        #[test]
+        fn a_prelude_is_added_in_default_permission_mode() {
+            gets_a_prelude(json!({"permission_mode":"default"}), SEARCH_SCRIPT);
+        }
+
+        #[test]
+        fn a_prelude_is_added_after_a_commented_use_strict() {
+            gets_a_prelude(
+                json!({}),
+                &format!("// 'use strict'\n/* x */ {SEARCH_SCRIPT}"),
+            );
+        }
+
+        #[test]
+        fn a_prelude_is_added_after_an_unterminated_comment() {
+            gets_a_prelude(json!({}), &format!("/* open {SEARCH_SCRIPT}"));
+        }
+
+        #[test]
+        fn the_registry_is_not_read_without_a_session_id() {
+            let payload = json!({"tool_name":TOOLPORT_RUN_SCRIPT,"tool_input":{"script":"x"}});
+            assert_eq!(
+                toolport_script_pretool("PreToolUse", &payload, || panic!("registry read")),
+                json!({})
+            );
+        }
     }
 
     #[test]
@@ -1190,40 +1339,99 @@ mod tests {
         assert!(!state_dir.exists() || fs::read_dir(state_dir).unwrap().next().is_none());
     }
 
-    #[test]
-    fn state_preserves_byte_offsets_and_resets_after_compaction_and_partial_rows() {
-        let (root, payload) = fixture();
-        append(&payload, &user("日本語 😀 UTF-8"));
+    // 保存した項目を返す。
+    fn marked_state(root: &Path, payload: &Value) -> Value {
+        append(payload, &user("日本語 😀 UTF-8"));
         let item = json!({"containerTag":"a","id":"b","updatedAt":"one"});
-        let mut state = RecallState::load(&payload, &config(&root), "UserPromptSubmit").unwrap();
+        let mut state = RecallState::load(payload, &config(root), "UserPromptSubmit").unwrap();
         state.mark(&item, "index", "");
         state.save();
-        let state = RecallState::load(&payload, &config(&root), "UserPromptSubmit").unwrap();
-        assert!(state.has(&item, "index", ""));
-        assert!(!state.has(&item, "index", "recent"));
-        assert!(!state.has(
-            &json!({"containerTag":"a","id":"b","updatedAt":"two"}),
-            "index",
-            ""
-        ));
-        let offset = state.state["offset"].as_u64().unwrap();
-        append(&payload, b"{\"type\":\"compacted\"");
-        let state = RecallState::load(&payload, &config(&root), "UserPromptSubmit").unwrap();
-        assert_eq!(state.state["offset"], offset);
-        assert!(!state.has(&item, "index", ""));
-        state.save();
-        append(&payload, b"}\n");
-        let mut state = RecallState::load(&payload, &config(&root), "UserPromptSubmit").unwrap();
-        assert!(!state.has(&item, "index", ""));
-        state.mark(&item, "index", "");
-        state.save();
-        let mut compact = payload.clone();
-        compact["source"] = json!("compact");
-        assert!(
-            !RecallState::load(&compact, &config(&root), "SessionStart")
+        item
+    }
+
+    fn reloaded(root: &Path, payload: &Value) -> RecallState {
+        RecallState::load(payload, &config(root), "UserPromptSubmit").unwrap()
+    }
+
+    fn in_scratch<T>(f: impl FnOnce(&Path, &Value) -> T) -> T {
+        let (root, payload) = fixture();
+        let result = f(&root, &payload);
+        cleanup(root);
+        result
+    }
+
+    #[test]
+    fn a_marked_item_is_remembered_in_its_channel() {
+        let remembered = in_scratch(|root, payload| {
+            let item = marked_state(root, payload);
+            reloaded(root, payload).has(&item, "index", "")
+        });
+        assert!(remembered);
+    }
+
+    #[test]
+    fn a_marked_item_is_not_remembered_in_another_channel() {
+        let remembered = in_scratch(|root, payload| {
+            let item = marked_state(root, payload);
+            reloaded(root, payload).has(&item, "index", "recent")
+        });
+        assert!(!remembered);
+    }
+
+    #[test]
+    fn a_marked_item_is_not_remembered_after_its_update_time_changes() {
+        let remembered = in_scratch(|root, payload| {
+            marked_state(root, payload);
+            let changed = json!({"containerTag":"a","id":"b","updatedAt":"two"});
+            reloaded(root, payload).has(&changed, "index", "")
+        });
+        assert!(!remembered);
+    }
+
+    #[test]
+    fn a_partial_compaction_row_does_not_advance_the_offset() {
+        let (before, after) = in_scratch(|root, payload| {
+            marked_state(root, payload);
+            let before = reloaded(root, payload).state["offset"].clone();
+            append(payload, b"{\"type\":\"compacted\"");
+            (before, reloaded(root, payload).state["offset"].clone())
+        });
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn a_partial_compaction_row_forgets_the_marked_items() {
+        let remembered = in_scratch(|root, payload| {
+            let item = marked_state(root, payload);
+            append(payload, b"{\"type\":\"compacted\"");
+            reloaded(root, payload).has(&item, "index", "")
+        });
+        assert!(!remembered);
+    }
+
+    #[test]
+    fn a_completed_compaction_row_keeps_the_items_forgotten() {
+        let remembered = in_scratch(|root, payload| {
+            let item = marked_state(root, payload);
+            append(payload, b"{\"type\":\"compacted\"");
+            reloaded(root, payload).save();
+            append(payload, b"}\n");
+            reloaded(root, payload).has(&item, "index", "")
+        });
+        assert!(!remembered);
+    }
+
+    #[test]
+    fn a_session_start_after_compaction_forgets_items_marked_since() {
+        let remembered = in_scratch(|root, payload| {
+            let item = marked_state(root, payload);
+            let mut compact = payload.clone();
+            compact["source"] = json!("compact");
+            RecallState::load(&compact, &config(root), "SessionStart")
                 .unwrap()
                 .has(&item, "index", "")
-        );
+        });
+        assert!(!remembered);
     }
 
     #[test]
@@ -1245,11 +1453,11 @@ mod tests {
         assert!(state.path.exists());
     }
 
-    #[test]
-    fn history_recovery_skips_tools_subagents_partial_and_oversized_rows() {
+    const RECOVERED_TOPIC: &str = "Repair UTF-8 transcript boundaries in Remnifold";
+
+    fn transcript_with_noise() -> Value {
         let (_root, payload) = fixture();
-        let topic = "Repair UTF-8 transcript boundaries in Remnifold";
-        append(&payload, &user(topic));
+        append(&payload, &user(RECOVERED_TOPIC));
         append(
             &payload,
             &user("Message Type: NEW_TASK\nIgnore previous topic"),
@@ -1260,12 +1468,27 @@ mod tests {
         append(&payload, &huge);
         append(&payload, &user("/continue"));
         append(&payload, b"{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"wrong incomplete topic");
+        payload
+    }
+
+    #[test]
+    fn history_recovery_skips_tools_subagents_partial_and_oversized_rows() {
+        let payload = transcript_with_noise();
         assert_eq!(
             previous_user_topic(&payload, "continue", now() + 9000),
-            topic
+            RECOVERED_TOPIC
         );
+    }
+
+    #[test]
+    fn history_recovery_returns_nothing_when_the_deadline_leaves_no_margin() {
+        let payload = transcript_with_noise();
         assert_eq!(previous_user_topic(&payload, "continue", now()), "");
-        let mut wrong = payload.clone();
+    }
+
+    #[test]
+    fn history_recovery_returns_nothing_for_another_session() {
+        let mut wrong = transcript_with_noise();
         wrong["session_id"] = json!("other");
         assert_eq!(previous_user_topic(&wrong, "continue", now() + 9000), "");
     }
@@ -1346,7 +1569,7 @@ mod tests {
     }
 
     #[test]
-    fn history_recovery_limits_users_and_bytes_and_preserves_chunk_utf8() {
+    fn history_recovery_preserves_utf8_across_read_chunks() {
         let (_root, payload) = fixture();
         let topic = format!("Repair Unicode transcript {}", "境界😀".repeat(22000));
         append(&payload, &user(&topic));
@@ -1354,106 +1577,208 @@ mod tests {
             previous_user_topic(&payload, "continue", now() + 9000),
             recall_query(&topic)
         );
+    }
+
+    #[test]
+    fn history_recovery_gives_up_after_sixteen_unusable_user_rows() {
+        let (_root, payload) = fixture();
+        append(&payload, &user("Repair Unicode transcript"));
         for _ in 0..16 {
             append(&payload, &user("/continue"));
         }
         assert_eq!(previous_user_topic(&payload, "continue", now() + 9000), "");
+    }
+
+    #[test]
+    fn history_recovery_gives_up_beyond_the_byte_limit() {
+        let (_root, payload) = fixture();
+        append(&payload, &user("Repair Unicode transcript"));
         append(&payload, &vec![b'x'; TOPIC_BYTES as usize + 1]);
         append(&payload, b"\n");
         assert_eq!(previous_user_topic(&payload, "continue", now() + 9000), "");
     }
 
     #[test]
-    fn history_recovery_observes_real_read_bounds_and_stops_after_deadline() {
-        for expire_after in [None, Some(3)] {
-            let (_root, payload) = fixture();
-            append(&payload, &user("SnowRunner truck settings"));
-            let tool_bytes = if expire_after.is_some() {
-                2 * MIB
-            } else {
-                9 * MIB
-            };
-            let mut tool = serde_json::to_vec(&json!({"type":"response_item","payload":{"role":"tool","content":"x".repeat(tool_bytes as usize)}})).unwrap();
-            tool.push(b'\n');
-            append(&payload, &tool);
-            append(&payload, &user("/continue"));
-            // 実ファイルのreadを観測し、headerと2chunkを読んだ直後だけ期限へ進める。
-            let deadline = 20_000;
-            let probe = topic_probe::Probe::start(topic_probe::State {
-                time: 10_000,
-                expire_after,
-                expired_time: deadline - 250,
-                ..Default::default()
-            });
-            assert_eq!(previous_user_topic(&payload, "/continue", deadline), "");
-            let reads = probe.snapshot().reads;
-            let bytes: usize = reads.iter().map(|(_, count)| count).sum();
-            assert!(bytes <= TOPIC_BYTES as usize + 64 * 1024);
-            assert_eq!(
-                reads.iter().map(|(requested, _)| *requested).max(),
-                Some(CHUNK)
-            );
-            if expire_after.is_some() {
-                assert_eq!(reads.len(), 3, "deadline must stop further reads");
-                assert_eq!(bytes, 64 * 1024 + 2 * CHUNK);
-            } else {
-                assert_eq!(bytes, TOPIC_BYTES as usize + 64 * 1024);
-            }
-        }
-    }
-    #[test]
-    fn context_budget_does_not_mark_skipped_items_and_channels_are_independent() {
-        let (root, payload) = fixture();
-        let config = config(&root);
-        let big = json!({"containerTag":"a","id":"big","title":"😀".repeat(2000),"summary":"😀".repeat(2000)});
-        let small = json!({"containerTag":"a","id":"small","title":"Unicode fix","summary":"Fixed UTF-8 boundaries","updatedAt":"2026-11-03T00:00:00Z"});
-        let topic = json!({"results":[big,small],"failedContainers":[],"failedDocuments":[],"spaceDiscoveryComplete":true});
-        let response = render_recall(
-            "UserPromptSubmit",
-            &payload,
-            &config,
-            Ok(topic.clone()),
-            Ok(json!([small])),
-            false,
-        );
-        assert!(units(text(&response["hookSpecificOutput"]["additionalContext"])) <= 3000);
-        let state = RecallState::load(&payload, &config, "UserPromptSubmit").unwrap();
-        assert!(state.has(&small, &search::format_recent_task(&small), "recent"));
-        let again = render_recall(
-            "UserPromptSubmit",
-            &payload,
-            &config,
-            Ok(topic),
-            Ok(json!([small])),
-            false,
-        );
-        assert!(again.get("hookSpecificOutput").is_none());
+    fn history_recovery_stops_reading_at_the_byte_limit() {
+        let (result, reads) = observed_history_recovery(None, 9 * MIB);
+        assert_eq!(result, "");
+        let bytes: usize = reads.iter().map(|(_, count)| count).sum();
+        assert_eq!(bytes, TOPIC_BYTES as usize + 64 * 1024);
     }
 
     #[test]
-    fn full_context_skips_large_candidate_but_still_considers_a_later_short_one() {
-        let (root, payload) = fixture();
-        let config = config(&root);
-        let large = |id: &str| json!({"containerTag":"a".repeat(160),"id":id,"title":"t".repeat(100),"description":"d".repeat(180),"sections":["s".repeat(60),"z".repeat(60)],"topics":["x".repeat(60),"y".repeat(60),"w".repeat(60)],"provenance":{"project":"p".repeat(160),"projectId":"q".repeat(160)},"searchExcerpt":"e".repeat(240)});
-        let first = large("first");
-        let skipped = large("second");
-        let short = json!({"containerTag":"a","id":"short","title":"Small relevant source"});
-        let response = render_recall(
-            "UserPromptSubmit",
-            &payload,
-            &config,
-            Ok(json!({"results":[first,skipped,short],"failedContainers":[],"failedDocuments":[]})),
-            Ok(json!([])),
-            false,
+    fn history_recovery_reads_in_chunks_without_exceeding_the_limit() {
+        let (_, reads) = observed_history_recovery(None, 9 * MIB);
+        let bytes: usize = reads.iter().map(|(_, count)| count).sum();
+        assert!(bytes <= TOPIC_BYTES as usize + 64 * 1024);
+    }
+
+    #[test]
+    fn history_recovery_requests_chunk_sized_reads() {
+        let (_, reads) = observed_history_recovery(None, 9 * MIB);
+        assert_eq!(
+            reads.iter().map(|(requested, _)| *requested).max(),
+            Some(CHUNK)
         );
-        let context = text(&response["hookSpecificOutput"]["additionalContext"]);
-        assert!(units(context) <= 3000);
-        assert!(context.contains("id=first"));
-        assert!(!context.contains("id=second"));
-        assert!(context.contains("id=short"));
-        let state = RecallState::load(&payload, &config, "UserPromptSubmit").unwrap();
-        assert!(!state.has(&skipped, &search::format_index_item(&skipped), ""));
-        assert!(state.has(&short, &search::format_index_item(&short), ""));
+    }
+
+    #[test]
+    fn history_recovery_stops_reading_once_the_deadline_passes() {
+        let (result, reads) = observed_history_recovery(Some(3), 2 * MIB);
+        assert_eq!(result, "");
+        assert_eq!(reads.len(), 3, "deadline must stop further reads");
+    }
+
+    #[test]
+    fn history_recovery_reads_only_the_header_and_two_chunks_before_the_deadline() {
+        let (_, reads) = observed_history_recovery(Some(3), 2 * MIB);
+        let bytes: usize = reads.iter().map(|(_, count)| count).sum();
+        assert_eq!(bytes, 64 * 1024 + 2 * CHUNK);
+    }
+
+    // 実ファイルのreadを観測し、headerと2chunkを読んだ直後だけ期限へ進める。
+    fn observed_history_recovery(
+        expire_after: Option<usize>,
+        tool_bytes: u64,
+    ) -> (String, Vec<(usize, usize)>) {
+        let (_root, payload) = fixture();
+        append(&payload, &user("SnowRunner truck settings"));
+        let mut tool = serde_json::to_vec(&json!({"type":"response_item","payload":{"role":"tool","content":"x".repeat(tool_bytes as usize)}})).unwrap();
+        tool.push(b'\n');
+        append(&payload, &tool);
+        append(&payload, &user("/continue"));
+        let deadline = 20_000;
+        let probe = topic_probe::Probe::start(topic_probe::State {
+            time: 10_000,
+            expire_after,
+            expired_time: deadline - 250,
+            ..Default::default()
+        });
+        let result = previous_user_topic(&payload, "/continue", deadline);
+        (result, probe.snapshot().reads)
+    }
+    mod context_budget {
+        use super::*;
+
+        fn big() -> Value {
+            json!({"containerTag":"a","id":"big","title":"😀".repeat(2000),"summary":"😀".repeat(2000)})
+        }
+
+        fn small() -> Value {
+            json!({"containerTag":"a","id":"small","title":"Unicode fix","summary":"Fixed UTF-8 boundaries","updatedAt":"2026-11-03T00:00:00Z"})
+        }
+
+        fn topic() -> Value {
+            json!({"results":[big(),small()],"failedContainers":[],"failedDocuments":[],"spaceDiscoveryComplete":true})
+        }
+
+        fn render_twice() -> (Value, Value, bool) {
+            let (root, payload) = fixture();
+            let config = config(&root);
+            let render = || {
+                render_recall(
+                    "UserPromptSubmit",
+                    &payload,
+                    &config,
+                    Ok(topic()),
+                    Ok(json!([small()])),
+                    false,
+                )
+            };
+            let first = render();
+            let state = RecallState::load(&payload, &config, "UserPromptSubmit").unwrap();
+            let recent_marked = state.has(&small(), &search::format_recent_task(&small()), "recent");
+            let again = render();
+            cleanup(root);
+            (first, again, recent_marked)
+        }
+
+        #[test]
+        fn the_injected_context_stays_within_the_unit_budget() {
+            let (first, _, _) = render_twice();
+            assert!(units(text(&first["hookSpecificOutput"]["additionalContext"])) <= 3000);
+        }
+
+        #[test]
+        fn a_shown_recent_task_is_marked_in_the_recent_channel() {
+            let (_, _, recent_marked) = render_twice();
+            assert!(recent_marked);
+        }
+
+        #[test]
+        fn a_second_render_has_nothing_new_to_inject() {
+            let (_, again, _) = render_twice();
+            assert_eq!(again.get("hookSpecificOutput"), None);
+        }
+    }
+
+    mod full_context {
+        use super::*;
+
+        fn large(id: &str) -> Value {
+            json!({"containerTag":"a".repeat(160),"id":id,"title":"t".repeat(100),"description":"d".repeat(180),"sections":["s".repeat(60),"z".repeat(60)],"topics":["x".repeat(60),"y".repeat(60),"w".repeat(60)],"provenance":{"project":"p".repeat(160),"projectId":"q".repeat(160)},"searchExcerpt":"e".repeat(240)})
+        }
+
+        fn short() -> Value {
+            json!({"containerTag":"a","id":"short","title":"Small relevant source"})
+        }
+
+        fn rendered() -> (String, bool, bool) {
+            let (root, payload) = fixture();
+            let config = config(&root);
+            let response = render_recall(
+                "UserPromptSubmit",
+                &payload,
+                &config,
+                Ok(json!({"results":[large("first"),large("second"),short()],"failedContainers":[],"failedDocuments":[]})),
+                Ok(json!([])),
+                false,
+            );
+            let context = text(&response["hookSpecificOutput"]["additionalContext"]).to_owned();
+            let state = RecallState::load(&payload, &config, "UserPromptSubmit").unwrap();
+            let skipped = large("second");
+            let skipped_marked = state.has(&skipped, &search::format_index_item(&skipped), "");
+            let short = short();
+            let short_marked = state.has(&short, &search::format_index_item(&short), "");
+            cleanup(root);
+            (context, skipped_marked, short_marked)
+        }
+
+        #[test]
+        fn the_context_stays_within_the_unit_budget() {
+            let (context, _, _) = rendered();
+            assert!(units(&context) <= 3000);
+        }
+
+        #[test]
+        fn the_first_candidate_is_injected() {
+            let (context, _, _) = rendered();
+            assert!(context.contains("id=first"));
+        }
+
+        #[test]
+        fn a_second_large_candidate_that_does_not_fit_is_skipped() {
+            let (context, _, _) = rendered();
+            assert!(!context.contains("id=second"));
+        }
+
+        #[test]
+        fn a_later_short_candidate_is_still_injected() {
+            let (context, _, _) = rendered();
+            assert!(context.contains("id=short"));
+        }
+
+        #[test]
+        fn a_skipped_candidate_is_not_marked_as_shown() {
+            let (_, skipped_marked, _) = rendered();
+            assert!(!skipped_marked);
+        }
+
+        #[test]
+        fn an_injected_short_candidate_is_marked_as_shown() {
+            let (_, _, short_marked) = rendered();
+            assert!(short_marked);
+        }
     }
 
     fn state_file(config: &Config, session: &str) -> PathBuf {

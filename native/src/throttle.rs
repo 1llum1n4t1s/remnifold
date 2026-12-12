@@ -140,18 +140,30 @@ mod tests {
     }
 
     #[test]
-    fn retry_delay_honors_retry_after_only_when_it_fits() {
-        // Retry-After が締切に収まるなら、その時間（+小さなジッター）を待つ。
+    fn a_retry_after_that_fits_the_deadline_is_waited_with_a_little_jitter() {
         let d = retry_delay(0, Some(2000), 8000).unwrap();
         assert!((2000..2100).contains(&d));
-        // 収まらない固定 10 秒は待てないため、短いバックオフに切り替える。
+    }
+
+    #[test]
+    fn a_retry_after_that_does_not_fit_falls_back_to_a_short_backoff() {
         let d = retry_delay(0, Some(10_000), 8000).unwrap();
         assert!((600..900).contains(&d));
-        // 試行ごとにバックオフが伸びる。
+    }
+
+    #[test]
+    fn the_backoff_grows_with_each_attempt() {
         let d = retry_delay(1, None, 8000).unwrap();
         assert!((1200..1500).contains(&d));
-        // 待った後に最低限の試行時間が残らないなら再試行しない。
+    }
+
+    #[test]
+    fn no_retry_when_too_little_time_remains_after_waiting() {
         assert!(retry_delay(0, None, 1500).is_none());
+    }
+
+    #[test]
+    fn no_retry_when_the_deadline_is_nearly_over() {
         assert!(retry_delay(0, None, 100).is_none());
     }
 
@@ -227,12 +239,47 @@ mod tests {
     }
 
     #[test]
-    fn only_transient_statuses_retry() {
-        for status in [429, 502, 503, 504] {
-            assert!(retryable_status(Some(status)));
-        }
-        for status in [None, Some(400), Some(401), Some(404), Some(500)] {
-            assert!(!retryable_status(status));
-        }
+    fn too_many_requests_retries() {
+        assert!(retryable_status(Some(429)));
+    }
+
+    #[test]
+    fn a_bad_gateway_retries() {
+        assert!(retryable_status(Some(502)));
+    }
+
+    #[test]
+    fn service_unavailable_retries() {
+        assert!(retryable_status(Some(503)));
+    }
+
+    #[test]
+    fn a_gateway_timeout_retries() {
+        assert!(retryable_status(Some(504)));
+    }
+
+    #[test]
+    fn no_status_does_not_retry() {
+        assert!(!retryable_status(None));
+    }
+
+    #[test]
+    fn a_client_error_does_not_retry() {
+        assert!(!retryable_status(Some(400)));
+    }
+
+    #[test]
+    fn unauthorized_does_not_retry() {
+        assert!(!retryable_status(Some(401)));
+    }
+
+    #[test]
+    fn not_found_does_not_retry() {
+        assert!(!retryable_status(Some(404)));
+    }
+
+    #[test]
+    fn an_internal_server_error_does_not_retry() {
+        assert!(!retryable_status(Some(500)));
     }
 }

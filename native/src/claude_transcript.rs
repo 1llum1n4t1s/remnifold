@@ -525,64 +525,127 @@ mod tests {
         .concat()
     }
 
-    #[test]
-    fn extracts_human_requests_and_final_text_without_internal_rows() {
-        let (transcript, title) = parse_str(&fixture());
-        assert_eq!(title, "新しいタイトル");
-        assert_eq!(transcript.turns.len(), 1);
-        let turn = &transcript.turns[0];
-        assert_eq!(turn.user, "依頼A");
-        assert!(turn.assistant.starts_with("最終回答1\n最終回答2 "));
-        assert!(!turn.assistant.contains("sk-secret-value"));
-        assert_eq!(transcript.redactions, 1);
-        for leaked in [
-            "内部思考",
-            "途中経過",
-            "ツール出力",
-            "重複",
-            "メタ",
-            "サブエージェント",
-            "別セッション",
-            "注入",
-        ] {
-            assert!(
-                !turn.user.contains(leaked) && !turn.assistant.contains(leaked),
-                "{leaked}"
-            );
+    mod fixture_extraction {
+        use super::*;
+
+        #[test]
+        fn the_last_custom_title_wins() {
+            assert_eq!(parse_str(&fixture()).1, "新しいタイトル");
+        }
+
+        #[test]
+        fn only_the_human_request_with_an_answer_becomes_a_turn() {
+            let turns: Vec<_> = parse_str(&fixture())
+                .0
+                .turns
+                .into_iter()
+                .map(|t| t.user)
+                .collect();
+            assert_eq!(turns, vec!["依頼A"]);
+        }
+
+        #[test]
+        fn the_answer_joins_the_text_blocks_of_the_last_message() {
+            let turn = parse_str(&fixture()).0.turns.remove(0);
+            assert_eq!(turn.assistant, "最終回答1\n最終回答2 [REDACTED]");
+        }
+
+        #[test]
+        fn a_known_secret_is_counted_once() {
+            assert_eq!(parse_str(&fixture()).0.redactions, 1);
+        }
+
+        #[test]
+        fn internal_rows_never_reach_the_turn() {
+            let turn = parse_str(&fixture()).0.turns.remove(0);
+            let leaked: Vec<_> = [
+                "内部思考",
+                "途中経過",
+                "ツール出力",
+                "重複",
+                "メタ",
+                "サブエージェント",
+                "別セッション",
+                "注入",
+            ]
+            .into_iter()
+            .filter(|l| turn.user.contains(l) || turn.assistant.contains(l))
+            .collect();
+            assert_eq!(leaked, Vec::<&str>::new());
         }
     }
 
-    #[test]
-    fn notifications_append_continuation_turns_without_changing_saved_turns() {
-        let before = parse_str(&fixture()).0;
-        let appended = format!(
-            "{}{}{}{}{}",
-            fixture(),
-            row(
-                json!({"type":"user","sessionId":S,"origin":{"kind":"task-notification"},"message":{"role":"user","content":"<task-notification>C:/private/path toolu_1</task-notification>"}})
-            ),
-            say("m3", json!([{"type":"text","text":"通知後の報告"}])),
-            human("依頼B"),
-            say("m4", json!([{"type":"text","text":"回答B"}])),
-        );
-        let after = parse_str(&appended).0;
-        assert_eq!(after.turns[0].user, before.turns[0].user);
-        assert_eq!(after.turns[0].assistant, before.turns[0].assistant);
-        assert_eq!(after.turns.len(), 3);
-        assert_eq!(after.turns[1].user, CONTINUATION_LABEL);
-        assert_eq!(after.turns[1].assistant, "通知後の報告");
-        assert!(!after.turns[1].user.contains("private"));
-        assert_eq!(
-            (
-                after.turns[2].user.as_str(),
-                after.turns[2].assistant.as_str()
-            ),
-            ("依頼B", "回答B")
-        );
+    mod notification_continuation {
+        use super::*;
+
+        fn appended() -> Vec<Turn> {
+            let input = format!(
+                "{}{}{}{}{}",
+                fixture(),
+                row(
+                    json!({"type":"user","sessionId":S,"origin":{"kind":"task-notification"},"message":{"role":"user","content":"<task-notification>C:/private/path toolu_1</task-notification>"}})
+                ),
+                say("m3", json!([{"type":"text","text":"通知後の報告"}])),
+                human("依頼B"),
+                say("m4", json!([{"type":"text","text":"回答B"}])),
+            );
+            parse_str(&input).0.turns
+        }
+
+        fn pair(t: &Turn) -> (&str, &str) {
+            (t.user.as_str(), t.assistant.as_str())
+        }
+
+        #[test]
+        fn the_saved_turn_is_unchanged() {
+            let before = parse_str(&fixture()).0.turns;
+            let after = appended();
+            assert_eq!(pair(&after[0]), pair(&before[0]));
+        }
+
+        #[test]
+        fn there_are_three_turns() {
+            assert_eq!(appended().len(), 3);
+        }
+
+        #[test]
+        fn a_notification_becomes_a_continuation_turn() {
+            let turns = appended();
+            assert_eq!(pair(&turns[1]), (CONTINUATION_LABEL, "通知後の報告"));
+        }
+
+        #[test]
+        fn the_next_human_request_is_a_normal_turn() {
+            let turns = appended();
+            assert_eq!(pair(&turns[2]), ("依頼B", "回答B"));
+        }
     }
 
-    #[test]
-    fn legacy_rows_without_origin_and_command_wrappers_are_classified() {
+    mod legacy_rows {
+        use super::*;
+
+        fn turns() -> Vec<Turn> {
+            legacy_turns()
+        }
+
+        #[test]
+        fn there_are_two_turns() {
+            assert_eq!(turns().len(), 2);
+        }
+
+        #[test]
+        fn a_row_without_origin_is_a_human_request() {
+            assert_eq!(turns()[0].user, "旧形式の依頼");
+        }
+
+        #[test]
+        fn a_compact_summary_starts_a_continuation_turn() {
+            let t = &turns()[1];
+            assert_eq!((t.user.as_str(), t.assistant.as_str()), (CONTINUATION_LABEL, "続き"));
+        }
+    }
+
+    fn legacy_turns() -> Vec<Turn> {
         let input = [
             row(json!({"type":"user","sessionId":S,"message":{"role":"user","content":"旧形式の依頼"}})),
             say("a", json!([{"type":"text","text":"旧形式の回答"}])),
@@ -592,11 +655,7 @@ mod tests {
             say("b", json!([{"type":"text","text":"続き"}])),
         ]
         .concat();
-        let turns = parse_str(&input).0.turns;
-        assert_eq!(turns.len(), 2);
-        assert_eq!(turns[0].user, "旧形式の依頼");
-        assert_eq!(turns[1].user, CONTINUATION_LABEL);
-        assert_eq!(turns[1].assistant, "続き");
+        parse_str(&input).0.turns
     }
 
     fn with_events(input: &str) -> (Transcript, Vec<SessionEvent>) {
@@ -658,46 +717,84 @@ mod tests {
         .concat()
     }
 
-    #[test]
-    fn events_leave_turns_identical_and_follow_extraction_rules() {
-        let base = fixture();
-        let mixed = [event_rows(), base.clone()].concat();
-        let interleaved = format!(
-            "{}{}{}",
-            &base[..base.find('\n').unwrap() + 1],
-            event_rows(),
-            &base[base.find('\n').unwrap() + 1..]
-        );
-        let plain = parse_str(&base).0;
-        for input in [&mixed, &interleaved] {
-            let (t, _) = with_events(input);
-            assert_eq!(t.turns.len(), plain.turns.len());
-            for (a, b) in t.turns.iter().zip(&plain.turns) {
-                assert_eq!(
-                    (&a.user, &a.assistant, &a.source_timestamp),
-                    (&b.user, &b.assistant, &b.source_timestamp)
-                );
-            }
-            assert_eq!(parse_str(input).0.turns.len(), plain.turns.len());
+    mod event_rows_with_turns {
+        use super::*;
+
+        fn mixed() -> String {
+            [event_rows(), fixture()].concat()
         }
-        let (_, events) = with_events(&mixed);
-        let keys: Vec<_> = events
-            .iter()
-            .map(|e| (e.kind.as_str(), e.key.as_str()))
-            .collect();
-        assert_eq!(
-            keys,
-            [
-                ("compaction", "c1"),
-                ("message", "q1"),
-                ("answer", "toolu_ok")
-            ]
-        );
-        assert!(events[0].text.starts_with("継続の要約 "));
-        assert!(!events[0].text.contains("sk-secret-value"));
-        assert_eq!(events[1].text, "途中の発言\n二行目");
-        assert_eq!(events[2].qa[0].labels, ["A", "B"]);
-        assert_eq!(events[2].qa[0].answer, "A");
+
+        fn interleaved() -> String {
+            let base = fixture();
+            format!(
+                "{}{}{}",
+                &base[..base.find('\n').unwrap() + 1],
+                event_rows(),
+                &base[base.find('\n').unwrap() + 1..]
+            )
+        }
+
+        fn triples(t: &Transcript) -> Vec<(String, String, String)> {
+            t.turns
+                .iter()
+                .map(|t| (t.user.clone(), t.assistant.clone(), t.source_timestamp.clone()))
+                .collect()
+        }
+
+        #[test]
+        fn events_before_the_turns_leave_them_identical() {
+            assert_eq!(triples(&with_events(&mixed()).0), triples(&parse_str(&fixture()).0));
+        }
+
+        #[test]
+        fn events_between_the_rows_leave_the_turns_identical() {
+            assert_eq!(
+                triples(&with_events(&interleaved()).0),
+                triples(&parse_str(&fixture()).0)
+            );
+        }
+
+        #[test]
+        fn the_plain_parser_ignores_event_rows() {
+            assert_eq!(triples(&parse_str(&mixed()).0), triples(&parse_str(&fixture()).0));
+        }
+
+        #[test]
+        fn only_valid_events_are_kept_in_order() {
+            let keys: Vec<_> = with_events(&mixed())
+                .1
+                .iter()
+                .map(|e| (e.kind.as_str().to_owned(), e.key.clone()))
+                .collect();
+            assert_eq!(
+                keys,
+                [
+                    ("compaction".to_owned(), "c1".to_owned()),
+                    ("message".to_owned(), "q1".to_owned()),
+                    ("answer".to_owned(), "toolu_ok".to_owned())
+                ]
+            );
+        }
+
+        #[test]
+        fn a_compaction_summary_has_its_secret_redacted() {
+            assert_eq!(with_events(&mixed()).1[0].text, "継続の要約 [REDACTED]");
+        }
+
+        #[test]
+        fn a_queued_message_joins_its_text_blocks() {
+            assert_eq!(with_events(&mixed()).1[1].text, "途中の発言\n二行目");
+        }
+
+        #[test]
+        fn an_answer_keeps_the_option_labels() {
+            assert_eq!(with_events(&mixed()).1[2].qa[0].labels, ["A", "B"]);
+        }
+
+        #[test]
+        fn an_answer_keeps_the_chosen_answer() {
+            assert_eq!(with_events(&mixed()).1[2].qa[0].answer, "A");
+        }
     }
 
     fn human_at(text: &str, ts: &str) -> String {
@@ -712,7 +809,7 @@ mod tests {
     }
 
     #[test]
-    fn identical_mid_turn_message_is_dropped_only_near_the_human_row() {
+    fn an_identical_mid_turn_message_is_dropped_only_near_the_human_row() {
         let input = [
             human_at("続けて", "2026-11-12T00:00:00Z"),
             queued_at("near", "続けて", "2026-11-12T00:00:30Z"),
@@ -725,7 +822,10 @@ mod tests {
         let (_, events) = with_events(&input);
         let keys: Vec<_> = events.iter().map(|e| e.key.as_str()).collect();
         assert_eq!(keys, ["far", "unreadable", "other"]);
+    }
 
+    #[test]
+    fn a_mid_turn_message_within_a_second_across_offsets_is_dropped() {
         let adjacent = [
             human_at("続けて", "2026-11-12T09:00:00+09:00"),
             queued_at("same", "続けて", "2026-11-12T00:00:00.500Z"),
@@ -734,39 +834,39 @@ mod tests {
         assert!(with_events(&adjacent).1.is_empty());
     }
 
-    #[test]
-    fn epoch_secs_handles_offsets_and_rejects_garbage() {
-        assert_eq!(epoch_secs("1970-01-01T00:00:00Z"), Some(0));
-        assert_eq!(
-            epoch_secs("2026-11-12T09:00:00+09:00"),
-            epoch_secs("2026-11-12T00:00:00Z")
-        );
-        assert_eq!(
-            epoch_secs("2026-11-12T00:00:00.250Z"),
-            epoch_secs("2026-11-12T00:00:00Z")
-        );
-        assert_eq!(
-            epoch_secs("2024-03-01T00:00:00Z").unwrap()
-                - epoch_secs("2024-02-28T00:00:00Z").unwrap(),
-            2 * 86_400
-        );
-        assert_eq!(epoch_secs(""), None);
-        assert_eq!(epoch_secs("2026-13-01T00:00:00Z"), None);
-    }
+    mod meta_of_a_session_file {
+        use super::*;
 
-    #[test]
-    fn meta_requires_a_matching_main_session_row() {
-        let dir =
-            std::env::temp_dir().join(format!("remnifold-claude-meta-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("t.jsonl");
-        fs::write(&path, fixture()).unwrap();
-        let meta = read_meta(&path, S).unwrap().unwrap();
-        assert_eq!(meta["cwd"], "D:\\work");
-        assert_eq!(meta["format"], "claude");
-        assert!(read_meta(&path, "missing").unwrap().is_none());
-        assert!(read_meta(&path, "").unwrap().is_none());
-        fs::remove_dir_all(&dir).unwrap();
+        fn meta_for(session: &str) -> Option<Value> {
+            let dir = std::env::temp_dir()
+                .join(format!("remnifold-claude-meta-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("t.jsonl");
+            fs::write(&path, fixture()).unwrap();
+            let meta = read_meta(&path, session).unwrap();
+            fs::remove_dir_all(&dir).unwrap();
+            meta
+        }
+
+        #[test]
+        fn the_cwd_comes_from_the_matching_row() {
+            assert_eq!(meta_for(S).unwrap()["cwd"], "D:\\work");
+        }
+
+        #[test]
+        fn the_format_is_claude() {
+            assert_eq!(meta_for(S).unwrap()["format"], "claude");
+        }
+
+        #[test]
+        fn another_session_has_no_meta() {
+            assert_eq!(meta_for("missing"), None);
+        }
+
+        #[test]
+        fn an_empty_session_id_has_no_meta() {
+            assert_eq!(meta_for(""), None);
+        }
     }
 
     mod epoch_secs {
@@ -850,15 +950,32 @@ mod tests {
         }
 
         #[test]
-        fn a_month_outside_one_to_twelve() {
+        fn month_zero() {
             assert_eq!(epoch_secs("2026-00-12T00:00:00Z"), None);
+        }
+
+        #[test]
+        fn month_thirteen() {
             assert_eq!(epoch_secs("2026-13-12T00:00:00Z"), None);
         }
 
         #[test]
-        fn a_day_outside_one_to_thirty_one() {
+        fn day_zero() {
             assert_eq!(epoch_secs("2026-11-00T00:00:00Z"), None);
+        }
+
+        #[test]
+        fn day_thirty_two() {
             assert_eq!(epoch_secs("2026-11-32T00:00:00Z"), None);
+        }
+
+        #[test]
+        fn a_leap_year_not_divisible_by_four_hundred_has_a_leap_day() {
+            assert_eq!(
+                epoch_secs("2024-03-01T00:00:00Z").unwrap()
+                    - epoch_secs("2024-02-28T00:00:00Z").unwrap(),
+                2 * 86_400
+            );
         }
 
         #[test]
@@ -1008,6 +1125,13 @@ mod tests {
             c.question_tool_ids.insert("t1".into());
             c.user(&row(json!({"message":{"content":[{"type":"tool_result","tool_use_id":"t1"}]},"toolUseResult":good_result()})));
             assert_eq!((c.events[0].kind, c.events[0].key.as_str()), (EventKind::Answer, "t1"));
+        }
+
+        #[test]
+        fn an_answer_event_carries_the_chosen_answer() {
+            let mut c = EventCollector::default();
+            c.question_tool_ids.insert("t1".into());
+            c.user(&row(json!({"message":{"content":[{"type":"tool_result","tool_use_id":"t1"}]},"toolUseResult":good_result()})));
             assert_eq!(c.events[0].qa[0].answer, "A");
         }
 

@@ -325,18 +325,27 @@ mod tests {
             assert_eq!(parse("  ja_JP \t"), Some(Language::Japanese));
         }
         #[test]
-        fn only_the_part_before_the_first_dot_or_at_sign_counts() {
+        fn only_the_part_before_the_first_dot_counts() {
             assert_eq!(parse("en.zh_TW"), Some(Language::English));
+        }
+        #[test]
+        fn only_the_part_before_the_first_at_sign_counts() {
             assert_eq!(parse("de@zh_TW"), Some(Language::German));
         }
         #[test]
-        fn a_leading_dot_or_at_sign_leaves_nothing_to_match() {
+        fn a_leading_dot_leaves_nothing_to_match() {
             assert_eq!(parse(".UTF-8"), None);
+        }
+        #[test]
+        fn a_leading_at_sign_leaves_nothing_to_match() {
             assert_eq!(parse("@euro"), None);
         }
         #[test]
-        fn lowercase_c_and_posix_are_unset() {
+        fn a_lowercase_c_is_unset() {
             assert_eq!(parse("c"), None);
+        }
+        #[test]
+        fn a_lowercase_posix_with_an_encoding_is_unset() {
             assert_eq!(parse("posix.UTF-8"), None);
         }
         #[test]
@@ -364,8 +373,11 @@ mod tests {
             assert_eq!(parse("zh-Hant-Hans"), Some(Language::ChineseTraditional));
         }
         #[test]
-        fn a_zh_script_wins_over_a_conflicting_region() {
+        fn a_simplified_script_wins_over_a_traditional_region() {
             assert_eq!(parse("zh-Hans-TW"), Some(Language::ChineseSimplified));
+        }
+        #[test]
+        fn a_traditional_script_wins_over_a_simplified_region() {
             assert_eq!(parse("zh-Hant-SG"), Some(Language::ChineseTraditional));
         }
         #[test]

@@ -481,6 +481,48 @@ mod tests {
         }
     }
 
+    mod install_guards {
+        use super::*;
+
+        fn args(items: &[&str]) -> Vec<String> {
+            items.iter().map(|s| s.to_string()).collect()
+        }
+
+        fn failure(items: &[&str]) -> String {
+            install(&args(items)).unwrap_err().to_string()
+        }
+
+        #[test]
+        fn a_repository_name_that_is_not_owner_slash_name_is_rejected() {
+            let dir = env::temp_dir().join(format!("remnifold-install-guard-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&dir).unwrap();
+            let config = dir.join("config.json");
+            fs::write(&config, br#"{"repository":"not a repository"}"#).unwrap();
+            let code = failure(&["--version", "1.0.0", "--config", &config.to_string_lossy()]);
+            fs::remove_dir_all(&dir).unwrap();
+            assert_eq!(code, "INVALID_CONFIG");
+        }
+
+        #[test]
+        fn a_work_root_inside_the_install_root_is_rejected() {
+            let work = crate::paths::app_root().join("work");
+            assert_eq!(
+                failure(&["--version", "1.0.0", "--work-root", &work.to_string_lossy()]),
+                "INVALID_WORK_ROOT"
+            );
+        }
+
+        #[test]
+        fn a_work_root_that_contains_the_install_root_is_rejected() {
+            let work = crate::paths::app_root();
+            let work = work.parent().unwrap_or(&work);
+            assert_eq!(
+                failure(&["--version", "1.0.0", "--work-root", &work.to_string_lossy()]),
+                "INVALID_WORK_ROOT"
+            );
+        }
+    }
+
     mod blocked_code {
         use super::*;
 

@@ -9,52 +9,71 @@ const cursorState=f=>({
   lanes:f.db.prepare('SELECT kind,last_id FROM memory_organization_lane_cursors ORDER BY kind').all(),
 });
 
-test('organization days: selects only recent eligible records without moving global discovery state',async()=>{
-  const f=fixture();
+// 直近の記録2件と30日前の記録1件。直近の1件を完了、もう1件を延期として公開する。
+async function recentWindow(f) {
   const save=async(content,metadata={})=>{const r=await f.api('/v3/documents',{containerTag:'memories',content,metadata});assert.equal(r.status,201);await f.drain();return r.body.id;};
-  try {
-    const recent=await save('Recent decision and its reasons.');
-    const deferred=await save('Recent ambiguous decision.');
-    const old=await save('Old decision and its reasons.');
-    f.db.prepare("UPDATE memories SET created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-30 days') WHERE id=?").run(old);
-    const plan=f.db.prepare("EXPLAIN QUERY PLAN SELECT id FROM memories WHERE created_at>=strftime('%Y-%m-%dT%H:%M:%fZ','now',?)").all('-7 days');
-    assert.ok(plan.some(row=>String(row.detail).includes('idx_memories_created')),JSON.stringify(plan));
-    const before=cursorState(f);
+  const recent=await save('Recent decision and its reasons.');
+  const deferred=await save('Recent ambiguous decision.');
+  const old=await save('Old decision and its reasons.');
+  f.db.prepare("UPDATE memories SET created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-30 days') WHERE id=?").run(old);
+  const before=cursorState(f);
+  const first=await f.api('/v4/organize/prepare',{days:7});
+  assert.equal(first.status,200,JSON.stringify(first.body));
+  return {recent,deferred,old,before,first};
+}
+async function committedRecent(f) {
+  const state=await recentWindow(f);
+  const source=state.first.body.sources.find(item=>item.id===state.recent);
+  const later=state.first.body.sources.find(item=>item.id===state.deferred);
+  const committed=await f.api('/v4/organize/commit',{batchId:state.first.body.batchId,
+    summaries:[{ref:'s',title:'Recent conclusion',topic:'Evidence',content:'The recent decision follows from its stated reasons.',sources:[state.recent]}],
+    coverage:[{id:source.id,revision:source.revision,status:'complete',summaries:['s']},
+      {id:later.id,revision:later.revision,status:'deferred',summaries:[],memo:'Evidence is ambiguous; retry later.'}]});
+  assert.equal(committed.status,200,JSON.stringify(committed.body));
+  return state;
+}
+const withFixture=(name,run)=>test(name,async()=>{const f=fixture();try{await run(f);}finally{await f.drain();}});
 
-    const first=await f.api('/v4/organize/prepare',{days:7});
-    assert.equal(first.status,200,JSON.stringify(first.body));
-    const ids=first.body.sources.map(source=>source.id).sort();
-    assert.deepEqual(ids,[recent,deferred].sort());
-    assert.deepEqual(cursorState(f),before);
-
-    const source=first.body.sources.find(item=>item.id===recent);
-    const later=first.body.sources.find(item=>item.id===deferred);
-    const committed=await f.api('/v4/organize/commit',{batchId:first.body.batchId,
-      summaries:[{ref:'s',title:'Recent conclusion',topic:'Evidence',content:'The recent decision follows from its stated reasons.',sources:[recent]}],
-      coverage:[{id:source.id,revision:source.revision,status:'complete',summaries:['s']},
-        {id:later.id,revision:later.revision,status:'deferred',summaries:[],memo:'Evidence is ambiguous; retry later.'}]});
-    assert.equal(committed.status,200,JSON.stringify(committed.body));
-
-    // 完了済み原本・新しい要約・延期中の記録は、同じ実行の次の prepare に出ない。
-    const second=await f.api('/v4/organize/prepare',{days:7});
-    assert.equal(second.status,200,JSON.stringify(second.body));
-    assert.deepEqual(second.body.sources,[]);
-    assert.equal(second.body.group,undefined);
-    assert.deepEqual(second.body.range,{cursor:null,exhausted:true});
-    assert.deepEqual(cursorState(f),before);
-
-    // 範囲を広げると古い記録だけが対象になる。
-    const wide=await f.api('/v4/organize/prepare',{days:60});
-    assert.equal(wide.status,200,JSON.stringify(wide.body));
-    assert.deepEqual(wide.body.sources.map(item=>item.id),[old]);
-    assert.deepEqual(cursorState(f),before);
-
-    // 従来の {} prepare は全体カーソルを従来どおり進める。
-    f.db.prepare('DELETE FROM memory_organization_leases').run();
-    const plain=await f.api('/v4/organize/prepare',{});
-    assert.equal(plain.status,200,JSON.stringify(plain.body));
-    assert.ok(JSON.stringify(cursorState(f))!==JSON.stringify(before));
-  } finally {await f.drain();}
+withFixture('organization days: the created_at index serves the range query',async f=>{
+  const plan=f.db.prepare("EXPLAIN QUERY PLAN SELECT id FROM memories WHERE created_at>=strftime('%Y-%m-%dT%H:%M:%fZ','now',?)").all('-7 days');
+  assert.ok(plan.some(row=>String(row.detail).includes('idx_memories_created')),JSON.stringify(plan));
+});
+withFixture('organization days: the first prepare selects only the recent eligible records',async f=>{
+  const {first,recent,deferred}=await recentWindow(f);
+  assert.deepEqual(first.body.sources.map(source=>source.id).sort(),[recent,deferred].sort());
+});
+withFixture('organization days: the first prepare leaves the global discovery state unchanged',async f=>{
+  const {before}=await recentWindow(f);
+  assert.deepEqual(cursorState(f),before);
+});
+// 完了済み原本・新しい要約・延期中の記録は、同じ実行の次の prepare に出ない。
+withFixture('organization days: the next prepare after commit returns no sources, no group and an exhausted range',async f=>{
+  await committedRecent(f);
+  const second=await f.api('/v4/organize/prepare',{days:7});
+  assert.deepEqual({status:second.status,sources:second.body.sources,group:second.body.group,range:second.body.range},{status:200,sources:[],group:undefined,range:{cursor:null,exhausted:true}});
+});
+withFixture('organization days: the next prepare after commit leaves the global discovery state unchanged',async f=>{
+  const {before}=await committedRecent(f);
+  await f.api('/v4/organize/prepare',{days:7});
+  assert.deepEqual(cursorState(f),before);
+});
+// 範囲を広げると古い記録だけが対象になる。
+withFixture('organization days: widening to 60 days selects only the old record',async f=>{
+  const {old}=await committedRecent(f);
+  const wide=await f.api('/v4/organize/prepare',{days:60});
+  assert.deepEqual({status:wide.status,ids:wide.body.sources.map(item=>item.id)},{status:200,ids:[old]});
+});
+withFixture('organization days: widening to 60 days leaves the global discovery state unchanged',async f=>{
+  const {before}=await committedRecent(f);
+  await f.api('/v4/organize/prepare',{days:60});
+  assert.deepEqual(cursorState(f),before);
+});
+// 従来の {} prepare は全体カーソルを従来どおり進める。
+withFixture('organization days: a plain {} prepare still advances the global discovery state',async f=>{
+  const {before}=await committedRecent(f);
+  f.db.prepare('DELETE FROM memory_organization_leases').run();
+  const plain=await f.api('/v4/organize/prepare',{});
+  assert.deepEqual({status:plain.status,moved:JSON.stringify(cursorState(f))!==JSON.stringify(before)},{status:200,moved:true});
 });
 
 test('organization days: bounded range windows reach work behind thousands of ineligible rows',{timeout:90000},async()=>{
@@ -106,29 +125,35 @@ test('organization days: bounded range windows reach work behind thousands of in
   } finally {f.DB.hooks.all=undefined;await f.drain();}
 });
 
-test('organization days: a multipart capture with any in-range part is prepared as a group',async()=>{
-  const f=fixture();
+async function multipartWithOldPart(f) {
   const save=async(content,metadata={})=>{const r=await f.api('/v3/documents',{containerTag:'memories',content,metadata});assert.equal(r.status,201);await f.drain();return r.body.id;};
-  try {
-    const parts=[];
-    for(let part=1;part<=2;part++)parts.push(await save(`Capture conclusion part ${part}.`,{sessionId:'days',turn:1,part,parts:2,captureKey:`days:1:body:${part}:hash`}));
-    f.db.prepare("UPDATE memories SET created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-30 days') WHERE id=?").run(parts[0]);
-    const prepared=await f.api('/v4/organize/prepare',{days:7});
-    assert.equal(prepared.status,200,JSON.stringify(prepared.body));
-    assert.ok(prepared.body.group,JSON.stringify(prepared.body));
-    assert.ok(prepared.body.sources.length>=1);
-    assert.ok(prepared.body.sources.every(source=>parts.includes(source.id)));
-  } finally {await f.drain();}
+  const parts=[];
+  for(let part=1;part<=2;part++)parts.push(await save(`Capture conclusion part ${part}.`,{sessionId:'days',turn:1,part,parts:2,captureKey:`days:1:body:${part}:hash`}));
+  f.db.prepare("UPDATE memories SET created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-30 days') WHERE id=?").run(parts[0]);
+  const prepared=await f.api('/v4/organize/prepare',{days:7});
+  assert.equal(prepared.status,200,JSON.stringify(prepared.body));
+  return {parts,prepared};
+}
+withFixture('organization days: a multipart capture with one in-range part is prepared as a group',async f=>{
+  assert.ok((await multipartWithOldPart(f)).prepared.body.group);
+});
+withFixture('organization days: the multipart group prepares at least one source',async f=>{
+  assert.ok((await multipartWithOldPart(f)).prepared.body.sources.length>=1);
+});
+withFixture('organization days: every multipart source belongs to the capture',async f=>{
+  const {parts,prepared}=await multipartWithOldPart(f);
+  assert.ok(prepared.body.sources.every(source=>parts.includes(source.id)));
 });
 
-test('organization days: rejects invalid ranges and targeted combinations',async()=>{
-  const f=fixture();
-  try {
+for(const body of [{days:0},{days:1.5},{days:'7'},{days:3651},{days:-1},{days:null},{days:7,sourceIds:['any']}]) {
+  withFixture(`organization days: rejects ${JSON.stringify(body)} with 400`,async f=>{
     const saved=await f.api('/v3/documents',{containerTag:'memories',content:'Recent decision.',metadata:{}});await f.drain();
-    for(const body of [{days:0},{days:1.5},{days:'7'},{days:3651},{days:-1},{days:null},{days:7,sourceIds:[saved.body.id]}]) {
-      const response=await f.api('/v4/organize/prepare',body);
-      assert.equal(response.status,400,JSON.stringify(body));
-    }
-    assert.equal(f.db.prepare('SELECT COUNT(*) n FROM memory_organization_leases').get().n,0);
-  } finally {await f.drain();}
+    const request=body.sourceIds?{...body,sourceIds:[saved.body.id]}:body;
+    assert.equal((await f.api('/v4/organize/prepare',request)).status,400,JSON.stringify(body));
+  });
+}
+withFixture('organization days: rejected ranges take no lease',async f=>{
+  const saved=await f.api('/v3/documents',{containerTag:'memories',content:'Recent decision.',metadata:{}});await f.drain();
+  for(const body of [{days:0},{days:1.5},{days:'7'},{days:3651},{days:-1},{days:null},{days:7,sourceIds:[saved.body.id]}])await f.api('/v4/organize/prepare',body);
+  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM memory_organization_leases').get().n,0);
 });

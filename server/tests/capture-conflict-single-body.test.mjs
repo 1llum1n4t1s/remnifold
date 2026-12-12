@@ -124,12 +124,9 @@ function snapshot(f) {
   return JSON.stringify(dump).replace(UUID, 'U').replace(TIME, 'T').replace(/"source_date":[\d.]+/g, '"source_date":"J"');
 }
 
-// fixture の close() は外部キーの都合で一部の表とビューを残す。同じ case で2つ目の fixture を作る前に、残りを全て消す。
+// close() は基準のスキーマ（行は空）を残す。2つ目の fixture が部分的な移行や別のスキーマから始めるときは、その最初の操作で基準が落ちる。
 function wipe(f) {
   f.db.close();
-  for (const { name } of f.db.prepare("SELECT name FROM sqlite_master WHERE type = 'view'").all()) f.db.exec(`DROP VIEW "${name}"`);
-  for (const name of ['memory_organization_summaries', 'facts', 'memories']) f.db.exec(`DROP TABLE IF EXISTS "${name}"`);
-  assert.deepEqual(f.db.prepare("SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'").all(), []);
 }
 
 const T0 = '2026-01-01T00:00:00.000Z';

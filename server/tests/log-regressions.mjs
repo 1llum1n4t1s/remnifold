@@ -323,26 +323,53 @@ scenario("late revision replacement rejects stale failure status update", async 
   assert.deepEqual(f.db.prepare("SELECT * FROM memories WHERE id = ?").get(id), replacement);
   assert.ok(logs.some((entry) => entry.event === "memory_enrichment_failed" && entry.revision !== "replacement-revision"));
 });
-scenario("failed AI enrichment records errors in completion log", async (f, logs) => {
+// AI が失敗した補強。シークレットと2100文字の列を含む例外で、保存・ログ・読み出しの各結果を別々に確かめる。
+async function failedEnrichment(f) {
   const [id] = await f.seed(); f.env.AI.run = async () => { throw new Error(`injected-ai-failure ${f.env.MEMORY_API_KEY} ${"x".repeat(2100)}`); };
   assert.equal((await f.api("/v4/enrich", { id })).status, 202); await f.drain();
-  const log = logs.find((entry) => entry.event === "memory_enriched" && entry.memoryId === id); assert.equal(log?.ok, false); assert.ok(Array.isArray(log.errors)); assert.ok(log.errors.some((error) => error.includes("injected-ai-failure")));
-  assert.ok(!JSON.stringify(logs).includes(f.env.MEMORY_API_KEY));
   const stored = f.db.prepare("SELECT enrichment_error FROM memories WHERE id = ?").get(id).enrichment_error;
-  assert.match(stored, /injected-ai-failure/u); assert.match(stored, /\[redacted\]/u); assert.ok(stored.length <= 2_000);
-  assert.ok(!stored.includes(f.env.MEMORY_API_KEY));
-  const readErrors = async () => {
-    const document = await f.api(`/v3/documents/${id}`, undefined, "GET");
-    const list = await f.api("/v3/documents/list", { projection: "full" });
-    assert.equal(document.status, 200); assert.equal(list.status, 200);
-    return [document.body.enrichment.error, list.body.documents.find((item) => item.id === id).enrichment.error];
-  };
-  assert.deepEqual(await readErrors(), [stored, stored]);
+  return { id, stored };
+}
+async function readErrors(f, id) {
+  const document = await f.api(`/v3/documents/${id}`, undefined, "GET");
+  const list = await f.api("/v3/documents/list", { projection: "full" });
+  assert.equal(document.status, 200); assert.equal(list.status, 200);
+  return [document.body.enrichment.error, list.body.documents.find((item) => item.id === id).enrichment.error];
+}
+scenario("failed AI enrichment: the completion log is not ok and lists the error", async (f, logs) => {
+  const { id } = await failedEnrichment(f);
+  const log = logs.find((entry) => entry.event === "memory_enriched" && entry.memoryId === id);
+  assert.deepEqual({ ok: log?.ok, listed: log?.errors?.some((error) => error.includes("injected-ai-failure")) }, { ok: false, listed: true });
+});
+scenario("failed AI enrichment: logs never contain the API key", async (f, logs) => {
+  await failedEnrichment(f);
+  assert.ok(!JSON.stringify(logs).includes(f.env.MEMORY_API_KEY));
+});
+scenario("failed AI enrichment: the stored error is redacted and at most 2000 characters", async (f) => {
+  const { stored } = await failedEnrichment(f);
+  assert.deepEqual(
+    { named: /injected-ai-failure/u.test(stored), redacted: /\[redacted\]/u.test(stored), bounded: stored.length <= 2_000, leaksKey: stored.includes(f.env.MEMORY_API_KEY) },
+    { named: true, redacted: true, bounded: true, leaksKey: false },
+  );
+});
+scenario("failed AI enrichment: the document and list reads return the stored error", async (f) => {
+  const { id, stored } = await failedEnrichment(f);
+  assert.deepEqual(await readErrors(f, id), [stored, stored]);
+});
+scenario("legacy unredacted enrichment error is redacted and bounded in the document and list reads", async (f) => {
+  const { id } = await failedEnrichment(f);
+  f.db.prepare("UPDATE memories SET enrichment_error = ? WHERE id = ?").run(`legacy diagnostic ${f.env.MEMORY_API_KEY} ${"y".repeat(2100)}`, id);
+  const values = await readErrors(f, id);
+  assert.deepEqual(
+    values.map((value) => ({ redacted: /legacy diagnostic \[redacted\]/u.test(value), bounded: value.length <= 2_000, leaksKey: value.includes(f.env.MEMORY_API_KEY) })),
+    values.map(() => ({ redacted: true, bounded: true, leaksKey: false })),
+  );
+});
+scenario("legacy unredacted enrichment error stays unchanged in storage when read", async (f) => {
+  const { id } = await failedEnrichment(f);
   const legacy = `legacy diagnostic ${f.env.MEMORY_API_KEY} ${"y".repeat(2100)}`;
   f.db.prepare("UPDATE memories SET enrichment_error = ? WHERE id = ?").run(legacy, id);
-  for (const value of await readErrors()) {
-    assert.match(value, /legacy diagnostic \[redacted\]/u); assert.ok(value.length <= 2_000); assert.ok(!value.includes(f.env.MEMORY_API_KEY));
-  }
+  await readErrors(f, id);
   assert.equal(f.db.prepare("SELECT enrichment_error FROM memories WHERE id = ?").get(id).enrichment_error, legacy);
 });
 scenario("derived data persistence failures report failed stages and errors", async (f, logs) => {

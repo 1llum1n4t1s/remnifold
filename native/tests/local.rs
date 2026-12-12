@@ -53,9 +53,8 @@ fn once_server_with(body: &'static str) -> (String, thread::JoinHandle<String>) 
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let server = thread::spawn(move || {
         let start = std::time::Instant::now();
-        let mut socket =
-            support::accept_blocking(&listener, || start.elapsed().as_secs() < 10)
-                .expect("client did not connect");
+        let mut socket = support::accept_blocking(&listener, || start.elapsed().as_secs() < 10)
+            .expect("client did not connect");
         socket
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .unwrap();
@@ -274,67 +273,8 @@ mod setup_arguments {
         stderr_of(&output)
     }
 
-    #[test]
-    fn an_option_without_a_value() {
-        assert_eq!(rejected(&["--base-url"]), "--base-url requires a value.");
-    }
-
-    #[test]
-    fn an_option_whose_value_is_another_option() {
-        assert_eq!(
-            rejected(&["--config-dir", "--force"]),
-            "--config-dir requires a value."
-        );
-    }
-
-    #[test]
-    fn the_legacy_directory_option_without_a_value() {
-        assert_eq!(
-            rejected(&["--codex-home"]),
-            "--codex-home requires a value."
-        );
-    }
-
-    #[test]
-    fn max_memories_of_zero() {
-        assert_eq!(
-            rejected(&["--max-memories", "0"]),
-            "max-memories must be from 1 through 5."
-        );
-    }
-
-    #[test]
-    fn max_memories_of_six() {
-        assert_eq!(
-            rejected(&["--max-memories", "6"]),
-            "max-memories must be from 1 through 5."
-        );
-    }
-
-    #[test]
-    fn max_memories_that_is_not_a_number() {
-        assert_eq!(
-            rejected(&["--max-memories", "many"]),
-            "max-memories must be from 1 through 5."
-        );
-    }
-
-    #[test]
-    fn max_recent_tasks_of_four() {
-        assert_eq!(
-            rejected(&["--max-recent-tasks", "4"]),
-            "max-recent-tasks must be from 0 through 3."
-        );
-    }
-
-    #[test]
-    fn max_recent_tasks_that_is_negative() {
-        assert_eq!(
-            rejected(&["--max-recent-tasks", "-1"]),
-            "max-recent-tasks must be from 0 through 3."
-        );
-    }
-
+    // 引数の検証の各ケース（値の欠落・上限・不正値）は native/src/local.rs の
+    // parse_setup_args の単体テストにある。ここは、拒否した実行が何も出力・保存しないことを1件で確かめる。
     #[test]
     fn an_unknown_option() {
         assert_eq!(
@@ -524,40 +464,8 @@ mod setup_saved_connection {
         );
     }
 
-    #[test]
-    fn explicit_limits_replace_the_defaults() {
-        let home = Fixture::new();
-        let args = [
-            "--api-key-stdin",
-            "--max-memories",
-            "5",
-            "--max-recent-tasks",
-            "0",
-        ];
-        let (_, _, saved) = connect(&home, &args, b"key", |_| {});
-        assert_eq!(saved["maxMemories"], 5);
-        assert_eq!(saved["maxRecentTasks"], 0);
-    }
-
-    #[test]
-    fn the_largest_recent_task_limit() {
-        let home = Fixture::new();
-        let args = ["--api-key-stdin", "--max-recent-tasks", "3"];
-        let (_, _, saved) = connect(&home, &args, b"key", |_| {});
-        assert_eq!(saved["maxRecentTasks"], 3);
-    }
-
-    #[test]
-    fn existing_settings_survive_a_forced_reconnect() {
-        let home = Fixture::new();
-        let prior = json!({"recallMode":"on","maxMemories":2,"similarityThreshold":0.9});
-        fs::write(home.0.join("remnifold.json"), prior.to_string()).unwrap();
-        let (_, _, saved) = connect(&home, &["--api-key-stdin", "--force"], b"key", |_| {});
-        assert_eq!(saved["recallMode"], "on");
-        assert_eq!(saved["maxMemories"], 2);
-        assert_eq!(saved["similarityThreshold"], 0.9);
-    }
-
+    // 保存する設定の組み立て（既定値・上限・既存設定の保持）と、キーの選び方（stdin・環境変数の順・
+    // 保存済みキー）は native/src/local.rs の connection_document / choose_api_key の単体テストにある。
     #[test]
     fn a_stdin_key_is_trimmed() {
         let home = Fixture::new();
@@ -574,54 +482,6 @@ mod setup_saved_connection {
         });
         assert_eq!(saved["apiKey"], "env-key");
         assert!(request.contains("authorization: bearer env-key\r\n"));
-    }
-
-    #[test]
-    fn the_first_environment_name_wins() {
-        let home = Fixture::new();
-        let (_, _, saved) = connect(&home, &[], b"", |command| {
-            command
-                .env("REMNIFOLD_API_KEY", "first")
-                .env("KAGAYOI_MEMORY_API_KEY", "second");
-        });
-        assert_eq!(saved["apiKey"], "first");
-    }
-
-    #[test]
-    fn a_blank_environment_key_falls_through_to_the_next_name() {
-        let home = Fixture::new();
-        let (_, _, saved) = connect(&home, &[], b"", |command| {
-            command
-                .env("REMNIFOLD_API_KEY", "   ")
-                .env("CLOUDFLARE_MEMORY_API_KEY", "legacy-key");
-        });
-        assert_eq!(saved["apiKey"], "legacy-key");
-    }
-
-    #[test]
-    fn stdin_beats_the_environment() {
-        let home = Fixture::new();
-        let (_, _, saved) = connect(&home, &["--api-key-stdin"], b"stdin-key", |command| {
-            command.env("REMNIFOLD_API_KEY", "env-key");
-        });
-        assert_eq!(saved["apiKey"], "stdin-key");
-    }
-
-    #[test]
-    fn the_saved_key_is_reused_for_the_same_endpoint() {
-        let home = Fixture::new();
-        let (endpoint, server) = once_server();
-        let prior = json!({"baseUrl":endpoint,"apiKey":"saved-key"});
-        fs::write(home.0.join("remnifold.json"), prior.to_string()).unwrap();
-        let output = support::run(
-            client(&home).args(["setup", "--base-url", &endpoint, "--force"]),
-            b"",
-            Duration::from_secs(20),
-        )
-        .unwrap();
-        assert!(output.status.success(), "{}", stderr_of(&output));
-        let request = server.join().unwrap().to_lowercase();
-        assert!(request.contains("authorization: bearer saved-key\r\n"));
     }
 
     #[test]
@@ -643,25 +503,6 @@ mod setup_saved_connection {
         server.join().unwrap();
         assert_eq!(read_json(target.0.join("remnifold.json"))["apiKey"], "key");
         assert!(!home.0.join("remnifold.json").exists());
-    }
-
-    #[test]
-    fn the_legacy_directory_option_means_the_same() {
-        let home = Fixture::new();
-        let target = Fixture::new();
-        let directory = target.0.to_string_lossy().into_owned();
-        let (endpoint, server) = once_server();
-        let output = support::run(
-            client(&home)
-                .args(["setup", "--base-url", &endpoint, "--api-key-stdin"])
-                .args(["--codex-home", directory.as_str()]),
-            b"key",
-            Duration::from_secs(20),
-        )
-        .unwrap();
-        assert!(output.status.success(), "{}", stderr_of(&output));
-        server.join().unwrap();
-        assert!(target.0.join("remnifold.json").exists());
     }
 
     #[test]

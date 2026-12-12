@@ -37,14 +37,100 @@ fn validate_string(args: &Value, key: &str, maximum: usize, required: bool) -> R
     Ok(())
 }
 
-fn source_context(config: &Config, value: &Value, source: &str) -> Result<Value> {
-    let failure = "sourceFolder must be an absolute existing directory path.";
-    let path = value
+/// すべてのツールに共通の引数の検証。設定の読み込みより先に行う。
+fn validate_call_arguments(args: &Value) -> Result<()> {
+    if !args.is_object() {
+        bail!("Tool arguments must be an object.");
+    }
+    validate_string(args, "containerTag", 160, false)
+}
+
+fn memory_action(args: &Value) -> &str {
+    args.get("action").map(text).unwrap_or("save")
+}
+
+/// ツールごとの引数の検証。副作用の前に、各ツールの分岐と同じ順で検査する。
+fn validate_tool_arguments(name: &str, args: &Value) -> Result<()> {
+    match name {
+        "search_memory" => {
+            validate_string(args, "query", 1000, true)?;
+            validate_string(args, "sessionId", 160, false)?;
+            if args["sessionId"].as_str().map(str::trim) == Some("current") {
+                bail!("{CURRENT_SESSION_UNRESOLVED}");
+            }
+        }
+        "add_memory" => {
+            let action = memory_action(args);
+            if action != "save" && action != "forget" {
+                bail!("action must be save or forget.");
+            }
+            validate_string(args, "content", 200000, action == "save")?;
+            validate_string(args, "documentId", 64, false)?;
+            if action == "save" && args.get("documentId").is_some() {
+                bail!("documentId is valid only when action is forget.");
+            }
+            if action == "forget"
+                && args.get("content").is_none()
+                && args.get("documentId").is_none()
+            {
+                bail!("forget requires content or documentId.");
+            }
+        }
+        "consolidate_memory" => validate_string(args, "projectId", 160, false)?,
+        "listMemories" | "listDocuments" | "listTopics" => {
+            let maximum = if name == "listTopics" { 100 } else { 50 };
+            if args
+                .get("page")
+                .is_some_and(|v| v.as_u64().is_none_or(|n| n < 1))
+            {
+                bail!("page must be a positive integer.");
+            }
+            if args
+                .get("limit")
+                .is_some_and(|v| v.as_u64().is_none_or(|n| n < 1 || n > maximum))
+            {
+                bail!("limit must be an integer from 1 through {maximum}.");
+            }
+            if name != "listTopics" {
+                validate_string(args, "topic", 80, false)?;
+            }
+        }
+        "getDocument" => {
+            if !args["documentId"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                bail!("documentId must be a nonempty string.");
+            }
+            validate_string(args, "sourceCursor", 2048, false)?;
+        }
+        "listSpaces" | "whoAmI" => {}
+        _ => bail!("Unknown tool"),
+    }
+    Ok(())
+}
+
+/// tools/call の params から、ツールへ渡す引数を取り出す（省略・null は空のオブジェクト）。
+fn tool_arguments(params: &Value) -> Value {
+    params
+        .get("arguments")
+        .filter(|value| !value.is_null())
+        .cloned()
+        .unwrap_or_else(|| json!({}))
+}
+
+/// sourceFolder の形の検証（空でなく、UTF-16 で 4096 以内の絶対パス）。存在の確認は含まない。
+fn absolute_source_folder(value: &Value) -> Option<&Path> {
+    value
         .as_str()
         .filter(|s| !s.trim().is_empty() && s.encode_utf16().count() <= 4096)
         .map(Path::new)
         .filter(|p| p.is_absolute())
-        .ok_or_else(|| anyhow::anyhow!(failure))?;
+}
+
+fn source_context(config: &Config, value: &Value, source: &str) -> Result<Value> {
+    let failure = "sourceFolder must be an absolute existing directory path.";
+    let path = absolute_source_folder(value).ok_or_else(|| anyhow::anyhow!(failure))?;
     let folder = path.canonicalize().map_err(|_| anyhow::anyhow!(failure))?;
     if !folder.is_dir() {
         bail!("{failure}");
@@ -52,6 +138,43 @@ fn source_context(config: &Config, value: &Value, source: &str) -> Result<Value>
     let mut context = common::get_read_context(&folder, &common::read_settings(config))?;
     context["workspaceSource"] = json!(source);
     Ok(context)
+}
+
+/// roots/list の応答から、存在する重複のない作業フォルダーを集め、ちょうど1つのときだけ返す。
+fn single_root_folder(response: &Value) -> Option<std::path::PathBuf> {
+    let mut folders = Vec::new();
+    for root in response["roots"].as_array()? {
+        let Some(uri) = root["uri"].as_str() else {
+            continue;
+        };
+        let folder = url::Url::parse(uri)
+            .ok()
+            .and_then(|u| u.to_file_path().ok())
+            .and_then(|p| p.canonicalize().ok());
+        if let Some(folder) = folder {
+            if !folders.contains(&folder) {
+                folders.push(folder);
+            }
+        }
+    }
+    if folders.len() != 1 {
+        return None;
+    }
+    folders.pop()
+}
+
+/// roots/list の応答から作業プロジェクトの文脈を決める。
+fn roots_workspace(config: &Config, response: &Value) -> Option<Value> {
+    let folder = single_root_folder(response)?;
+    // インストール先そのものを作業プロジェクトとして記録しない。
+    let executable_root = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent()?.parent().map(Path::to_path_buf))
+        .and_then(|p| p.canonicalize().ok());
+    if executable_root.as_ref() == Some(&folder) {
+        return None;
+    }
+    source_context(config, &json!(folder.to_string_lossy()), "mcp-roots").ok()
 }
 
 #[derive(Default)]
@@ -105,35 +228,7 @@ impl Server {
             drop(roots);
             self.send(&json!({"jsonrpc":"2.0","id":id,"method":"roots/list","params":{}}));
             let response = rx.recv_timeout(Duration::from_secs(1)).ok();
-            let context = response.and_then(|value| {
-                let mut folders = Vec::new();
-                for root in value["roots"].as_array()? {
-                    let Some(uri) = root["uri"].as_str() else {
-                        continue;
-                    };
-                    let folder = url::Url::parse(uri)
-                        .ok()
-                        .and_then(|u| u.to_file_path().ok())
-                        .and_then(|p| p.canonicalize().ok());
-                    if let Some(folder) = folder {
-                        if !folders.contains(&folder) {
-                            folders.push(folder);
-                        }
-                    }
-                }
-                if folders.len() != 1 {
-                    return None;
-                }
-                // インストール先そのものを作業プロジェクトとして記録しない。
-                let executable_root = std::env::current_exe()
-                    .ok()
-                    .and_then(|p| p.parent()?.parent().map(Path::to_path_buf))
-                    .and_then(|p| p.canonicalize().ok());
-                if executable_root.as_ref() == folders.first() {
-                    return None;
-                }
-                source_context(config, &json!(folders[0].to_string_lossy()), "mcp-roots").ok()
-            });
+            let context = response.and_then(|value| roots_workspace(config, &value));
             let mut roots = self.roots.lock().unwrap();
             roots.pending.remove(&id);
             if roots.resolving == Some(generation) {
@@ -151,15 +246,13 @@ impl Server {
 }
 
 fn call_tool(server: &Server, name: &str, args: &Value) -> Result<Value> {
-    if !args.is_object() {
-        bail!("Tool arguments must be an object.");
-    }
-    validate_string(args, "containerTag", 160, false)?;
+    validate_call_arguments(args)?;
     let config = common::load_config(None)?;
     let explicit = args
         .get("sourceFolder")
         .map(|v| source_context(&config, v, "sourceFolder"))
         .transpose()?;
+    validate_tool_arguments(name, args)?;
     let workspace = || explicit.clone().or_else(|| server.context(&config));
     let tag = args["containerTag"].as_str().map(str::trim);
     let mut read_options = args.clone();
@@ -174,11 +267,6 @@ fn call_tool(server: &Server, name: &str, args: &Value) -> Result<Value> {
     };
     match name {
         "search_memory" => {
-            validate_string(args, "query", 1000, true)?;
-            validate_string(args, "sessionId", 160, false)?;
-            if args["sessionId"].as_str().map(str::trim) == Some("current") {
-                bail!("{CURRENT_SESSION_UNRESOLVED}");
-            }
             let result = search::search_index(&config, &read_options)?;
             let mut structured = result.clone();
             if args["includeProfile"] == true {
@@ -193,21 +281,7 @@ fn call_tool(server: &Server, name: &str, args: &Value) -> Result<Value> {
             ))
         }
         "add_memory" => {
-            let action = args.get("action").map(text).unwrap_or("save");
-            if action != "save" && action != "forget" {
-                bail!("action must be save or forget.");
-            }
-            validate_string(args, "content", 200000, action == "save")?;
-            validate_string(args, "documentId", 64, false)?;
-            if action == "save" && args.get("documentId").is_some() {
-                bail!("documentId is valid only when action is forget.");
-            }
-            if action == "forget"
-                && args.get("content").is_none()
-                && args.get("documentId").is_none()
-            {
-                bail!("forget requires content or documentId.");
-            }
+            let action = memory_action(args);
             let container = tag.unwrap_or("memories");
             if action == "forget" {
                 let mut body = json!({"containerTag":container});
@@ -253,7 +327,6 @@ fn call_tool(server: &Server, name: &str, args: &Value) -> Result<Value> {
             ))
         }
         "consolidate_memory" => {
-            validate_string(args, "projectId", 160, false)?;
             let context = if args.get("projectId").is_none() {
                 workspace()
             } else {
@@ -292,24 +365,10 @@ fn call_tool(server: &Server, name: &str, args: &Value) -> Result<Value> {
             Ok(text_result(message, result))
         }
         "listMemories" | "listDocuments" | "listTopics" => {
-            let maximum = if name == "listTopics" { 100 } else { 50 };
-            if args
-                .get("page")
-                .is_some_and(|v| v.as_u64().is_none_or(|n| n < 1))
-            {
-                bail!("page must be a positive integer.");
-            }
-            if args
-                .get("limit")
-                .is_some_and(|v| v.as_u64().is_none_or(|n| n < 1 || n > maximum))
-            {
-                bail!("limit must be an integer from 1 through {maximum}.");
-            }
             if name == "listTopics" {
                 let result = search::list_topics(&config, &read_options)?;
                 return Ok(text_result(serde_json::to_string_pretty(&result)?, result));
             }
-            validate_string(args, "topic", 80, false)?;
             let result = search::list_index(&config, &read_options)?;
             let mut structured = json!({"pagination":result["pagination"],"containerTag":result["containerTag"],"topic":result["topic"],"listScope":result["listScope"]});
             structured[if name == "listMemories" {
@@ -323,13 +382,6 @@ fn call_tool(server: &Server, name: &str, args: &Value) -> Result<Value> {
             ))
         }
         "getDocument" => {
-            if !args["documentId"]
-                .as_str()
-                .is_some_and(|s| !s.trim().is_empty())
-            {
-                bail!("documentId must be a nonempty string.");
-            }
-            validate_string(args, "sourceCursor", 2048, false)?;
             let cursor = args.get("sourceCursor").and_then(Value::as_str);
             let result = if cursor.is_some() {
                 search::read_document_page(&config, text(&args["documentId"]).trim(), cursor)?
@@ -449,7 +501,7 @@ pub fn start() -> Result<()> {
                 let server = Arc::clone(&server);
                 let message = message.clone();
                 workers.push(thread::spawn(move || {
-                    let args = message["params"].get("arguments").filter(|value| !value.is_null()).cloned().unwrap_or_else(|| json!({}));
+                    let args = tool_arguments(&message["params"]);
                     let result = call_tool(&server, text(&message["params"]["name"]), &args).unwrap_or_else(|error| json!({"content":[{"type":"text","text":safe_error(&error)}],"isError":true}));
                     server.send(&json!({"jsonrpc":"2.0","id":message["id"],"result":result}));
                 }));
@@ -514,6 +566,461 @@ fn safe_error(error: &anyhow::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn config() -> Config {
+        Config {
+            base_url: String::new(),
+            api_key: String::new(),
+            raw: json!({}),
+            codex_home: std::path::PathBuf::new(),
+            roots: crate::paths::Roots {
+                config: std::path::PathBuf::new(),
+                state: std::path::PathBuf::new(),
+            },
+        }
+    }
+
+    fn at_most(key: &str, limit: usize) -> String {
+        format!("{key} must be a nonempty string of at most {limit} characters.")
+    }
+
+    /// クライアントへ返る文面。検証の失敗が safe_error で一般文に潰れないことも確かめる。
+    fn reported(result: Result<()>) -> String {
+        safe_error(&result.unwrap_err())
+    }
+
+    mod validate_call_arguments {
+        use super::*;
+
+        #[test]
+        fn arguments_that_are_not_an_object() {
+            assert_eq!(
+                reported(validate_call_arguments(&json!([]))),
+                "Tool arguments must be an object."
+            );
+        }
+
+        #[test]
+        fn an_empty_container_tag() {
+            assert_eq!(
+                reported(validate_call_arguments(&json!({"containerTag":""}))),
+                at_most("containerTag", 160)
+            );
+        }
+
+        #[test]
+        fn a_container_tag_that_is_not_a_string() {
+            assert_eq!(
+                reported(validate_call_arguments(&json!({"containerTag":7}))),
+                at_most("containerTag", 160)
+            );
+        }
+
+        #[test]
+        fn a_container_tag_of_one_hundred_sixty_one_characters() {
+            let args = json!({"containerTag":"t".repeat(161)});
+            assert_eq!(
+                reported(validate_call_arguments(&args)),
+                at_most("containerTag", 160)
+            );
+        }
+
+        #[test]
+        fn a_container_tag_of_one_hundred_sixty_characters() {
+            let args = json!({"containerTag":"t".repeat(160)});
+            assert!(validate_call_arguments(&args).is_ok());
+        }
+    }
+
+    mod validate_tool_arguments {
+        use super::*;
+
+        fn rejected(name: &str, args: Value) -> String {
+            reported(validate_tool_arguments(name, &args))
+        }
+
+        #[test]
+        fn a_search_without_a_query() {
+            assert_eq!(rejected("search_memory", json!({})), at_most("query", 1000));
+        }
+
+        #[test]
+        fn a_query_of_one_thousand_and_two_utf16_units() {
+            assert_eq!(
+                rejected("search_memory", json!({"query":"😀".repeat(501)})),
+                at_most("query", 1000)
+            );
+        }
+
+        #[test]
+        fn an_empty_session_id() {
+            assert_eq!(
+                rejected("search_memory", json!({"query":"q","sessionId":" "})),
+                at_most("sessionId", 160)
+            );
+        }
+
+        #[test]
+        fn the_current_session_placeholder() {
+            assert_eq!(
+                rejected(
+                    "search_memory",
+                    json!({"query":"q","sessionId":" current "})
+                ),
+                "sessionId \"current\" is resolved only by the Remnifold Claude Code hook; pass the session ID."
+            );
+        }
+
+        #[test]
+        fn a_search_with_a_query_and_a_session() {
+            let args = json!({"query":"q","sessionId":"s"});
+            assert!(validate_tool_arguments("search_memory", &args).is_ok());
+        }
+
+        #[test]
+        fn an_unknown_memory_action() {
+            assert_eq!(
+                rejected("add_memory", json!({"content":"c","action":"delete"})),
+                "action must be save or forget."
+            );
+        }
+
+        #[test]
+        fn a_save_without_content() {
+            assert_eq!(
+                rejected("add_memory", json!({})),
+                at_most("content", 200000)
+            );
+        }
+
+        #[test]
+        fn a_save_with_a_document_id() {
+            assert_eq!(
+                rejected("add_memory", json!({"content":"c","documentId":"d"})),
+                "documentId is valid only when action is forget."
+            );
+        }
+
+        #[test]
+        fn a_forget_without_content_or_document_id() {
+            assert_eq!(
+                rejected("add_memory", json!({"action":"forget"})),
+                "forget requires content or documentId."
+            );
+        }
+
+        #[test]
+        fn a_forget_with_a_document_id_of_sixty_five_characters() {
+            assert_eq!(
+                rejected(
+                    "add_memory",
+                    json!({"action":"forget","documentId":"d".repeat(65)})
+                ),
+                at_most("documentId", 64)
+            );
+        }
+
+        #[test]
+        fn a_forget_by_content_alone() {
+            let args = json!({"action":"forget","content":"c"});
+            assert!(validate_tool_arguments("add_memory", &args).is_ok());
+        }
+
+        #[test]
+        fn an_empty_project_id() {
+            assert_eq!(
+                rejected("consolidate_memory", json!({"projectId":""})),
+                at_most("projectId", 160)
+            );
+        }
+
+        #[test]
+        fn a_consolidation_without_a_project_id() {
+            assert!(validate_tool_arguments("consolidate_memory", &json!({})).is_ok());
+        }
+
+        #[test]
+        fn a_page_of_zero() {
+            assert_eq!(
+                rejected("listMemories", json!({"page":0})),
+                "page must be a positive integer."
+            );
+        }
+
+        #[test]
+        fn a_page_that_is_not_a_number() {
+            assert_eq!(
+                rejected("listDocuments", json!({"page":"2"})),
+                "page must be a positive integer."
+            );
+        }
+
+        #[test]
+        fn a_limit_of_fifty_one_for_documents() {
+            assert_eq!(
+                rejected("listDocuments", json!({"limit":51})),
+                "limit must be an integer from 1 through 50."
+            );
+        }
+
+        #[test]
+        fn a_limit_of_zero_for_memories() {
+            assert_eq!(
+                rejected("listMemories", json!({"limit":0})),
+                "limit must be an integer from 1 through 50."
+            );
+        }
+
+        #[test]
+        fn a_limit_of_one_hundred_and_one_for_topics() {
+            assert_eq!(
+                rejected("listTopics", json!({"limit":101})),
+                "limit must be an integer from 1 through 100."
+            );
+        }
+
+        #[test]
+        fn a_limit_of_one_hundred_for_topics() {
+            assert!(validate_tool_arguments("listTopics", &json!({"limit":100})).is_ok());
+        }
+
+        #[test]
+        fn a_topic_of_eighty_one_characters() {
+            assert_eq!(
+                rejected("listMemories", json!({"topic":"t".repeat(81)})),
+                at_most("topic", 80)
+            );
+        }
+
+        #[test]
+        fn a_topic_filter_is_not_checked_for_the_topic_list() {
+            let args = json!({"topic":"t".repeat(81)});
+            assert!(validate_tool_arguments("listTopics", &args).is_ok());
+        }
+
+        #[test]
+        fn a_page_is_checked_before_a_topic() {
+            assert_eq!(
+                rejected("listMemories", json!({"page":0,"topic":"t".repeat(81)})),
+                "page must be a positive integer."
+            );
+        }
+
+        #[test]
+        fn a_document_read_without_an_id() {
+            assert_eq!(
+                rejected("getDocument", json!({})),
+                "documentId must be a nonempty string."
+            );
+        }
+
+        #[test]
+        fn a_document_read_with_a_blank_id() {
+            assert_eq!(
+                rejected("getDocument", json!({"documentId":"  "})),
+                "documentId must be a nonempty string."
+            );
+        }
+
+        #[test]
+        fn a_source_cursor_of_two_thousand_and_forty_nine_characters() {
+            assert_eq!(
+                rejected(
+                    "getDocument",
+                    json!({"documentId":"d","sourceCursor":"c".repeat(2049)})
+                ),
+                at_most("sourceCursor", 2048)
+            );
+        }
+
+        #[test]
+        fn tools_that_take_no_checked_arguments() {
+            assert!(validate_tool_arguments("listSpaces", &json!({})).is_ok());
+            assert!(validate_tool_arguments("whoAmI", &json!({})).is_ok());
+        }
+
+        #[test]
+        fn an_unknown_tool() {
+            assert_eq!(rejected("nope", json!({})), "Unknown tool");
+        }
+    }
+
+    mod tool_arguments {
+        use super::*;
+
+        #[test]
+        fn arguments_that_are_given() {
+            assert_eq!(
+                tool_arguments(&json!({"name":"x","arguments":{"a":1}})),
+                json!({"a":1})
+            );
+        }
+
+        #[test]
+        fn null_arguments() {
+            assert_eq!(tool_arguments(&json!({"arguments":null})), json!({}));
+        }
+
+        #[test]
+        fn omitted_arguments() {
+            assert_eq!(tool_arguments(&json!({"name":"x"})), json!({}));
+        }
+    }
+
+    mod source_context {
+        use super::*;
+
+        const FAILURE: &str = "sourceFolder must be an absolute existing directory path.";
+
+        fn rejected(value: Value) -> String {
+            safe_error(&source_context(&config(), &value, "sourceFolder").unwrap_err())
+        }
+
+        #[test]
+        fn a_relative_folder() {
+            assert_eq!(rejected(json!("relative/path")), FAILURE);
+        }
+
+        #[test]
+        fn a_folder_that_is_not_a_string() {
+            assert_eq!(rejected(json!(3)), FAILURE);
+        }
+
+        #[test]
+        fn an_absolute_folder_that_does_not_exist() {
+            let missing = std::env::temp_dir()
+                .join(format!("remnifold-mcp-missing-{}", uuid::Uuid::new_v4()));
+            assert_eq!(rejected(json!(missing.to_string_lossy())), FAILURE);
+        }
+
+        #[test]
+        fn a_folder_that_is_a_file() {
+            let file = std::env::current_exe().unwrap();
+            assert_eq!(rejected(json!(file.to_string_lossy())), FAILURE);
+        }
+    }
+
+    mod absolute_source_folder {
+        use super::*;
+
+        #[test]
+        fn a_blank_folder() {
+            assert_eq!(absolute_source_folder(&json!("  ")), None);
+        }
+
+        /// 絶対パスのうち、UTF-16 でちょうど `units` 個になるもの。
+        fn folder_of(units: usize) -> String {
+            let prefix = std::env::current_dir()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let padding = units - prefix.encode_utf16().count() - 1;
+            format!("{prefix}/{}", "a".repeat(padding))
+        }
+
+        #[test]
+        fn a_relative_folder_that_exists() {
+            assert_eq!(absolute_source_folder(&json!(".")), None);
+        }
+
+        #[test]
+        fn a_folder_of_four_thousand_and_ninety_seven_utf16_units() {
+            assert_eq!(absolute_source_folder(&json!(folder_of(4097))), None);
+        }
+
+        #[test]
+        fn a_folder_of_four_thousand_and_ninety_six_utf16_units() {
+            let folder = folder_of(4096);
+            assert_eq!(
+                absolute_source_folder(&json!(folder)),
+                Some(Path::new(&folder))
+            );
+        }
+
+        #[test]
+        fn an_absolute_folder() {
+            let here = std::env::current_dir().unwrap();
+            assert_eq!(
+                absolute_source_folder(&json!(here.to_string_lossy())),
+                Some(here.as_path())
+            );
+        }
+    }
+
+    mod single_root_folder {
+        use super::*;
+
+        fn uri(path: &Path) -> String {
+            url::Url::from_directory_path(path).unwrap().to_string()
+        }
+
+        #[test]
+        fn two_different_root_folders() {
+            let here = std::env::current_dir().unwrap();
+            let parent = here.parent().unwrap();
+            let response = json!({"roots":[{"uri":uri(&here)},{"uri":uri(parent)}]});
+            assert_eq!(single_root_folder(&response), None);
+        }
+
+        #[test]
+        fn no_root_folders() {
+            assert_eq!(single_root_folder(&json!({"roots":[]})), None);
+        }
+
+        #[test]
+        fn a_response_without_a_root_list() {
+            assert_eq!(single_root_folder(&json!({})), None);
+        }
+
+        #[test]
+        fn a_root_folder_that_does_not_exist() {
+            let missing = std::env::temp_dir()
+                .join(format!("remnifold-mcp-missing-{}", uuid::Uuid::new_v4()));
+            let response = json!({"roots":[{"uri":uri(&missing)}]});
+            assert_eq!(single_root_folder(&response), None);
+        }
+
+        #[test]
+        fn a_root_that_is_not_a_file_uri() {
+            let response = json!({"roots":[{"uri":"https://invalid.example/"}]});
+            assert_eq!(single_root_folder(&response), None);
+        }
+
+        #[test]
+        fn one_folder_listed_twice_with_an_entry_without_a_uri() {
+            let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+            let uri = uri(&here);
+            let response = json!({"roots":[{"uri":uri},{"uri":uri},{"name":"no uri"}]});
+            assert_eq!(single_root_folder(&response), Some(here));
+        }
+
+        #[test]
+        fn an_invalid_root_beside_a_valid_one() {
+            let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+            let response = json!({"roots":[{"uri":"https://invalid.example/"},{"uri":uri(&here)}]});
+            assert_eq!(single_root_folder(&response), Some(here));
+        }
+    }
+
+    mod roots_workspace {
+        use super::*;
+
+        #[test]
+        fn the_folder_the_program_is_installed_in_is_not_a_workspace() {
+            let install = std::env::current_exe()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .to_path_buf();
+            let uri = url::Url::from_directory_path(install).unwrap().to_string();
+            assert_eq!(
+                roots_workspace(&config(), &json!({"roots":[{"uri":uri}]})),
+                None
+            );
+        }
+    }
 
     #[test]
     fn tools_retain_public_contract() {
@@ -629,19 +1136,6 @@ mod tests {
 
     mod server_context {
         use super::*;
-
-        fn config() -> Config {
-            Config {
-                base_url: String::new(),
-                api_key: String::new(),
-                raw: json!({}),
-                codex_home: std::path::PathBuf::new(),
-                roots: crate::paths::Roots {
-                    config: std::path::PathBuf::new(),
-                    state: std::path::PathBuf::new(),
-                },
-            }
-        }
 
         #[test]
         fn clients_without_roots_support_send_no_request() {

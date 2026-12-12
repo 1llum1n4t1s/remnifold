@@ -15,6 +15,8 @@ pub mod provision;
 pub mod release_manifest;
 pub mod search;
 pub mod session_events;
+#[cfg(test)]
+mod test_http;
 pub mod throttle;
 pub mod toolport;
 pub mod topics_setup;

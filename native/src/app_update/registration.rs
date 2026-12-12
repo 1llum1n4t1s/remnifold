@@ -907,49 +907,82 @@ mod tests {
     }
 
     #[test]
-    fn a_new_install_skips_what_toolport_serves_and_registers_the_rest() {
-        let fresh = |mode, detect: fn(&str) -> Detection| {
-            super::plan(
-                &State::default(),
-                "/A.app/x",
-                "1.0.0",
-                false,
-                mode,
-                |_| true,
-                detect,
-            )
-            .unwrap()
-        };
-        // auto で両方が Served: CLI で登録するものは無い。
-        let plan = fresh(McpMode::Auto, served);
-        assert!(plan.fresh && plan.tools.is_empty());
+    fn a_new_install_in_auto_with_both_served_registers_nothing_directly() {
+        let plan = fresh_plan(McpMode::Auto, served);
+        assert_eq!((plan.fresh, plan.tools), (true, Vec::<&str>::new()));
+    }
+
+    #[test]
+    fn a_new_install_in_auto_with_both_served_skips_both_for_toolport() {
         assert_eq!(
-            plan.skips,
+            fresh_plan(McpMode::Auto, served).skips,
             vec![("claude", "toolport"), ("codex", "toolport")]
         );
-        // Claude だけが Served。
-        let plan = fresh(McpMode::Auto, |tool| {
-            if tool == "claude" {
-                served(tool)
-            } else {
-                Detection::NotServed
-            }
-        });
-        assert_eq!(plan.tools, vec!["codex"]);
-        assert_eq!(plan.skips, vec![("claude", "toolport")]);
-        // Unknown は判断せず直接登録する。direct は判定を無視する。
+    }
+
+    #[test]
+    fn a_new_install_in_auto_with_only_claude_served_registers_codex() {
+        assert_eq!(fresh_plan(McpMode::Auto, claude_only_served).tools, vec!["codex"]);
+    }
+
+    #[test]
+    fn a_new_install_in_auto_with_only_claude_served_skips_claude() {
         assert_eq!(
-            fresh(McpMode::Auto, |_| Detection::Unknown("x".into()))
-                .tools
-                .len(),
-            2
+            fresh_plan(McpMode::Auto, claude_only_served).skips,
+            vec![("claude", "toolport")]
         );
-        let plan = fresh(McpMode::Direct, served);
-        assert_eq!((plan.tools.len(), plan.skips.len()), (2, 0));
-        // off は直接登録せず、省いた理由を off として覚える。
-        let plan = fresh(McpMode::Off, served);
-        assert!(plan.tools.is_empty());
-        assert_eq!(plan.skips, vec![("claude", "off"), ("codex", "off")]);
+    }
+
+    #[test]
+    fn an_unknown_detection_in_auto_registers_directly() {
+        assert_eq!(
+            fresh_plan(McpMode::Auto, |_| Detection::Unknown("x".into())).tools,
+            vec!["claude", "codex"]
+        );
+    }
+
+    #[test]
+    fn direct_ignores_the_detection_and_registers_both() {
+        assert_eq!(fresh_plan(McpMode::Direct, served).tools, vec!["claude", "codex"]);
+    }
+
+    #[test]
+    fn direct_skips_nothing() {
+        assert_eq!(fresh_plan(McpMode::Direct, served).skips, Vec::<(&str, &str)>::new());
+    }
+
+    #[test]
+    fn off_registers_nothing_directly() {
+        assert_eq!(fresh_plan(McpMode::Off, served).tools, Vec::<&str>::new());
+    }
+
+    #[test]
+    fn off_remembers_off_as_the_reason() {
+        assert_eq!(
+            fresh_plan(McpMode::Off, served).skips,
+            vec![("claude", "off"), ("codex", "off")]
+        );
+    }
+
+    fn fresh_plan(mode: McpMode, detect: fn(&str) -> Detection) -> Plan {
+        super::plan(
+            &State::default(),
+            "/A.app/x",
+            "1.0.0",
+            false,
+            mode,
+            |_| true,
+            detect,
+        )
+        .unwrap()
+    }
+
+    fn claude_only_served(tool: &str) -> Detection {
+        if tool == "claude" {
+            served(tool)
+        } else {
+            Detection::NotServed
+        }
     }
 
     #[test]

@@ -654,87 +654,124 @@ pub fn atomic_write(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn endpoints_and_utf16() {
-        for value in [
-            "http://localhost:4312/",
-            "http://127.2.3.4:4312",
-            "http://[::1]:4312",
-            "https://memory.example/api",
-        ] {
-            assert!(normalize_endpoint(value).is_ok(), "{value}");
-        }
-        for value in [
-            "http://example.com",
-            "https://a:secret@example.com",
-            "https://example.com/?key=secret",
-            "https://supermemory.ai",
-            "https://x.supermemory.ai",
-            "file:///test",
-            "https://example.com/#",
-        ] {
-            assert!(normalize_endpoint(value).is_err(), "{value}");
-        }
-        assert_eq!(truncate_utf16("a🦀b", 2), "a");
-        assert_eq!(truncate_utf16("a🦀b", 3), "a🦀");
+    macro_rules! endpoint_tests {
+        ($($name:ident: $value:expr => $ok:expr;)*) => {$(
+            #[test]
+            fn $name() {
+                assert_eq!(normalize_endpoint($value).is_ok(), $ok);
+            }
+        )*};
     }
-    #[test]
-    fn remotes_preserve_legacy_identity() {
-        assert_eq!(
-            normalize_remote("git@github.com:1llum1n4t1s/Remnifold.git"),
-            "github.com/1llum1n4t1s/remnifold"
-        );
-        assert_eq!(
-            normalize_remote(
-                "https://user:password@GitHub.com/1llum1n4t1s/Remnifold.git?token=hidden"
-            ),
-            "github.com/1llum1n4t1s/remnifold"
-        );
-    }
-    #[test]
-    fn untracked_dot_git_folder_preserves_project_provenance() {
-        let parent =
-            std::env::temp_dir().join(format!("remnifold-context-{}", uuid::Uuid::new_v4()));
-        let folder = parent.join("project.GIT");
-        fs::create_dir_all(&folder).unwrap();
-        let context = get_project_context(&folder).unwrap();
-        assert_eq!(context["projectName"], "project");
-        let expected = format!(
-            "repo_project__{}",
-            &sha256(format!("path:{}", folder.display()))[..16]
-        );
-        assert_eq!(context["containerTag"], expected);
-        if std::env::var("REMNIFOLD_KEEP_TEST_STATE").as_deref() != Ok("1") {
-            fs::remove_dir_all(parent).unwrap();
+    mod normalize_endpoint {
+        use super::*;
+        endpoint_tests! {
+            localhost_with_a_trailing_slash_is_accepted: "http://localhost:4312/" => true;
+            a_loopback_ipv4_address_is_accepted: "http://127.2.3.4:4312" => true;
+            a_loopback_ipv6_address_is_accepted: "http://[::1]:4312" => true;
+            an_https_host_with_a_path_is_accepted: "https://memory.example/api" => true;
+            plain_http_to_a_remote_host_is_rejected: "http://example.com" => false;
+            credentials_in_the_url_are_rejected: "https://a:secret@example.com" => false;
+            a_query_string_is_rejected: "https://example.com/?key=secret" => false;
+            the_supermemory_apex_is_rejected: "https://supermemory.ai" => false;
+            a_supermemory_subdomain_is_rejected: "https://x.supermemory.ai" => false;
+            a_file_url_is_rejected: "file:///test" => false;
+            an_empty_fragment_is_rejected: "https://example.com/#" => false;
         }
     }
-    #[test]
-    fn legacy_settings_preserve_integral_json_numbers_and_recall_limits() {
-        let home =
-            std::env::temp_dir().join(format!("remnifold-settings-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&home).unwrap();
-        fs::write(home.join("remnifold.json"), b"unfinished").unwrap();
-        fs::write(
-            home.join("supermemory.json"),
-            br#"{"maxMemories":4.0,"maxRecentTasks":0.0,"recallMode":"off"}"#,
-        )
-        .unwrap();
-        let config = Config {
-            base_url: String::new(),
-            api_key: String::new(),
-            raw: json!({}),
-            codex_home: home.clone(),
-            roots: crate::paths::Roots {
-                config: home.join("unused-new-root"),
-                state: home.join("unused-new-root"),
-            },
-        };
-        let settings = read_settings(&config);
-        assert_eq!(settings["maxMemories"].as_u64(), Some(4));
-        assert_eq!(settings["maxRecentTasks"].as_u64(), Some(0));
-        assert_eq!(settings["recallMode"], "off");
-        if std::env::var("REMNIFOLD_KEEP_TEST_STATE").as_deref() != Ok("1") {
-            fs::remove_dir_all(home).unwrap();
+    mod truncate_utf16 {
+        use super::*;
+        #[test]
+        fn a_limit_inside_a_surrogate_pair_drops_the_pair() {
+            assert_eq!(truncate_utf16("a🦀b", 2), "a");
+        }
+        #[test]
+        fn a_limit_after_a_surrogate_pair_keeps_the_pair() {
+            assert_eq!(truncate_utf16("a🦀b", 3), "a🦀");
+        }
+    }
+    mod legacy_remote_identity {
+        use super::*;
+        #[test]
+        fn an_scp_remote_maps_to_the_legacy_identity() {
+            assert_eq!(
+                normalize_remote("git@github.com:1llum1n4t1s/Remnifold.git"),
+                "github.com/1llum1n4t1s/remnifold"
+            );
+        }
+        #[test]
+        fn an_https_remote_with_credentials_and_a_query_maps_to_the_legacy_identity() {
+            assert_eq!(
+                normalize_remote(
+                    "https://user:password@GitHub.com/1llum1n4t1s/Remnifold.git?token=hidden"
+                ),
+                "github.com/1llum1n4t1s/remnifold"
+            );
+        }
+    }
+    mod untracked_dot_git_folder {
+        use super::*;
+        fn context() -> (Value, PathBuf) {
+            let parent =
+                std::env::temp_dir().join(format!("remnifold-context-{}", uuid::Uuid::new_v4()));
+            let folder = parent.join("project.GIT");
+            fs::create_dir_all(&folder).unwrap();
+            let context = get_project_context(&folder).unwrap();
+            fs::remove_dir_all(&parent).unwrap();
+            (context, folder)
+        }
+        #[test]
+        fn the_project_name_drops_the_dot_git_suffix() {
+            assert_eq!(context().0["projectName"], "project");
+        }
+        #[test]
+        fn the_container_tag_comes_from_the_path() {
+            let (context, folder) = context();
+            assert_eq!(
+                context["containerTag"],
+                format!(
+                    "repo_project__{}",
+                    &sha256(format!("path:{}", folder.display()))[..16]
+                )
+            );
+        }
+    }
+    mod legacy_settings {
+        use super::*;
+        fn settings() -> Value {
+            let home =
+                std::env::temp_dir().join(format!("remnifold-settings-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&home).unwrap();
+            fs::write(home.join("remnifold.json"), b"unfinished").unwrap();
+            fs::write(
+                home.join("supermemory.json"),
+                br#"{"maxMemories":4.0,"maxRecentTasks":0.0,"recallMode":"off"}"#,
+            )
+            .unwrap();
+            let config = Config {
+                base_url: String::new(),
+                api_key: String::new(),
+                raw: json!({}),
+                codex_home: home.clone(),
+                roots: crate::paths::Roots {
+                    config: home.join("unused-new-root"),
+                    state: home.join("unused-new-root"),
+                },
+            };
+            let settings = read_settings(&config);
+            fs::remove_dir_all(&home).unwrap();
+            settings
+        }
+        #[test]
+        fn an_integral_float_max_memories_becomes_an_integer() {
+            assert_eq!(settings()["maxMemories"].as_u64(), Some(4));
+        }
+        #[test]
+        fn a_zero_float_max_recent_tasks_becomes_zero() {
+            assert_eq!(settings()["maxRecentTasks"].as_u64(), Some(0));
+        }
+        #[test]
+        fn the_recall_mode_is_kept() {
+            assert_eq!(settings()["recallMode"], "off");
         }
     }
 
@@ -768,8 +805,11 @@ mod tests {
     mod remote_identity {
         use super::*;
         #[test]
-        fn nothing_to_normalize() {
+        fn an_empty_remote() {
             assert_eq!(normalize_remote(""), "");
+        }
+        #[test]
+        fn a_blank_remote() {
             assert_eq!(normalize_remote(" \t "), "");
         }
         #[test]
@@ -841,23 +881,37 @@ mod tests {
         }
         #[cfg(windows)]
         #[test]
-        fn a_windows_drive_path_is_a_local_file_identity() {
-            for raw in ["C:\\Repo", "C:/Repo", "d:\\work\\Repo.git"] {
-                let identity = normalize_remote(raw);
-                assert!(identity.starts_with("file:"), "{raw}: {identity}");
-                assert!(!identity.starts_with("c/") && !identity.starts_with("d/"), "{raw}: {identity}");
-            }
+        fn a_backslash_drive_path_is_a_local_file_identity() {
+            assert!(normalize_remote("C:\\Repo").starts_with("file:"));
+        }
+        #[cfg(windows)]
+        #[test]
+        fn a_slash_drive_path_is_a_local_file_identity() {
+            assert!(normalize_remote("C:/Repo").starts_with("file:"));
+        }
+        #[cfg(windows)]
+        #[test]
+        fn a_lowercase_drive_path_with_a_git_suffix_is_a_local_file_identity() {
+            assert!(normalize_remote("d:\\work\\Repo.git").starts_with("file:"));
         }
         #[cfg(not(windows))]
         #[test]
         fn a_drive_like_scp_address_stays_remote_off_windows() {
             assert_eq!(normalize_remote("h:/srv/repo.git"), "h/srv/repo");
+        }
+        #[cfg(not(windows))]
+        #[test]
+        fn a_drive_path_stays_remote_off_windows() {
             assert_eq!(normalize_remote("C:\\Repo"), "c/\\repo");
         }
         #[cfg(windows)]
         #[test]
-        fn a_windows_drive_path_keeps_its_drive_on_windows() {
+        fn a_backslash_drive_path_keeps_its_drive_on_windows() {
             assert_eq!(normalize_remote("C:\\Repo"), "file:c:\\repo");
+        }
+        #[cfg(windows)]
+        #[test]
+        fn a_slash_drive_path_keeps_its_drive_on_windows() {
             assert_eq!(normalize_remote("C:/Repo"), "file:c:\\repo");
         }
         #[test]
@@ -949,31 +1003,65 @@ mod tests {
             }
         }
         #[test]
-        fn a_drive_path_origin_has_no_legacy_tag_outside_windows_and_for_other_remotes() {
+        fn an_ordinary_remote_has_no_legacy_tag() {
             let root = Path::new("/work/proj");
             assert_eq!(legacy_container_tag(root, "github.com/acme/widget"), None);
-            assert_eq!(legacy_container_tag(root, "git@host.example:org/repo.git"), None);
-            if !cfg!(windows) {
-                assert_eq!(legacy_container_tag(root, "h:/srv/repo.git"), None);
-                assert_eq!(legacy_container_tag(root, "C:\\Repo"), None);
-            }
         }
-        #[cfg(windows)]
         #[test]
-        fn a_drive_path_origin_keeps_its_old_tag_for_reading() {
+        fn an_scp_remote_has_no_legacy_tag() {
             let root = Path::new("/work/proj");
-            for (raw, old_identity) in [("C:\\Repo", "c/\\repo"), ("C:/Repo", "c/repo")] {
-                assert_eq!(
-                    legacy_container_tag(root, raw),
-                    Some(tag("repo", old_identity)),
-                    "{raw}"
-                );
-                assert_ne!(legacy_container_tag(root, raw).unwrap(), tag("repo", &normalize_remote(raw)));
-            }
+            assert_eq!(legacy_container_tag(root, "git@host.example:org/repo.git"), None);
+        }
+        #[cfg(not(windows))]
+        #[test]
+        fn a_drive_like_scp_address_has_no_legacy_tag_off_windows() {
+            let root = Path::new("/work/proj");
+            assert_eq!(legacy_container_tag(root, "h:/srv/repo.git"), None);
+        }
+        #[cfg(not(windows))]
+        #[test]
+        fn a_drive_path_has_no_legacy_tag_off_windows() {
+            let root = Path::new("/work/proj");
+            assert_eq!(legacy_container_tag(root, "C:\\Repo"), None);
         }
         #[cfg(windows)]
         #[test]
-        fn the_read_context_writes_the_new_tag_and_also_reads_the_old_one() {
+        fn a_backslash_drive_path_keeps_its_old_tag_for_reading() {
+            let root = Path::new("/work/proj");
+            assert_eq!(
+                legacy_container_tag(root, "C:\\Repo"),
+                Some(tag("repo", "c/\\repo"))
+            );
+        }
+        #[cfg(windows)]
+        #[test]
+        fn a_slash_drive_path_keeps_its_old_tag_for_reading() {
+            let root = Path::new("/work/proj");
+            assert_eq!(
+                legacy_container_tag(root, "C:/Repo"),
+                Some(tag("repo", "c/repo"))
+            );
+        }
+        #[cfg(windows)]
+        #[test]
+        fn a_backslash_drive_path_old_tag_differs_from_the_new_tag() {
+            let root = Path::new("/work/proj");
+            assert_ne!(
+                legacy_container_tag(root, "C:\\Repo").unwrap(),
+                tag("repo", &normalize_remote("C:\\Repo"))
+            );
+        }
+        #[cfg(windows)]
+        #[test]
+        fn a_slash_drive_path_old_tag_differs_from_the_new_tag() {
+            let root = Path::new("/work/proj");
+            assert_ne!(
+                legacy_container_tag(root, "C:/Repo").unwrap(),
+                tag("repo", &normalize_remote("C:/Repo"))
+            );
+        }
+        #[cfg(windows)]
+        fn read_context_of_a_drive_origin() -> Value {
             let dir = std::env::temp_dir().join(format!("remnifold-legacy-tag-{}", uuid::Uuid::new_v4()));
             fs::create_dir_all(&dir).unwrap();
             for args in [&["init", "-q"][..], &["remote", "add", "origin", "C:\\Repo"][..]] {
@@ -981,11 +1069,29 @@ mod tests {
             }
             let context = get_read_context(&dir, &json!({})).unwrap();
             fs::remove_dir_all(&dir).unwrap();
-            let new_tag = tag("repo", &normalize_remote("C:\\Repo"));
-            let old_tag = tag("repo", "c/\\repo");
-            assert_eq!(context["containerTag"], new_tag);
-            let read: Vec<&str> = context["readTags"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-            assert!(read.contains(&new_tag.as_str()) && read.contains(&old_tag.as_str()), "{read:?}");
+            context
+        }
+        #[cfg(windows)]
+        fn read_tags(context: &Value) -> Vec<String> {
+            context["readTags"].as_array().unwrap().iter().filter_map(Value::as_str).map(str::to_owned).collect()
+        }
+        #[cfg(windows)]
+        #[test]
+        fn the_read_context_writes_the_new_tag() {
+            assert_eq!(
+                read_context_of_a_drive_origin()["containerTag"],
+                tag("repo", &normalize_remote("C:\\Repo"))
+            );
+        }
+        #[cfg(windows)]
+        #[test]
+        fn the_read_context_also_reads_the_new_tag() {
+            assert!(read_tags(&read_context_of_a_drive_origin()).contains(&tag("repo", &normalize_remote("C:\\Repo"))));
+        }
+        #[cfg(windows)]
+        #[test]
+        fn the_read_context_also_reads_the_old_tag() {
+            assert!(read_tags(&read_context_of_a_drive_origin()).contains(&tag("repo", "c/\\repo")));
         }
         #[test]
         fn a_dot_git_folder_without_a_remote_is_named_git() {
