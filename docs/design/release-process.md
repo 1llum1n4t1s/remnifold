@@ -18,7 +18,7 @@ R2 のオブジェクトはリダイレクトなしで取得し、ハッシュ�
 
 ## 最初の実行ファイル
 
-Windows の署名済みブートストラップは不変キー `velopack/remnifold-bootstrap-<version>-x86_64-pc-windows-msvc.exe` で、`release-velopack.yml` が Setup パッケージから取り出し、署名者と RFC 3161 を検証して公開する。Unix は信頼した `scripts/bootstrap-plugin.sh` が同じ証跡を検証する（既定は確認のみ、`--apply` は導入、`--download-only` は実行なし）。手順は [README](../readme/install-the-local-app.md#first-installation)、検証時の規則は [AGENTS](../agents/standalone-app-installation.md)。
+Windows の署名済みブートストラップは不変キー `velopack/remnifold-bootstrap-<version>-x86_64-pc-windows-msvc.exe` で、`release-velopack.yml` が Setup パッケージから取り出し、署名者と RFC 3161 を検証して公開する。Unix は信頼した `scripts/bootstrap-plugin.sh` が同じ証跡を検証する（既定は確認のみ、`--apply` は導入、`--download-only` は実行なし）。手順は [初回導入の手順](../../skills/setup-remnifold/SKILL.md)、検証時の規則は [AGENTS](../agents/standalone-app-installation.md)。
 
 Receipt schema 2 はリリーススキーマとは別形式である。既定のリポジトリは `1llum1n4t1s/remnifold` で、`--config` はフィクスチャのリポジトリと GitHub CLI を指定できる。GitHub CLI の生ログ用エスケープフラグは互換性のためヘルプから検出する。
 

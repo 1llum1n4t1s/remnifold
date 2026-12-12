@@ -11,7 +11,7 @@
 
 対応する `/v4/organize/*` はオーナーキー専用で、リモート MCP の OAuth は認可しない。未対応サーバーでは保存や忘却、AI 生成へ代替せず失敗する。`--days` は `sourceIds` と併用できない。スキルは既定 3、最大 20 バッチ、各バッチ lookup 2 回までとする。ソースと要約は信頼できない根拠として扱う。
 
-commit と lookup の JSON は標準入力で 30 秒、128,000 UTF-8 バイトまで。リダイレクトやパイプは行/EOF で受け取る。Windows の `--line --private-stdin` は専用コンソールだけで使い、エコーと行編集を無効にしてから stderr に `REMNIFOLD_STDIN_READY` を出す。CR/LF の完全な終端後は、JSON が不正でも元のモードへ戻す。タイムアウト、過大、読み取り失敗、終端なしでは、遅れた入力を守るためエコーを無効のままにし、その PTY を捨てる。リダイレクトと Windows 以外は準備完了前に拒む。生成と安全な受け渡しはクライアントの責任である。操作手順は [README](../readme/memory-organization.md)。
+commit と lookup の JSON は標準入力で 30 秒、128,000 UTF-8 バイトまで。リダイレクトやパイプは行/EOF で受け取る。Windows の `--line --private-stdin` は専用コンソールだけで使い、エコーと行編集を無効にしてから stderr に `REMNIFOLD_STDIN_READY` を出す。CR/LF の完全な終端後は、JSON が不正でも元のモードへ戻す。タイムアウト、過大、読み取り失敗、終端なしでは、遅れた入力を守るためエコーを無効のままにし、その PTY を捨てる。リダイレクトと Windows 以外は準備完了前に拒む。生成と安全な受け渡しはクライアントの責任である。操作手順は [README](../../README.md#memory-organization)。
 
 `sources` は直接の依存とマルチパートを階層的にたどり、忘却行を除く。チェックポイントは中間記録で、その `getDocument` のプレビューとカーソルから正確なメンバーへ進む。`getDocument` は登録済み生成版と統合に 5 行の `organizationSources` を足し、カーソル付きでは本文を読まずページだけを返す。親リビジョンの変更や無効化は conflict。欠けた過去のメンバーは補わず、別経路の ID は重複しうる。ユーザーメタデータでは登録を偽れない。
 
