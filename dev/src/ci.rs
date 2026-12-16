@@ -463,14 +463,14 @@ mod tests {
     }
 
     #[test]
-    fn release_velopack_windows_job_signs_with_pinned_sigilune() {
+    fn release_velopack_windows_job_signs_with_sigilune_from_the_v1_tag() {
         let blocks = job_blocks(VELOPACK_WORKFLOW);
         let workflow = VELOPACK_WORKFLOW;
         let windows = job(&blocks, "windows-installer");
         assert!(windows.contains("runs-on: windows-latest"));
         assert!(windows.contains("-Channel win"));
-        // Sigilune は版とコミット SHA の固定で取得する（リポジトリ変数の版指定は使わない）。
-        assert!(windows.contains("$sigiluneVersion") && windows.contains("$sigiluneCommit"));
+        // Sigilune は移動タグ v1 を git で取得する（Action とリポジトリ変数の版指定は使わない）。
+        assert!(windows.contains("1llum1n4t1s/Sigilune.git refs/tags/v1"));
         assert!(!workflow.contains("vars.SIGILUNE_VERSION"));
         assert!(windows.contains("secrets.SIGILUNE_EMAIL"));
         assert!(windows.contains("secrets.R2_RELEASE_ACCESS_KEY_ID"));

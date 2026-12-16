@@ -14,7 +14,7 @@
 #
 # 方針:
 # - 実行可能な Actions を使わない（R2 と署名の Secrets を持つため。SHA 固定の Action を使う ci.yml とは異なる）。
-#   checkout は git のコマンドで行い、Sigilune は R2 配布の版とコミット SHA を固定して git で取得して導入する。
+#   checkout は git のコマンドで行い、Sigilune も移動タグ v1 を git で取得して導入する。
 #   成果物の受け渡しに upload-artifact が要らないよう、梱包・署名と配信は同じ job で行う。
 # - 署名の Secrets（Sigilune・Apple）と R2 の Secrets は、それぞれ使う step だけへ渡す（ビルド・梱包の step には
 #   渡さない。macOS の梱包 step へは identity 名・プロファイル名・キーチェーンのパスだけを渡す）。
@@ -194,20 +194,22 @@ jobs:
           cargo build --locked --release --target x86_64-pc-windows-msvc --target-dir $target --bin remnifold
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Install Sigilune at the pinned version without executable Actions
+      - name: Install the latest released Sigilune without executable Actions
         if: env.PUBLISHED != 'true'
         run: |
           $ErrorActionPreference = 'Stop'
-          # Sigilune は R2 配布の版とコミット SHA を固定する（タグは使わない）。更新するときはこの 2 行を同時に変える。
-          $sigiluneVersion = '1.1.6'
-          $sigiluneCommit = '5060d2bf7388825b54d79907537d104676d36bce'
+          # 移動タグ v1 は、配信が成功した最新版の commit だけを指す。入れる版は、その commit の Cargo.toml から決める。
           $source = Join-Path $env:RUNNER_TEMP 'sigilune-src'
           git init -q $source
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git -C $source fetch --depth 1 https://github.com/1llum1n4t1s/Sigilune.git $sigiluneCommit
+          git -C $source fetch --depth 1 https://github.com/1llum1n4t1s/Sigilune.git refs/tags/v1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git -C $source checkout -q --detach FETCH_HEAD
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cargo = Get-Content -LiteralPath (Join-Path $source 'Cargo.toml') -Raw
+          if ($cargo -notmatch '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"') { throw 'Could not read the Sigilune version from Cargo.toml.' }
+          $sigiluneVersion = $Matches[1]
+          Write-Host "Sigilune v$sigiluneVersion ($(git -C $source rev-parse HEAD))"
           $install = Join-Path $env:RUNNER_TEMP 'sigilune'
           & (Join-Path $source 'install.ps1') -Version $sigiluneVersion -InstallDir $install -NoPath
           "SIGILUNE_EXE=$(Join-Path $install 'sigilune.exe')" >> $env:GITHUB_ENV
