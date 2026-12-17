@@ -147,7 +147,11 @@ test("parseEnrichmentPayload: empty facts and topics", () => {
   assert.deepEqual(parseEnrichmentPayload(payload([], [])), { facts: [], topics: [] });
 });
 
-for (const [name, text] of [["not JSON", "{"], ["an array", "[]"], ["missing facts", '{"topics":[]}'], ["facts that are not a list", '{"facts":{},"topics":[]}'], ["topics that are not a list", '{"facts":[],"topics":"x"}']]) {
+test("parseEnrichmentPayload: facts may be omitted", () => {
+  assert.deepEqual(parseEnrichmentPayload('{"topics":["Cloudflare D1"]}'), { facts: [], topics: ["Cloudflare D1"] });
+});
+
+for (const [name, text] of [["not JSON", "{"], ["an array", "[]"], ["facts that are not a list", '{"facts":{},"topics":[]}'], ["topics that are not a list", '{"facts":[],"topics":"x"}']]) {
   test(`parseEnrichmentPayload: ${name}`, () => {
     assert.throws(() => parseEnrichmentPayload(text), (error) => error instanceof Error);
   });

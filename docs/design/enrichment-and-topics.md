@@ -4,6 +4,8 @@
 
 ## トピックと API
 
+Workers AI に要求する抽出はトピックだけで、事実は要求しない（事実を読むのは `/v4/profile` と `/v4/graph` だけで、同梱クライアントは呼ばないため）。事実の表・API・新旧の処理は残る。抽出し直した記録と更新した記録は自分の事実を失い、それが置き換えていた古い事実は active に戻って、以後は置き換わらない。
+
 移行 0004 はリビジョン付き `memory_topics` と分類状態を追加する。Workers AI の抽出と、明示され検証済みの `metadata.topics` をラベルにする。トピックは内容、コンテナは保存先、プロジェクトは来歴。事実の裏付けと置き換えは、コンテナと来歴が一致する範囲に限る。
 
 `GET /v4/topics` は件数と未分類数を返す。`POST /v3/documents/list` は既定で全コンテナを対象とし、コンテナと正規化したトピックで絞れる。`__unclassified__` は現在のトピック行がない記録を選ぶ。`projection` は完全、`index`、`ids`、`capture` の形を選ぶ。セットアップは `enrichmentEligible` を指定し、opt-out が古い対象の選択を妨げない。
@@ -38,6 +40,6 @@
 
 ## 抽出の拾い直しの調整
 
-平均約20 Neurons/件で、上限48件/日なら約960/日、長い応答が多ければ約1,700〜2,750/日（無料枠10,000/日）。定数は `server/src/index.ts` の `EXTRACTION_RETRY_INTERVAL_MINUTES`（30）、`_BUSY_DAY_THRESHOLD`、`_MAX_ATTEMPTS`、`_TIMEOUT_MS`。
+平均約20 Neurons/件で、上限48件/日なら約960/日、長い応答が多ければ約1,700〜2,750/日（無料枠10,000/日。いずれも事実も出力していた時期の値で、トピックだけの抽出ではこれより少ない）。定数は `server/src/index.ts` の `EXTRACTION_RETRY_INTERVAL_MINUTES`（30）、`_BUSY_DAY_THRESHOLD`、`_MAX_ATTEMPTS`、`_TIMEOUT_MS`。
 
 任意の `EXTRACTION_BACKLOG_UNTIL`（ISO 8601 UTC）は期限前7日間だけ効く一括モードで、15分枠ごとに最大20件を同時4件で処理し、忙しい日の判定を飛ばす。cron 開始から8分で新しい行を始めず、失敗しても続けて最初の例外を最後に再送出する。最大約1,600 Neurons/時なので `wrangler*.jsonc` に常設せず、期限が過ぎたら外す。

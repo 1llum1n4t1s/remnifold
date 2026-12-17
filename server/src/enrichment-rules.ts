@@ -123,12 +123,14 @@ export function cosineSimilarity(left: number[], right: number[]): number {
 
 export function parseEnrichmentPayload(contentJson: string): ExtractedEnrichment {
   const parsed: unknown = JSON.parse(contentJson);
-  if (!isObject(parsed) || !Array.isArray(parsed.facts) || !Array.isArray(parsed.topics)) {
+  // 抽出はトピックだけを要求するので、facts は無くてよい。
+  const facts: unknown = isObject(parsed) && parsed.facts !== undefined ? parsed.facts : [];
+  if (!isObject(parsed) || !Array.isArray(facts) || !Array.isArray(parsed.topics)) {
     throw new Error("Workers AI returned an invalid enrichment payload");
   }
 
   const unique = new Map<string, ExtractedFact>();
-  for (const value of parsed.facts.slice(0, MAX_FACTS_PER_MEMORY)) {
+  for (const value of facts.slice(0, MAX_FACTS_PER_MEMORY)) {
     if (!isObject(value)) continue;
     const subject = cleanFactPart(value.subject, 200);
     const predicate = cleanFactPart(value.predicate, 160);
