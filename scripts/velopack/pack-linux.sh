@@ -20,8 +20,8 @@
 # ハッシュ照合で信頼する（署名はしない。native/src/app_update/trust.rs）。アプリは適用前に、nupkg の中に
 # AppImage がちょうど1つあることと、置き場が自分だけのものであることを確かめる。ここでも同じ形を確かめる。
 #
-# vpk 1.3.39-g8d2844f は AppImage のランタイム（AppImage/type2-runtime、静的リンク）を同梱しているが、Linux 上での squashfs の
-# 作成には外部の `mksquashfs`（Ubuntu では squashfs-tools）を呼ぶ（velopack 1.3.39-g8d2844f の AppImageTool.cs。Windows からの
+# vpk は AppImage のランタイム（AppImage/type2-runtime、静的リンク）を同梱しているが、Linux 上での squashfs の
+# 作成には外部の `mksquashfs`（Ubuntu では squashfs-tools）を呼ぶ（velopack 1.2.161 の AppImageTool.cs。Windows からの
 # クロス梱包だけは同梱の mksquashfs.exe を使う）。無ければ梱包の前に止める。
 set -euo pipefail
 umask 022
@@ -51,9 +51,12 @@ done
 if [[ -n "$binary" ]]; then
   [[ "$binary" = /* && -f "$binary" ]] || { echo 'The binary must be an absolute path to an existing file.' >&2; exit 1; }
 fi
-# vpk の起動時の新版確認は切る（CI・SSH の非対話セッションで戻らないことがあるため）。版は固定の 1.3.39-g8d2844f を要求する。
+# vpk の起動時の新版確認は切る（CI・SSH の非対話セッションで戻らないことがあるため）。版は native/Cargo.toml の velopack crate と同じ版を要求する
+# （CI は NuGet の最新安定版を入れるため、crate が最新安定版でなければここで止まる）。
+vpk_expected="$(sed -n 's/^velopack *=.*version *= *"=\{0,1\}\([^"]*\)".*/\1/p' "$(dirname "$0")/../../native/Cargo.toml" | head -n 1)"
+[[ -n "$vpk_expected" ]] || { echo 'Could not read the velopack crate version from native/Cargo.toml.' >&2; exit 1; }
 vpk_help="$(vpk --skip-updates --help 2>&1 | sed $'s/\x1b\\[[0-9;]*m//g')"
-grep -q 'Velopack CLI 1\.3\.39-g8d2844f' <<<"$vpk_help" || { echo 'Velopack CLI 1.3.39-g8d2844f is required.' >&2; exit 1; }
+grep -qF "Velopack CLI $vpk_expected" <<<"$vpk_help" || { echo "Velopack CLI $vpk_expected (the velopack crate version in native/Cargo.toml) is required. Install the latest stable vpk and update the velopack crate to it (re-check native/src/app_update/trust.rs against the new nupkg layout)." >&2; exit 1; }
 command -v mksquashfs >/dev/null || { echo 'mksquashfs is required (sudo apt install squashfs-tools).' >&2; exit 1; }
 command -v file >/dev/null || { echo 'file is required.' >&2; exit 1; }
 # 版の取り出し（--version 省略時）と nupkg の検査に python3 を使う。ビルドと梱包の後で初めて落ちないよう、先に確かめる。

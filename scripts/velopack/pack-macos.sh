@@ -73,9 +73,12 @@ if [[ -n "$cargo_target_dir" ]]; then
   [[ "$cargo_target_dir" = /* ]] || { echo 'The cargo target directory must be an absolute path.' >&2; exit 1; }
 fi
 # vpk は起動時に新しい版を確認しに行く。SSH の非対話セッションではこの確認が戻らないことがあるため
-# （実機で確認）、--skip-updates で切る。版は固定の 1.3.39-g8d2844f を要求する。
+# （実機で確認）、--skip-updates で切る。版は native/Cargo.toml の velopack crate と同じ版を要求する
+# （CI は NuGet の最新安定版を入れるため、crate が最新安定版でなければここで止まる）。
+vpk_expected="$(sed -n 's/^velopack *=.*version *= *"=\{0,1\}\([^"]*\)".*/\1/p' "$(dirname "$0")/../../native/Cargo.toml" | head -n 1)"
+[[ -n "$vpk_expected" ]] || { echo 'Could not read the velopack crate version from native/Cargo.toml.' >&2; exit 1; }
 vpk_help="$(vpk --skip-updates --help 2>&1 | sed $'s/\x1b\\[[0-9;]*m//g')"
-grep -q 'Velopack CLI 1\.3\.39-g8d2844f' <<<"$vpk_help" || { echo 'Velopack CLI 1.3.39-g8d2844f is required.' >&2; exit 1; }
+grep -qF "Velopack CLI $vpk_expected" <<<"$vpk_help" || { echo "Velopack CLI $vpk_expected (the velopack crate version in native/Cargo.toml) is required. Install the latest stable vpk and update the velopack crate to it (re-check native/src/app_update/trust.rs against the new nupkg layout)." >&2; exit 1; }
 
 # 本人の Apple Developer のチーム ID（公開情報）。trust.rs の EXPECTED_TEAM_ID と同じ値。
 team_id='SL228Y8UUR'

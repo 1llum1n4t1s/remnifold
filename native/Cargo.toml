@@ -32,11 +32,13 @@ tar = "0.4"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 unicode-normalization = "0.1"
-# Setup（Velopack）導入版のフック処理・更新の取得と適用（vpk の版は梱包スクリプトと CI が同じ版に固定する。一致は自動では確かめないので、版を上げるときは全部を手で揃える）。
-# 1.3.39-g8d2844f はプレリリース版（zip 9.x を使い、zip 8.6.0 の脆弱性と derivative の警告を避けるため採用）。
+# Setup（Velopack）導入版のフック処理・更新の取得と適用。vpk は NuGet の最新安定版（プレリリース除く）を解決して入れ、この crate の版と
+# 一致しなければ梱包スクリプト（scripts/velopack/pack-*）が止まる。版を上げるときは、この版を NuGet の最新安定版へ合わせる。
+# 安定版だけを使う方針（プレリリースの 1.3.39-g8d2844f から戻した。既知の代償: zip 8.6.0 の RUSTSEC と derivative の警告、
+# フィードの FileName を安全な名前にする処理が無いこと）。
 # public-utils は依存を増やさず `velopack::bundle` を公開するだけの機能。macOS の署名検証で、UpdateMac が導入先へ
 # 展開するのと同じ関数（extract_lib_contents_to_path）で nupkg を展開し、実際に入れ替わる中身そのものを検証するために使う。
-velopack = { version = "=1.3.39-g8d2844f", default-features = false, features = ["public-utils"] }
+velopack = { version = "=1.2.161", default-features = false, features = ["public-utils"] }
 zip = { version = "9.8.1", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
