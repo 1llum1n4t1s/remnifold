@@ -409,11 +409,6 @@ mod tests {
             );
             assert_eq!(report["graph"], json!({"factCount":2,"relationCount":1}));
             assert_eq!(report["profile"], json!({"dynamicCount":1}));
-        }
-
-        #[test]
-        fn a_complete_run_without_keep_reports_nothing_retained() {
-            let report = run(World::default(), false).result.unwrap();
             assert_eq!(report["cleanup"]["retainedIds"], json!([]));
             assert_eq!(report["cleanup"]["cleanupFailedIds"], json!([]));
             assert_eq!(report["cleanup"]["documentIds"], json!(["id-1", "id-2"]));

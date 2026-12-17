@@ -129,34 +129,6 @@ fn json_bytes(value: &Value) -> Result<Vec<u8>> {
     bytes.push(b'\n');
     Ok(bytes)
 }
-fn valid_version(version: &str) -> bool {
-    let (version, build) = version
-        .split_once('+')
-        .map_or((version, None), |(a, b)| (a, Some(b)));
-    let identifiers = |value: &str, numeric_guard: bool| {
-        value.split('.').all(|part| {
-            !part.is_empty()
-                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                && (!numeric_guard
-                    || !part.bytes().all(|b| b.is_ascii_digit())
-                    || part == "0"
-                    || !part.starts_with('0'))
-        })
-    };
-    if !build.is_none_or(|s| identifiers(s, false)) {
-        return false;
-    }
-    let (core, pre) = version
-        .split_once('-')
-        .map_or((version, None), |(a, b)| (a, Some(b)));
-    core.split('.').count() == 3
-        && core.split('.').all(|part| {
-            !part.is_empty()
-                && part.bytes().all(|b| b.is_ascii_digit())
-                && (part == "0" || !part.starts_with('0'))
-        })
-        && pre.is_none_or(|s| identifiers(s, true))
-}
 fn native_version(repo: &Path) -> Result<String> {
     let path = repo.join("native/Cargo.toml");
     safe_path(&path)?;
@@ -334,7 +306,10 @@ fn verified_plugin_version(repo: &Path, files: &BTreeMap<String, Vec<u8>>) -> Re
         plugin["skills"] == "./skills/" && plugin["mcpServers"] == "./.mcp.json",
         "portable plugin references required"
     );
-    ensure!(valid_version(version), "plugin SemVer required");
+    ensure!(
+        crate::release_manifest::version(version),
+        "plugin SemVer required"
+    );
     ensure!(
         native_version(repo)? == version,
         "version mismatch: native/Cargo.toml"
@@ -540,7 +515,7 @@ mod tests {
             "1.0.15-alpha.0+abc.01",
             "1.0.15+abc",
         ] {
-            assert!(valid_version(value), "{value}");
+            assert!(crate::release_manifest::version(value), "{value}");
         }
         for value in [
             "01.0.15",
@@ -551,7 +526,7 @@ mod tests {
             "1.0.15+a..b",
             "1.0.15+a+b",
         ] {
-            assert!(!valid_version(value), "{value}");
+            assert!(!crate::release_manifest::version(value), "{value}");
         }
     }
     fn pe_header() -> Vec<u8> {

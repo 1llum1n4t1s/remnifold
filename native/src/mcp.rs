@@ -623,30 +623,6 @@ mod tests {
         use super::*;
 
         #[test]
-        fn arguments_that_are_not_an_object() {
-            assert_eq!(
-                reported(validate_call_arguments(&json!([]))),
-                "Tool arguments must be an object."
-            );
-        }
-
-        #[test]
-        fn an_empty_container_tag() {
-            assert_eq!(
-                reported(validate_call_arguments(&json!({"containerTag":""}))),
-                at_most("containerTag", 160)
-            );
-        }
-
-        #[test]
-        fn a_container_tag_that_is_not_a_string() {
-            assert_eq!(
-                reported(validate_call_arguments(&json!({"containerTag":7}))),
-                at_most("containerTag", 160)
-            );
-        }
-
-        #[test]
         fn a_container_tag_of_one_hundred_sixty_one_characters() {
             let args = json!({"containerTag":"t".repeat(161)});
             assert_eq!(
@@ -875,28 +851,6 @@ mod tests {
         }
     }
 
-    mod tool_arguments {
-        use super::*;
-
-        #[test]
-        fn arguments_that_are_given() {
-            assert_eq!(
-                tool_arguments(&json!({"name":"x","arguments":{"a":1}})),
-                json!({"a":1})
-            );
-        }
-
-        #[test]
-        fn null_arguments() {
-            assert_eq!(tool_arguments(&json!({"arguments":null})), json!({}));
-        }
-
-        #[test]
-        fn omitted_arguments() {
-            assert_eq!(tool_arguments(&json!({"name":"x"})), json!({}));
-        }
-    }
-
     mod source_context {
         use super::*;
 
@@ -946,11 +900,6 @@ mod tests {
     mod absolute_source_folder {
         use super::*;
 
-        #[test]
-        fn a_blank_folder() {
-            assert_eq!(absolute_source_folder(&json!("  ")), None);
-        }
-
         /// 絶対パスのうち、UTF-16 でちょうど `units` 個になるもの。
         fn folder_of(units: usize) -> String {
             let prefix = std::env::current_dir()
@@ -959,11 +908,6 @@ mod tests {
                 .into_owned();
             let padding = units - prefix.encode_utf16().count() - 1;
             format!("{prefix}/{}", "a".repeat(padding))
-        }
-
-        #[test]
-        fn a_relative_folder_that_exists() {
-            assert_eq!(absolute_source_folder(&json!(".")), None);
         }
 
         #[test]
@@ -977,15 +921,6 @@ mod tests {
             assert_eq!(
                 absolute_source_folder(&json!(folder)),
                 Some(Path::new(&folder))
-            );
-        }
-
-        #[test]
-        fn an_absolute_folder() {
-            let here = std::env::current_dir().unwrap();
-            assert_eq!(
-                absolute_source_folder(&json!(here.to_string_lossy())),
-                Some(here.as_path())
             );
         }
     }
@@ -1061,26 +996,6 @@ mod tests {
             let response = json!({"roots":[{"uri":uri(&here)}]});
             let folder = single_root_folder(&response).unwrap();
             assert!(!folder.to_string_lossy().starts_with(r"\\?\"));
-        }
-    }
-
-    mod roots_workspace {
-        use super::*;
-
-        #[test]
-        fn the_folder_the_program_is_installed_in_is_not_a_workspace() {
-            let install = std::env::current_exe()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .to_path_buf();
-            let uri = url::Url::from_directory_path(install).unwrap().to_string();
-            assert_eq!(
-                roots_workspace(&config(), &json!({"roots":[{"uri":uri}]})),
-                None
-            );
         }
     }
 

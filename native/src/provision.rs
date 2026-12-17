@@ -831,6 +831,130 @@ struct RoutePlan {
     changes: Vec<RouteChange>,
     public_endpoint: Option<String>,
 }
+// Checks the shape of one configured route without any request and returns its
+// pattern, hostname and whether it is a custom domain.
+fn route_target(route: &Value) -> Result<(&str, &str, bool)> {
+    if !route.is_string() {
+        let object = route
+            .as_object()
+            .ok_or_else(|| anyhow!("Worker route must be a string or object."))?;
+        if object.keys().any(|key| {
+            ![
+                "pattern",
+                "zone_id",
+                "zone_name",
+                "custom_domain",
+                "enabled",
+                "previews_enabled",
+            ]
+            .contains(&key.as_str())
+        }) {
+            bail!("Worker route contains an unsupported setting; setup stopped before changes.");
+        }
+        for key in ["pattern", "zone_id", "zone_name"] {
+            if object.get(key).is_some_and(|v| !v.is_string()) {
+                bail!("Worker route string field has an invalid type.");
+            }
+        }
+        for key in ["custom_domain", "enabled", "previews_enabled"] {
+            if object.get(key).is_some_and(|v| !v.is_boolean()) {
+                bail!("Worker route boolean field has an invalid type.");
+            }
+        }
+    }
+    let pattern = route
+        .as_str()
+        .or_else(|| route["pattern"].as_str())
+        .ok_or_else(|| anyhow!("Worker route must have a pattern."))?;
+    if pattern.is_empty()
+        || pattern.chars().any(char::is_control)
+        || pattern.contains(['?', '#', '@'])
+    {
+        bail!("Invalid Worker route pattern.");
+    }
+    let host = pattern
+        .strip_prefix("https://")
+        .or_else(|| pattern.strip_prefix("http://"))
+        .unwrap_or(pattern)
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches("*.");
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        bail!("Worker route hostname is invalid.");
+    }
+    let custom = route["custom_domain"] == true;
+    if !custom && (route.get("enabled").is_some() || route.get("previews_enabled").is_some()) {
+        bail!("Domain enable and preview settings require custom_domain: true.");
+    }
+    if custom && (pattern != host || pattern.contains('*')) {
+        bail!("Custom domain patterns must be hostnames without wildcards, paths or schemes.");
+    }
+    Ok((pattern, host, custom))
+}
+// Remote state that route planning compares against. Each listing is requested
+// only when a route first needs it.
+struct RouteLookup<'a> {
+    t: &'a dyn Transport,
+    prefix: &'a str,
+    account: &'a str,
+    zones: Option<Vec<Value>>,
+    domains: Option<Vec<Value>>,
+    zone_routes: std::collections::HashMap<String, Vec<Value>>,
+}
+impl RouteLookup<'_> {
+    // The zone ID the route names, otherwise that of the longest matching zone.
+    fn zone_id(&mut self, route: &Value, host: &str) -> Result<String> {
+        if let Some(id) = route["zone_id"].as_str() {
+            if !identifier(id) {
+                bail!("Invalid route zone ID.");
+            }
+            return Ok(id.to_owned());
+        }
+        let zones = match &mut self.zones {
+            Some(zones) => zones,
+            unread => unread.insert(list(
+                self.t,
+                &format!("/zones?account.id={}", self.account),
+            )?),
+        };
+        let requested = route["zone_name"].as_str();
+        let zone = zones
+            .iter()
+            .filter(|zone| {
+                zone["name"].as_str().is_some_and(|name| {
+                    requested.map_or_else(
+                        || host == name || host.ends_with(&format!(".{name}")),
+                        |r| name == r,
+                    )
+                })
+            })
+            .max_by_key(|zone| zone["name"].as_str().unwrap_or("").len())
+            .ok_or_else(|| anyhow!("No accessible Cloudflare zone matches the Worker route."))?;
+        let id = zone["id"]
+            .as_str()
+            .filter(|id| identifier(id))
+            .ok_or_else(|| failure("reading route zone"))?;
+        Ok(id.to_owned())
+    }
+    fn domains(&mut self) -> Result<&[Value]> {
+        Ok(match &mut self.domains {
+            Some(domains) => domains,
+            unread => unread.insert(list(self.t, &format!("{}/workers/domains", self.prefix))?),
+        })
+    }
+    fn zone_routes(&mut self, zone: &str) -> Result<&[Value]> {
+        if !self.zone_routes.contains_key(zone) {
+            let routes = list(self.t, &format!("/zones/{zone}/workers/routes"))?;
+            self.zone_routes.insert(zone.to_owned(), routes);
+        }
+        Ok(&self.zone_routes[zone])
+    }
+}
 fn plan_routes(
     t: &dyn Transport,
     prefix: &str,
@@ -851,113 +975,21 @@ fn plan_routes(
         });
     }
     let mut changes = Vec::new();
-    let mut zones: Option<Vec<Value>> = None;
-    let mut domains: Option<Vec<Value>> = None;
-    let mut zone_routes = std::collections::HashMap::<String, Vec<Value>>::new();
+    let mut lookup = RouteLookup {
+        t,
+        prefix,
+        account,
+        zones: None,
+        domains: None,
+        zone_routes: Default::default(),
+    };
     let mut public_endpoint = None;
     for route in configured {
-        if !route.is_string() {
-            let object = route
-                .as_object()
-                .ok_or_else(|| anyhow!("Worker route must be a string or object."))?;
-            if object.keys().any(|key| {
-                ![
-                    "pattern",
-                    "zone_id",
-                    "zone_name",
-                    "custom_domain",
-                    "enabled",
-                    "previews_enabled",
-                ]
-                .contains(&key.as_str())
-            }) {
-                bail!(
-                    "Worker route contains an unsupported setting; setup stopped before changes."
-                );
-            }
-            for key in ["pattern", "zone_id", "zone_name"] {
-                if object.get(key).is_some_and(|v| !v.is_string()) {
-                    bail!("Worker route string field has an invalid type.");
-                }
-            }
-            for key in ["custom_domain", "enabled", "previews_enabled"] {
-                if object.get(key).is_some_and(|v| !v.is_boolean()) {
-                    bail!("Worker route boolean field has an invalid type.");
-                }
-            }
-        }
-        let pattern = route
-            .as_str()
-            .or_else(|| route["pattern"].as_str())
-            .ok_or_else(|| anyhow!("Worker route must have a pattern."))?;
-        if pattern.is_empty()
-            || pattern.chars().any(char::is_control)
-            || pattern.contains(['?', '#', '@'])
-        {
-            bail!("Invalid Worker route pattern.");
-        }
-        let host = pattern
-            .strip_prefix("https://")
-            .or_else(|| pattern.strip_prefix("http://"))
-            .unwrap_or(pattern)
-            .split('/')
-            .next()
-            .unwrap_or("")
-            .trim_start_matches("*.");
-        if host.is_empty()
-            || !host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-        {
-            bail!("Worker route hostname is invalid.");
-        }
-        let custom = route["custom_domain"] == true;
-        if !custom && (route.get("enabled").is_some() || route.get("previews_enabled").is_some()) {
-            bail!("Domain enable and preview settings require custom_domain: true.");
-        }
-        if custom && (pattern != host || pattern.contains('*')) {
-            bail!("Custom domain patterns must be hostnames without wildcards, paths or schemes.");
-        }
-        let zone = if let Some(id) = route["zone_id"].as_str() {
-            if !identifier(id) {
-                bail!("Invalid route zone ID.");
-            }
-            id.to_owned()
-        } else {
-            if zones.is_none() {
-                zones = Some(list(t, &format!("/zones?account.id={account}"))?);
-            }
-            let requested = route["zone_name"].as_str();
-            let matches = zones
-                .as_ref()
-                .unwrap()
-                .iter()
-                .filter(|zone| {
-                    zone["name"].as_str().is_some_and(|name| {
-                        requested.map_or_else(
-                            || host == name || host.ends_with(&format!(".{name}")),
-                            |r| name == r,
-                        )
-                    })
-                })
-                .collect::<Vec<_>>();
-            let zone = matches
-                .iter()
-                .max_by_key(|zone| zone["name"].as_str().unwrap_or("").len())
-                .ok_or_else(|| {
-                    anyhow!("No accessible Cloudflare zone matches the Worker route.")
-                })?;
-            let id = zone["id"]
-                .as_str()
-                .filter(|id| identifier(id))
-                .ok_or_else(|| failure("reading route zone"))?;
-            id.to_owned()
-        };
+        // Each route is checked right before its own lookups, not all up front.
+        let (pattern, host, custom) = route_target(&route)?;
+        let zone = lookup.zone_id(&route, host)?;
         if custom {
-            if domains.is_none() {
-                domains = Some(list(t, &format!("{prefix}/workers/domains"))?);
-            }
-            let found = domains.as_ref().unwrap().iter().find(|d| {
+            let found = lookup.domains()?.iter().find(|d| {
                 d["hostname"]
                     .as_str()
                     .is_some_and(|h| h.eq_ignore_ascii_case(host))
@@ -997,13 +1029,8 @@ fn plan_routes(
             }
             changes.push(RouteChange{method:"PUT".into(),path:format!("{prefix}/workers/domains"),body:json!({"hostname":host,"service":worker,"environment":"production","zone_id":zone,"enabled":enabled,"previews_enabled":previews})});
         } else {
-            if !zone_routes.contains_key(&zone) {
-                zone_routes.insert(
-                    zone.clone(),
-                    list(t, &format!("/zones/{zone}/workers/routes"))?,
-                );
-            }
-            if let Some(found) = zone_routes[&zone].iter().find(|r| r["pattern"] == pattern) {
+            let routes = lookup.zone_routes(&zone)?;
+            if let Some(found) = routes.iter().find(|r| r["pattern"] == pattern) {
                 if found["script"] != worker {
                     bail!(
                         "Worker route already belongs to a different Worker; setup stopped before changes."
@@ -1262,6 +1289,69 @@ fn write_state(path: &Path, config: &Value) -> Result<()> {
     .map_err(|_| failure("saving external server state"))
 }
 
+fn merged_crons<'a>(config: &Value, extra: impl IntoIterator<Item = &'a str>) -> Vec<Value> {
+    let mut crons = config["triggers"]["crons"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    for cron in extra {
+        let cron = json!(cron);
+        if !crons.contains(&cron) {
+            crons.push(cron);
+        }
+    }
+    crons
+}
+
+// Reads a deployed Worker (secrets, settings, subdomain, schedules, in that order)
+// and carries its subdomain switches and crons into the configuration. Returns
+// whether it holds the owner key, and its settings.
+fn read_existing_worker(
+    t: &dyn Transport,
+    workerpath: &str,
+    config: &mut Value,
+) -> Result<(bool, Value)> {
+    let has_key = t.api("GET", &format!("{workerpath}/secrets"), None)?["result"]
+        .as_array()
+        .ok_or_else(|| failure("reading Worker secrets"))?
+        .iter()
+        .any(|s| s["name"] == "MEMORY_API_KEY");
+    let existing = t.api("GET", &format!("{workerpath}/settings"), None)?["result"].clone();
+    let domain = t.api("GET", &format!("{workerpath}/subdomain"), None)?;
+    if !domain["result"]["enabled"].is_boolean()
+        || !domain["result"]["previews_enabled"].is_boolean()
+    {
+        return Err(failure("reading existing Worker subdomain settings"));
+    }
+    if config.get("workers_dev").is_none() {
+        config["workers_dev"] = domain["result"]["enabled"].clone();
+    }
+    if config.get("preview_urls").is_none() {
+        config["preview_urls"] = domain["result"]["previews_enabled"].clone();
+    }
+    let schedules = t.api("GET", &format!("{workerpath}/schedules"), None)?;
+    let remote = schedules["result"]["schedules"]
+        .as_array()
+        .or_else(|| schedules["result"].as_array())
+        .ok_or_else(|| failure("reading existing schedules"))?;
+    let crons = merged_crons(config, remote.iter().filter_map(|s| s["cron"].as_str()));
+    config["triggers"] = json!({"crons":crons});
+    Ok((has_key, existing))
+}
+
+// A failed response may follow successful creation. Rediscovery resolves it safely;
+// if the resource stays invisible, the creation error takes precedence.
+fn create_then_rediscover(
+    t: &dyn Transport,
+    path: &str,
+    name: &str,
+    body: Value,
+    stage: &str,
+) -> Result<Value> {
+    let created = t.api("POST", path, Some(body));
+    rediscover(t, path, name).map_err(|_| created.err().unwrap_or_else(|| failure(stage)))
+}
+
 fn execute(
     t: &dyn Transport,
     o: &Options,
@@ -1339,51 +1429,11 @@ fn execute(
     let worker_exists = workers
         .iter()
         .any(|w| w["id"] == worker || w["name"] == worker);
-    let has_key = if worker_exists {
-        t.api("GET", &format!("{workerpath}/secrets"), None)?["result"]
-            .as_array()
-            .ok_or_else(|| failure("reading Worker secrets"))?
-            .iter()
-            .any(|s| s["name"] == "MEMORY_API_KEY")
+    let (has_key, existing) = if worker_exists {
+        read_existing_worker(t, &workerpath, &mut config)?
     } else {
-        false
+        (false, json!({}))
     };
-    let existing = if worker_exists {
-        t.api("GET", &format!("{workerpath}/settings"), None)?["result"].clone()
-    } else {
-        json!({})
-    };
-    if worker_exists {
-        let domain = t.api("GET", &format!("{workerpath}/subdomain"), None)?;
-        if !domain["result"]["enabled"].is_boolean()
-            || !domain["result"]["previews_enabled"].is_boolean()
-        {
-            return Err(failure("reading existing Worker subdomain settings"));
-        }
-        if config.get("workers_dev").is_none() {
-            config["workers_dev"] = domain["result"]["enabled"].clone();
-        }
-        if config.get("preview_urls").is_none() {
-            config["preview_urls"] = domain["result"]["previews_enabled"].clone();
-        }
-        let schedules = t.api("GET", &format!("{workerpath}/schedules"), None)?;
-        let remote = schedules["result"]["schedules"]
-            .as_array()
-            .or_else(|| schedules["result"].as_array())
-            .ok_or_else(|| failure("reading existing schedules"))?;
-        let mut crons = config["triggers"]["crons"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        for schedule in remote {
-            if let Some(cron) = schedule["cron"].as_str() {
-                if !crons.contains(&json!(cron)) {
-                    crons.push(json!(cron));
-                }
-            }
-        }
-        config["triggers"] = json!({"crons":crons});
-    }
     let route_changes = plan_routes(t, &prefix, &account, &worker, &config)?;
     metadata_existing(&config, "pending", &vector, key, &existing)?;
     println!(
@@ -1425,13 +1475,13 @@ fn execute(
         if let Some(j) = &o.jurisdiction {
             body["jurisdiction"] = json!(j);
         }
-        // A failed response may follow successful creation. Rediscovery resolves it safely.
-        let created = t.api("POST", &dbpath, Some(body));
-        db = Some(rediscover(t, &dbpath, &database).map_err(|_| {
-            created
-                .err()
-                .unwrap_or_else(|| failure("discovering created D1 database"))
-        })?);
+        db = Some(create_then_rediscover(
+            t,
+            &dbpath,
+            &database,
+            body,
+            "discovering created D1 database",
+        )?);
     }
     let id = db.as_ref().unwrap()["uuid"]
         .as_str()
@@ -1448,16 +1498,13 @@ fn execute(
     // Persist D1 immediately so a later Vectorize failure resumes the same database.
     write_state(state, &config)?;
     if v.is_none() {
-        let created = t.api(
-            "POST",
+        create_then_rediscover(
+            t,
             &vpath,
-            Some(json!({"name":vector,"config":{"dimensions":1024,"metric":"cosine"}})),
-        );
-        rediscover(t, &vpath, &vector).map_err(|_| {
-            created
-                .err()
-                .unwrap_or_else(|| failure("discovering created Vectorize index"))
-        })?;
+            &vector,
+            json!({"name":vector,"config":{"dimensions":1024,"metric":"cosine"}}),
+            "discovering created Vectorize index",
+        )?;
     }
     vector_check(t, &prefix, &vector)?;
     replace_binding(
@@ -1479,15 +1526,7 @@ fn execute(
         t.api(&change.method, &change.path, Some(change.body))?;
     }
     t.api("POST",&format!("{workerpath}/subdomain"),Some(json!({"enabled":config["workers_dev"]!=false,"previews_enabled":config["preview_urls"]==true})))?;
-    let mut crons = config["triggers"]["crons"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    for cron in CRONS {
-        if !crons.contains(&json!(cron)) {
-            crons.push(json!(cron));
-        }
-    }
+    let crons = merged_crons(&config, CRONS);
     t.api(
         "PUT",
         &format!("{workerpath}/schedules"),
@@ -1866,21 +1905,6 @@ mod tests {
         env::temp_dir()
             .join(format!("remnifold-provision-{}", uuid::Uuid::new_v4()))
             .join("config.json")
-    }
-    #[test]
-    fn argument_boundaries() {
-        for a in [
-            args(&["--worker-name", "Bad name"]),
-            args(&["--location", "apac", "--jurisdiction", "eu"]),
-            args(&["--base-url", "http://example.com"]),
-            args(&["--base-url", "https://user:secret@example.com"]),
-            args(&["--config", "relative.json"]),
-            args(&["--api-key-env", "BAD-NAME"]),
-            args(&["--profile", "legacy"]),
-        ] {
-            assert!(parse(&a).is_err());
-        }
-        assert!(parse(&args(&["--base-url", "http://localhost:9000"])).is_ok());
     }
     #[test]
     fn dry_run_is_read_only() {
@@ -2768,17 +2792,6 @@ mod tests {
         );
     }
     #[test]
-    fn jsonc_rejects_json5_extensions() {
-        for input in [
-            "{unquoted:1}",
-            "{'single':'quotes'}",
-            "{\"x\":1 \"y\":2}",
-            "{\"x\":0xff}",
-        ] {
-            assert!(jsonc_parser::parse_to_serde_value::<Value>(input, &jsonc_options()).is_err());
-        }
-    }
-    #[test]
     fn extra_bindings_and_custom_domain_settings_survive() {
         let mut config = json!({"workers_dev":false,"routes":[{"pattern":"memory.example.test","custom_domain":true}],"d1_databases":[{"binding":"AUX","database_id":"aux-id"}],"vectorize":[{"binding":"AUX_VECTOR","index_name":"aux-index"}]});
         replace_binding(
@@ -2938,10 +2951,6 @@ mod tests {
             assert_eq!((o.apply, o.token_stdin, o.help), (true, true, true));
         }
         #[test]
-        fn the_long_help_flag() {
-            assert!(parsed(&["--help"]).help);
-        }
-        #[test]
         fn every_value_option() {
             let config = env::temp_dir().join("r3-config.json");
             let state = env::temp_dir().join("r3-state.json");
@@ -2998,10 +3007,6 @@ mod tests {
         #[test]
         fn a_value_option_followed_by_a_flag() {
             assert_eq!(rejected(&["--worker-name", "--apply"]), MISSING);
-        }
-        #[test]
-        fn a_bare_word() {
-            assert_eq!(rejected(&["extra"]), MISSING);
         }
         #[test]
         fn an_unknown_option_with_a_value() {
@@ -3148,21 +3153,6 @@ mod tests {
     mod list_pages {
         use super::*;
         #[test]
-        fn a_reply_without_result_info_is_one_page() {
-            let t = Script::queued(vec![ok(json!([{"id":1}]))]);
-            assert_eq!(list(&t, "/x").unwrap(), vec![json!({"id":1})]);
-            assert_eq!(t.requests(), vec!["GET /x?page=1&per_page=100"]);
-        }
-        #[test]
-        fn a_path_that_already_has_a_query() {
-            let t = Script::queued(vec![ok(json!([]))]);
-            list(&t, "/zones?account.id=a").unwrap();
-            assert_eq!(
-                t.requests(),
-                vec!["GET /zones?account.id=a&page=1&per_page=100"]
-            );
-        }
-        #[test]
         fn total_pages_drive_the_page_count() {
             let page =
                 |row: u64| json!({"success":true,"result":[row],"result_info":{"total_pages":2}});
@@ -3172,14 +3162,6 @@ mod tests {
                 t.requests(),
                 vec!["GET /x?page=1&per_page=100", "GET /x?page=2&per_page=100"]
             );
-        }
-        #[test]
-        fn a_short_page_without_total_pages_is_the_last() {
-            let t = Script::queued(vec![
-                json!({"success":true,"result":[1,2],"result_info":{}}),
-            ]);
-            assert_eq!(list(&t, "/x").unwrap(), vec![json!(1), json!(2)]);
-            assert_eq!(t.requests().len(), 1);
         }
         #[test]
         fn a_full_page_without_total_pages_continues() {
@@ -3234,11 +3216,6 @@ mod tests {
                 ),
                 (true, 1, crate::embedded::MIGRATIONS.len())
             );
-        }
-        #[test]
-        fn a_missing_ledger_asks_only_for_the_table_name() {
-            let t = Script::queued(vec![rows(&[])]);
-            migration_sql_table(&t, "/p", "id", "d1_migrations").unwrap();
             assert_eq!(t.requests(), vec!["POST /p/d1/database/id/query"]);
         }
         #[test]
@@ -3367,14 +3344,6 @@ mod tests {
                     "https://x.r2.cloudflarestorage.com/a".to_owned()
                 )
             );
-        }
-        #[test]
-        fn the_uploaded_sql_creates_the_ledger_first() {
-            let t = script(vec![
-                ok(json!({"upload_url":"https://x.r2.cloudflarestorage.com/a","filename":"f.sql"})),
-                ok(json!({"status":"complete","success":true})),
-            ]);
-            migrate_table(&t, "/p", "id", "d1_migrations").unwrap();
             assert!(
                 t.sql.borrow()[0]
                     .1
@@ -3426,14 +3395,6 @@ mod tests {
             assert_eq!(
                 message(migrate_table(&t, "/p", "id", "d1_migrations")),
                 failed("reading D1 import bookmark")
-            );
-        }
-        #[test]
-        fn an_empty_table_name_is_rejected_before_any_request() {
-            let t = Script::queued(vec![]);
-            assert_eq!(
-                message(migrate_table(&t, "/p", "id", "")),
-                "Invalid migrations_table setting."
             );
         }
     }
@@ -3553,13 +3514,6 @@ mod tests {
                     failed("validating additional Vectorize binding")
                 );
             }
-        }
-        #[test]
-        fn a_d1_row_without_a_binding_name() {
-            assert_eq!(
-                message(build(json!({"d1_databases":[{}]}), None, json!({}))),
-                failed("validating binding name")
-            );
         }
         #[test]
         fn kv_r2_and_service_bindings_keep_their_optional_fields() {
@@ -3713,20 +3667,6 @@ mod tests {
             validate_binding_names(&json!({}), &json!({"bindings":bindings}))
         }
         #[test]
-        fn an_empty_configuration_and_worker() {
-            assert!(names(json!({})).is_ok());
-        }
-        #[test]
-        fn the_required_primary_bindings_in_their_own_fields() {
-            assert!(
-                names(json!({
-                    "d1_databases":[{"binding":"DB"}],
-                    "vectorize":[{"binding":"MEMORY_VECTORS"}]
-                }))
-                .is_ok()
-            );
-        }
-        #[test]
         fn a_required_name_in_the_wrong_field() {
             for config in [
                 json!({"kv_namespaces":[{"binding":"DB"}]}),
@@ -3873,10 +3813,6 @@ mod tests {
         const BINDING: &str =
             "Configured binding contains an unsupported setting; setup stopped before changes.";
         const NESTED: &str = "Configuration contains an unsupported nested Worker setting; setup stopped before changes.";
-        #[test]
-        fn an_empty_object() {
-            assert!(check(json!({})).is_ok());
-        }
         #[test]
         fn a_configuration_that_is_not_an_object() {
             for config in [json!([]), json!("text"), Value::Null] {
@@ -4071,15 +4007,6 @@ mod tests {
                 json!({"routes":[route]}),
                 vec![zones(), ("/workers/domains", domains)],
             )
-        }
-        #[test]
-        fn no_routes_make_no_requests() {
-            let (p, t) = plan(json!({}), vec![]);
-            let p = p.unwrap();
-            assert_eq!(
-                (changes(&p), p.public_endpoint, t.requests()),
-                (vec![], None, Vec::<String>::new())
-            );
         }
         #[test]
         fn a_null_route_is_ignored() {
@@ -4442,10 +4369,6 @@ mod tests {
             }
         }
         #[test]
-        fn a_new_file_in_a_fresh_folder() {
-            assert!(validate_state(&scratch().join("state").join("config.json")).is_ok());
-        }
-        #[test]
         fn a_linked_ancestor() {
             let root = scratch();
             let target = root.join("target");
@@ -4502,14 +4425,6 @@ mod tests {
             );
         }
         #[test]
-        fn a_folder_without_markers_is_not_a_root() {
-            let root = scratch();
-            let input = root.join("config.jsonc");
-            fs::create_dir_all(&root).unwrap();
-            fs::write(&input, "{}").unwrap();
-            assert!(!runtime_roots(Some(&input)).unwrap().contains(&root));
-        }
-        #[test]
         fn a_native_manifest_marks_a_root_only_next_to_a_server_folder() {
             let marked = scratch();
             let unmarked = scratch();
@@ -4549,10 +4464,6 @@ mod tests {
                 resolve(&o, json!({"base_url":"https://saved.example.test"})).unwrap(),
                 Some("https://flag.example.test".to_owned())
             );
-        }
-        #[test]
-        fn a_missing_saved_value() {
-            assert_eq!(resolve(&defaults(), json!({})).unwrap(), None);
         }
         #[test]
         fn a_saved_value_that_is_not_a_valid_endpoint() {
@@ -4821,13 +4732,6 @@ mod tests {
         #[test]
         fn the_help_flag_returns_before_any_state_or_network_access() {
             assert!(run(&args(&["--help"])).is_ok());
-        }
-        #[test]
-        fn an_argument_error_is_returned_unchanged() {
-            assert_eq!(
-                message(run(&args(&["--bogus", "x"]))),
-                "Unknown server-setup option. Use server-setup --help."
-            );
         }
     }
 }

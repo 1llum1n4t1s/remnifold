@@ -545,19 +545,14 @@ mod tests {
         }
 
         #[test]
-        fn the_answer_joins_the_text_blocks_of_the_last_message() {
-            let turn = parse_str(&fixture()).0.turns.remove(0);
-            assert_eq!(turn.assistant, "最終回答1\n最終回答2 [REDACTED]");
-        }
-
-        #[test]
         fn a_known_secret_is_counted_once() {
             assert_eq!(parse_str(&fixture()).0.redactions, 1);
         }
 
         #[test]
-        fn internal_rows_never_reach_the_turn() {
+        fn the_answer_joins_the_text_blocks_of_the_last_message_without_internal_rows() {
             let turn = parse_str(&fixture()).0.turns.remove(0);
+            assert_eq!(turn.assistant, "最終回答1\n最終回答2 [REDACTED]");
             let leaked: Vec<_> = [
                 "内部思考",
                 "途中経過",
@@ -609,14 +604,9 @@ mod tests {
         }
 
         #[test]
-        fn a_notification_becomes_a_continuation_turn() {
+        fn a_notification_becomes_a_continuation_turn_before_the_next_request() {
             let turns = appended();
             assert_eq!(pair(&turns[1]), (CONTINUATION_LABEL, "通知後の報告"));
-        }
-
-        #[test]
-        fn the_next_human_request_is_a_normal_turn() {
-            let turns = appended();
             assert_eq!(pair(&turns[2]), ("依頼B", "回答B"));
         }
     }
@@ -634,13 +624,10 @@ mod tests {
         }
 
         #[test]
-        fn a_row_without_origin_is_a_human_request() {
-            assert_eq!(turns()[0].user, "旧形式の依頼");
-        }
-
-        #[test]
-        fn a_compact_summary_starts_a_continuation_turn() {
-            let t = &turns()[1];
+        fn a_row_without_origin_and_a_compact_summary_start_turns() {
+            let turns = turns();
+            assert_eq!(turns[0].user, "旧形式の依頼");
+            let t = &turns[1];
             assert_eq!((t.user.as_str(), t.assistant.as_str()), (CONTINUATION_LABEL, "続き"));
         }
     }
@@ -777,23 +764,12 @@ mod tests {
         }
 
         #[test]
-        fn a_compaction_summary_has_its_secret_redacted() {
-            assert_eq!(with_events(&mixed()).1[0].text, "継続の要約 [REDACTED]");
-        }
-
-        #[test]
-        fn a_queued_message_joins_its_text_blocks() {
-            assert_eq!(with_events(&mixed()).1[1].text, "途中の発言\n二行目");
-        }
-
-        #[test]
-        fn an_answer_keeps_the_option_labels() {
-            assert_eq!(with_events(&mixed()).1[2].qa[0].labels, ["A", "B"]);
-        }
-
-        #[test]
-        fn an_answer_keeps_the_chosen_answer() {
-            assert_eq!(with_events(&mixed()).1[2].qa[0].answer, "A");
+        fn each_event_keeps_its_content() {
+            let events = with_events(&mixed()).1;
+            assert_eq!(events[0].text, "継続の要約 [REDACTED]");
+            assert_eq!(events[1].text, "途中の発言\n二行目");
+            assert_eq!(events[2].qa[0].labels, ["A", "B"]);
+            assert_eq!(events[2].qa[0].answer, "A");
         }
     }
 
@@ -849,13 +825,10 @@ mod tests {
         }
 
         #[test]
-        fn the_cwd_comes_from_the_matching_row() {
-            assert_eq!(meta_for(S).unwrap()["cwd"], "D:\\work");
-        }
-
-        #[test]
-        fn the_format_is_claude() {
-            assert_eq!(meta_for(S).unwrap()["format"], "claude");
+        fn a_matching_row_gives_the_cwd_and_the_claude_format() {
+            let meta = meta_for(S).unwrap();
+            assert_eq!(meta["cwd"], "D:\\work");
+            assert_eq!(meta["format"], "claude");
         }
 
         #[test]
@@ -1125,13 +1098,6 @@ mod tests {
             c.question_tool_ids.insert("t1".into());
             c.user(&row(json!({"message":{"content":[{"type":"tool_result","tool_use_id":"t1"}]},"toolUseResult":good_result()})));
             assert_eq!((c.events[0].kind, c.events[0].key.as_str()), (EventKind::Answer, "t1"));
-        }
-
-        #[test]
-        fn an_answer_event_carries_the_chosen_answer() {
-            let mut c = EventCollector::default();
-            c.question_tool_ids.insert("t1".into());
-            c.user(&row(json!({"message":{"content":[{"type":"tool_result","tool_use_id":"t1"}]},"toolUseResult":good_result()})));
             assert_eq!(c.events[0].qa[0].answer, "A");
         }
 
@@ -1284,11 +1250,6 @@ mod tests {
         fn one_request_and_one_answer() {
             let input = [human("依頼"), say("a", text_block("回答"))].concat();
             assert_eq!(turns(&input), vec![pair("依頼", "回答")]);
-        }
-
-        #[test]
-        fn the_turn_takes_the_time_of_the_request() {
-            let input = [human("依頼"), say("a", text_block("回答"))].concat();
             assert_eq!(parse_str(&input).0.turns[0].source_timestamp, "2026-11-12T00:00:00Z");
         }
 

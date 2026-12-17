@@ -486,25 +486,12 @@ mod tests {
     }
 
     #[test]
-    fn oversized_text_ends_with_the_truncation_marker() {
+    fn oversized_text_is_truncated_and_shared_in_the_default_container() {
         let docs = oversized_documents();
         assert!(docs[0]["content"].as_str().unwrap().ends_with("[Truncated]"));
-    }
-
-    #[test]
-    fn oversized_text_is_cut_to_about_twenty_thousand_units() {
-        let docs = oversized_documents();
         assert!(utf16_len(docs[0]["content"].as_str().unwrap()) < 20_100);
-    }
-
-    #[test]
-    fn oversized_text_goes_to_the_default_container() {
-        assert_eq!(oversized_documents()[0]["containerTag"], "memories");
-    }
-
-    #[test]
-    fn oversized_text_without_a_project_is_shared() {
-        assert_eq!(oversized_documents()[0]["metadata"]["sm_scope"], "shared");
+        assert_eq!(docs[0]["containerTag"], "memories");
+        assert_eq!(docs[0]["metadata"]["sm_scope"], "shared");
     }
 
     mod is_domestic_phone {

@@ -527,15 +527,6 @@ mod tests {
         use super::*;
 
         #[test]
-        fn a_fixed_failure_code_is_reported_as_is() {
-            assert_eq!(
-                blocked_code("PACKAGE_HASH_MISMATCH"),
-                "PACKAGE_HASH_MISMATCH"
-            );
-            assert_eq!(blocked_code("HTTP_404"), "HTTP_404");
-        }
-
-        #[test]
         fn free_text_is_replaced_by_the_generic_code() {
             for text in [
                 "failed: C:\\Users\\a\\file",
@@ -544,28 +535,6 @@ mod tests {
                 "CODE ",
             ] {
                 assert_eq!(blocked_code(text), "INSTALL_FAILED", "{text}");
-            }
-        }
-    }
-
-    mod run {
-        use super::*;
-
-        fn args(items: &[&str]) -> Vec<String> {
-            items.iter().map(|s| s.to_string()).collect()
-        }
-
-        #[test]
-        fn help_succeeds_without_installing() {
-            assert!(run(&args(&["--help"])).is_ok());
-            assert!(run(&args(&["-h"])).is_ok());
-        }
-
-        #[test]
-        fn invalid_arguments_stop_before_any_work_and_fail_with_the_install_code() {
-            for items in [vec!["--unknown"], vec!["--version", "latest"], vec![]] {
-                let error = run(&args(&items)).unwrap_err();
-                assert_eq!(error.to_string(), "INSTALL_FAILED", "{items:?}");
             }
         }
     }

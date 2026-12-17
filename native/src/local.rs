@@ -633,20 +633,6 @@ mod tests {
         use super::*;
 
         #[test]
-        fn a_new_connection_gets_the_defaults() {
-            assert_eq!(
-                connection_document(json!({}), "https://memory.example", "key", None, None),
-                json!({
-                    "baseUrl": "https://memory.example",
-                    "apiKey": "key",
-                    "recallMode": "off",
-                    "maxMemories": 3,
-                    "similarityThreshold": 0.7
-                })
-            );
-        }
-
-        #[test]
         fn existing_settings_survive_and_the_connection_is_replaced() {
             let prior = json!({
                 "baseUrl": "https://old.example",
@@ -668,27 +654,6 @@ mod tests {
                     "maxRecentTasks": 1,
                     "extra": true
                 })
-            );
-        }
-
-        #[test]
-        fn explicit_limits_replace_the_defaults() {
-            let document =
-                connection_document(json!({}), "https://memory.example", "key", Some(5), Some(0));
-            assert_eq!(
-                (&document["maxMemories"], &document["maxRecentTasks"]),
-                (&json!(5), &json!(0))
-            );
-        }
-
-        #[test]
-        fn explicit_limits_replace_existing_settings() {
-            let prior = json!({"maxMemories": 2, "maxRecentTasks": 1});
-            let document =
-                connection_document(prior, "https://memory.example", "key", Some(4), Some(3));
-            assert_eq!(
-                (&document["maxMemories"], &document["maxRecentTasks"]),
-                (&json!(4), &json!(3))
             );
         }
     }

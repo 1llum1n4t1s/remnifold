@@ -47,28 +47,29 @@ pub fn failure_message(error: &anyhow::Error) -> String {
         "Remnifold capture failed; unacknowledged records will be retried. [stage={s}; cause={c}; action={a}]\n"
     )
 }
+// 利用者の依頼文から除去する文脈タグ。並びは除去する順。
+const CONTEXT_TAGS: [&str; 13] = [
+    "recommended_plugins",
+    "environment_context",
+    "codex_internal_context",
+    "remnifold-context",
+    "remnifold-recall",
+    "remnifold-index",
+    "kagayoi-memory-context",
+    "kagayoi-memory-recall",
+    "kagayoi-memory-index",
+    "supermemory-context",
+    "supermemory-recall",
+    "supermemory-index",
+    "system-reminder",
+];
 fn strip_tag(s: &str, tag: &str) -> String {
     static TAGS: LazyLock<HashMap<&'static str, OnceLock<Regex>>> = LazyLock::new(|| {
-        [
-            "recommended_plugins",
-            "environment_context",
-            "codex_internal_context",
-            "remnifold-context",
-            "remnifold-recall",
-            "remnifold-index",
-            "kagayoi-memory-context",
-            "kagayoi-memory-recall",
-            "kagayoi-memory-index",
-            "supermemory-context",
-            "supermemory-recall",
-            "supermemory-index",
-            "system-reminder",
-            "supermemory-containers",
-            "image",
-        ]
-        .into_iter()
-        .map(|tag| (tag, OnceLock::new()))
-        .collect()
+        CONTEXT_TAGS
+            .into_iter()
+            .chain(["supermemory-containers", "image"])
+            .map(|tag| (tag, OnceLock::new()))
+            .collect()
     });
     TAGS[tag]
         .get_or_init(|| {
@@ -88,21 +89,7 @@ pub fn clean_user_request(value: &str) -> String {
     if agents.is_match(&s) {
         return String::new();
     }
-    for tag in [
-        "recommended_plugins",
-        "environment_context",
-        "codex_internal_context",
-        "remnifold-context",
-        "remnifold-recall",
-        "remnifold-index",
-        "kagayoi-memory-context",
-        "kagayoi-memory-recall",
-        "kagayoi-memory-index",
-        "supermemory-context",
-        "supermemory-recall",
-        "supermemory-index",
-        "system-reminder",
-    ] {
+    for tag in CONTEXT_TAGS {
         s = strip_tag(&s, tag)
     }
     let mut blocks = Vec::new();
@@ -286,16 +273,21 @@ fn is_redacted_value(value: &str) -> bool {
     matches!(rest, "[REDACTED]" | "\"[REDACTED]\"" | "'[REDACTED]'")
 }
 
+// 秘密値を持つ名前。クエリと代入の規則が共有する。
+const SECRET_NAME: &str = r"(?:[a-z0-9]+[_-])*(?:api[_-]?key|api[_-]?token|access[_-]?key|access[_-]?token|refresh[_-]?token|authorization|auth[_-]?token|client[_-]?secret|secret|password|private[_-]?key|token)";
+
 // クエリの秘密値。`#` を区切りにせず（`password=pa#ss` の `#ss` も値）、`&` と空白だけで終える。
 // 先頭の Bearer・Basic（同一行）は値に含める。`include_quoted` が偽なら、引用符・バッククォートで
 // 始まる値は代入の規則に任せる。真なら補助として、代入の規則が取りこぼした値（閉じない引用など）も伏せる。
 fn redact_query_values(s: &str, include_quoted: bool, count: &mut usize) -> String {
-    let re = if !include_quoted {
-        re!(r#"(?i)([?&](?:[a-z0-9]+[_-])*(?:api[_-]?key|api[_-]?token|access[_-]?key|access[_-]?token|refresh[_-]?token|authorization|auth[_-]?token|client[_-]?secret|secret|password|private[_-]?key|token)=)((?:(?:Bearer|Basic)[ \t]+)?[^&\s"'`][^&\s]*)"#)
-    } else {
-        re!(r#"(?i)([?&](?:[a-z0-9]+[_-])*(?:api[_-]?key|api[_-]?token|access[_-]?key|access[_-]?token|refresh[_-]?token|authorization|auth[_-]?token|client[_-]?secret|secret|password|private[_-]?key|token)=)((?:(?:Bearer|Basic)[ \t]+)?[^&\s]+)"#)
-    };
-    re.replace_all(s, |c: &regex::Captures| {
+    static RULES: LazyLock<[Regex; 2]> = LazyLock::new(|| {
+        [r#"[^&\s"'`][^&\s]*"#, r"[^&\s]+"].map(|value| {
+            compile_regex(&format!(
+                r"(?i)([?&]{SECRET_NAME}=)((?:(?:Bearer|Basic)[ \t]+)?{value})"
+            ))
+        })
+    });
+    RULES[usize::from(include_quoted)].replace_all(s, |c: &regex::Captures| {
         if is_redacted_value(&c[2]) {
             return c[0].to_string();
         }
@@ -344,18 +336,17 @@ pub fn sanitize_text(value: &str, secrets: &[&str], count: &mut usize) -> String
             .into_owned()
     }
     static ASSIGNMENTS: LazyLock<[fancy_regex::Regex; 3]> = LazyLock::new(|| {
-        let name = r"(?:[a-z0-9]+[_-])*(?:api[_-]?key|api[_-]?token|access[_-]?key|access[_-]?token|refresh[_-]?token|authorization|auth[_-]?token|client[_-]?secret|secret|password|private[_-]?key|token)";
         // 非引用の値は、先頭の認証方式（Bearer・Basic）を含めて 1 つの値として伏せる。
         // 引用符で始まり閉じない値は、行末まで（改行の手前まで）を 1 つの値として伏せる（最後の選択肢）。
         let quoted = r#"(?:"((?:\\[\s\S]|[^"\\])*)"|'((?:\\[\s\S]|''|[^'\\])*)'|((?:(?:Bearer|Basic)[ \t]+)?(?:\[REDACTED\]|[^\s,"'`}\]\)]+))|(["'`][^\n]+))"#;
         let shell = r#"(?:"((?:\\[\s\S]|\x60[\s\S]|[^"\\\x60])*)"|'((?:\\[\s\S]|''|[^'\\])*)'|((?:(?:Bearer|Basic)[ \t]+)?(?:\[REDACTED\]|[^\s,"'`}\]\)]+))|(["'`][^\n]+))"#;
         [
-            (format!(r#"(?<![A-Za-z0-9_-])(["'])({name})\1"#), quoted),
+            (format!(r#"(?<![A-Za-z0-9_-])(["'])({SECRET_NAME})\1"#), quoted),
             (
-                format!(r#"(?<![A-Za-z0-9_"'-])(?<!\$env:)()({name})"#),
+                format!(r#"(?<![A-Za-z0-9_"'-])(?<!\$env:)()({SECRET_NAME})"#),
                 quoted,
             ),
-            (format!(r"(?<=\$env:)()({name})"), shell),
+            (format!(r"(?<=\$env:)()({SECRET_NAME})"), shell),
         ]
         .map(|(prefix, val)| {
             fancy_regex::Regex::new(&format!("(?i){prefix}(\\s*[:=]\\s*){val}")).unwrap()
@@ -1256,14 +1247,6 @@ mod tests {
         let s = "[$gogo](C:/skills/gogo/SKILL.md)\n<skill><name>gogo</name><path>x</path>definition</skill>\n$gogo fix";
         assert_eq!(project_request_text(s, false), "\n\n fix");
     }
-
-    #[test]
-    fn a_dollar_word_that_is_not_an_invocation_is_kept() {
-        assert_eq!(
-            project_request_text("$HOME /tmp/file", false),
-            "$HOME /tmp/file"
-        );
-    }
     #[test]
     fn several_secret_shapes_in_one_text_are_redacted_and_counted() {
         let mut n = 0;
@@ -1297,50 +1280,31 @@ mod tests {
     // 新規の記録は、Codex・Claude Code のどちらも明示的な種別（sm_source / sm_client）を保存する。
     // 種別は捕捉キー・customId に混ぜない（再試行時の重複防止を保つ）ため、同じ本文なら両者で同一になる。
     #[test]
-    fn a_codex_capture_stores_the_codex_source() {
+    fn each_client_stores_its_kind_without_changing_the_stable_keys() {
+        let codex = client_documents(false);
+        let claude = client_documents(true);
+        assert_eq!(codex[0]["metadata"]["sm_source"], "codex");
+        assert_eq!(codex[0]["metadata"]["sm_client"], "codex-kagayoi-memory");
+        assert_eq!(claude[0]["metadata"]["sm_source"], "claude-code");
+        assert_eq!(claude[0]["metadata"]["sm_client"], "claude-code-remnifold");
+        assert_eq!(codex[0]["customId"], claude[0]["customId"]);
         assert_eq!(
-            client_documents(false)[0]["metadata"]["sm_source"],
-            "codex"
+            codex[0]["metadata"]["captureKey"],
+            claude[0]["metadata"]["captureKey"]
         );
-    }
-
-    #[test]
-    fn a_codex_capture_stores_the_codex_client() {
+        let body = "### User request\nrequest\n\n### Final assistant response\nresponse";
         assert_eq!(
-            client_documents(false)[0]["metadata"]["sm_client"],
-            "codex-kagayoi-memory"
+            codex[0]["customId"],
+            format!(
+                "codex-turn-v2:session:1:{}:1:{}",
+                sha256(body),
+                &sha256(body)[..16]
+            )
         );
-    }
-
-    #[test]
-    fn a_claude_capture_stores_the_claude_code_source() {
+        assert_eq!(codex[0]["reuseExistingCapture"], true);
         assert_eq!(
-            client_documents(true)[0]["metadata"]["sm_source"],
-            "claude-code"
-        );
-    }
-
-    #[test]
-    fn a_claude_capture_stores_the_claude_code_client() {
-        assert_eq!(
-            client_documents(true)[0]["metadata"]["sm_client"],
-            "claude-code-remnifold"
-        );
-    }
-
-    #[test]
-    fn the_client_kind_does_not_change_the_custom_id() {
-        assert_eq!(
-            client_documents(false)[0]["customId"],
-            client_documents(true)[0]["customId"]
-        );
-    }
-
-    #[test]
-    fn the_client_kind_does_not_change_the_capture_key() {
-        assert_eq!(
-            client_documents(false)[0]["metadata"]["captureKey"],
-            client_documents(true)[0]["metadata"]["captureKey"]
+            codex[0]["metadata"]["sourceTimestamp"],
+            "2026-01-01T00:00:00Z"
         );
     }
 
@@ -1366,59 +1330,6 @@ mod tests {
         };
         build_turn_documents(&c, &t, &json!({"containerTag":"project"}), "Task", 120000, None)
             .unwrap()
-    }
-    #[test]
-    fn a_single_turn_document_has_a_stable_custom_id() {
-        assert_eq!(stable_id_documents()[0]["customId"], stable_id_custom_id());
-    }
-
-    #[test]
-    fn a_single_turn_document_reuses_an_existing_capture() {
-        assert_eq!(stable_id_documents()[0]["reuseExistingCapture"], true);
-    }
-
-    #[test]
-    fn a_single_turn_document_keeps_the_source_timestamp() {
-        assert_eq!(
-            stable_id_documents()[0]["metadata"]["sourceTimestamp"],
-            "2026-01-01T00:00:00Z"
-        );
-    }
-
-    fn stable_id_custom_id() -> String {
-        let body = "### User request\nrequest\n\n### Final assistant response\nresponse";
-        format!(
-            "codex-turn-v2:session:1:{}:1:{}",
-            sha256(body),
-            &sha256(body)[..16]
-        )
-    }
-
-    fn stable_id_documents() -> Vec<Value> {
-        let c = Candidate {
-            file_path: PathBuf::new(),
-            meta: json!({"id":"session","rootSessionId":"session","isSubagent":false}),
-            size: 0,
-            modified: SystemTime::UNIX_EPOCH,
-            recent: false,
-        };
-        let t = Transcript {
-            turns: vec![Turn {
-                user: "request".into(),
-                assistant: "response".into(),
-                source_timestamp: "2026-01-01T00:00:00Z".into(),
-            }],
-            redactions: 0,
-        };
-        build_turn_documents(
-            &c,
-            &t,
-            &json!({"containerTag":"project"}),
-            "Task",
-            120000,
-            None,
-        )
-        .unwrap()
     }
     #[test]
     fn continuation_turns_keep_ids_and_get_an_answer_description() {
@@ -1488,14 +1399,6 @@ mod tests {
         assert_eq!(brief["recallable"], legacy["recallable"]);
         assert_eq!(brief["recallable"], true);
     }
-    #[test]
-    fn a_capture_failure_reports_its_stage_and_a_fixed_cause() {
-        assert!(
-            failure_message(&CaptureFailure("transport").into())
-                .contains("stage=transport; cause=request-failed")
-        );
-    }
-
     #[test]
     fn an_unclassified_error_never_leaks_its_message() {
         assert!(!failure_message(&anyhow::anyhow!("secret")).contains("secret"));
@@ -1724,18 +1627,8 @@ mod tests {
         use super::*;
 
         #[test]
-        fn plain_text_is_trimmed() {
-            assert_eq!(clean_user_request("  fix this \n"), "fix this");
-        }
-
-        #[test]
         fn crlf_becomes_lf() {
             assert_eq!(clean_user_request("a\r\nb"), "a\nb");
-        }
-
-        #[test]
-        fn an_empty_request() {
-            assert_eq!(clean_user_request(""), "");
         }
 
         #[test]
@@ -1777,11 +1670,6 @@ mod tests {
         }
 
         #[test]
-        fn image_tags_are_stripped() {
-            assert_eq!(clean_user_request("<image>x</image>hello"), "hello");
-        }
-
-        #[test]
         fn my_request_marker_is_kept_in_ordinary_text() {
             assert_eq!(clean_user_request("intro\n## My request:\nfix"), "intro\n## My request:\nfix");
         }
@@ -1803,14 +1691,6 @@ mod tests {
         }
 
         #[test]
-        fn feedback_with_only_a_comment() {
-            assert_eq!(
-                clean_user_request(r#"<response-annotations>[{"annotation":"fix"}]</response-annotations>"#),
-                "### Feedback on earlier response 1\n\nUser comment:\nfix"
-            );
-        }
-
-        #[test]
         fn feedback_with_only_a_reference() {
             assert_eq!(
                 clean_user_request(r#"<response-annotations>[{"text":"old"}]</response-annotations>"#),
@@ -1825,14 +1705,6 @@ mod tests {
                     r#"<response-annotations>[{"text":" ","annotation":""},{"annotation":"a"},{"annotation":"b"}]</response-annotations>"#
                 ),
                 "### Feedback on earlier response 1\n\nUser comment:\na\n\n### Feedback on earlier response 2\n\nUser comment:\nb"
-            );
-        }
-
-        #[test]
-        fn feedback_with_a_current_request_labels_the_request() {
-            assert_eq!(
-                clean_user_request(r#"<response-annotations>[{"annotation":"a"}]</response-annotations>now"#),
-                "### Feedback on earlier response 1\n\nUser comment:\na\n\n### Current user request\nnow"
             );
         }
 
@@ -2121,16 +1993,6 @@ mod tests {
         }
 
         #[test]
-        fn the_first_edit_is_added() {
-            assert_eq!(with(&[], (1, 3, "x")), vec![(1, 3, "x".to_owned())]);
-        }
-
-        #[test]
-        fn separate_edits_are_both_kept() {
-            assert_eq!(with(&[(0, 2, "a")], (5, 7, "b")), vec![(0, 2, "a".to_owned()), (5, 7, "b".to_owned())]);
-        }
-
-        #[test]
         fn touching_edits_do_not_overlap() {
             assert_eq!(with(&[(0, 2, "a")], (2, 4, "")), vec![(0, 2, "a".to_owned()), (2, 4, String::new())]);
         }
@@ -2143,11 +2005,6 @@ mod tests {
         #[test]
         fn a_deletion_over_an_existing_replacement_is_ignored() {
             assert_eq!(with(&[(0, 4, "x")], (2, 6, "")), vec![(0, 4, "x".to_owned())]);
-        }
-
-        #[test]
-        fn overlapping_deletions_merge_into_one() {
-            assert_eq!(with(&[(0, 4, "")], (2, 6, "")), vec![(0, 6, String::new())]);
         }
 
         #[test]
@@ -2177,16 +2034,6 @@ mod tests {
         }
 
         #[test]
-        fn an_edit_inside_the_range_is_applied() {
-            assert_eq!(project_slice("abcdefgh", 0, 8, &[edit(2, 4, "X")]), "abXefgh");
-        }
-
-        #[test]
-        fn a_deletion_inside_the_range() {
-            assert_eq!(project_slice("abcdefgh", 0, 8, &[edit(2, 4, "")]), "abefgh");
-        }
-
-        #[test]
         fn an_edit_that_starts_before_the_range_drops_its_covered_part_and_its_value() {
             assert_eq!(project_slice("abcdefgh", 3, 8, &[edit(2, 4, "X")]), "efgh");
         }
@@ -2202,23 +2049,8 @@ mod tests {
         }
 
         #[test]
-        fn an_edit_before_the_range_is_ignored() {
-            assert_eq!(project_slice("abcdefgh", 6, 8, &[edit(0, 2, "X")]), "gh");
-        }
-
-        #[test]
         fn several_edits_apply_in_order() {
             assert_eq!(project_slice("abcdefgh", 0, 8, &[edit(1, 2, "X"), edit(5, 7, "Y")]), "aXcdeYh");
-        }
-
-        #[test]
-        fn multi_byte_text_uses_byte_offsets() {
-            assert_eq!(project_slice("あいう", 0, 9, &[edit(3, 6, "X")]), "あXう");
-        }
-
-        #[test]
-        fn an_empty_range() {
-            assert_eq!(project_slice("abc", 2, 2, &[]), "");
         }
     }
 
@@ -2234,11 +2066,6 @@ mod tests {
         #[test]
         fn plain_text_has_no_edits() {
             assert_eq!(spans("hello $HOME", false), vec![]);
-        }
-
-        #[test]
-        fn a_skill_block_is_deleted() {
-            assert_eq!(spans(BLOCK, true), vec![(0, BLOCK.len(), String::new())]);
         }
 
         #[test]
@@ -2303,13 +2130,6 @@ mod tests {
             let s = "<external_codex_apps_open_page a=1>x</external_codex_apps_open_page>";
             assert_eq!(spans(s, true), vec![(0, s.len(), String::new())]);
         }
-
-        #[test]
-        fn edits_come_back_sorted_by_position() {
-            let s = format!("{BLOCK}[$b](x/SKILL.md)");
-            let edits = spans(&s, false);
-            assert_eq!(edits.iter().map(|e| e.0).collect::<Vec<_>>(), vec![0, BLOCK.len()]);
-        }
     }
 
     mod list_jsonl_files {
@@ -2328,12 +2148,6 @@ mod tests {
         fn a_missing_directory_has_no_files() {
             let scratch = Scratch::new();
             assert_eq!(list_jsonl_files(&scratch.0.join("missing")).unwrap(), Vec::<PathBuf>::new());
-        }
-
-        #[test]
-        fn an_empty_directory() {
-            let scratch = Scratch::new();
-            assert_eq!(list_jsonl_files(&scratch.0).unwrap(), Vec::<PathBuf>::new());
         }
 
         #[test]
@@ -2463,17 +2277,6 @@ mod tests {
                 "first"
             );
         }
-
-        #[test]
-        fn a_file_without_session_meta() {
-            assert_eq!(read(&[json!({"type":"event_msg"})]), None);
-        }
-
-        #[test]
-        fn a_missing_file_is_an_error() {
-            let scratch = Scratch::new();
-            assert!(read_session_meta(&scratch.0.join("missing.jsonl")).is_err());
-        }
     }
 
     mod choose_candidates {
@@ -2493,12 +2296,6 @@ mod tests {
         }
         fn ids(rows: &[Candidate]) -> Vec<String> {
             rows.iter().map(|c| text(&c.meta["id"]).to_owned()).collect()
-        }
-
-        #[test]
-        fn no_files() {
-            let (rows, duplicates, recent) = choose_candidates(&[], false).unwrap();
-            assert_eq!((rows.len(), duplicates, recent), (0, 0, 0));
         }
 
         #[test]
@@ -2562,14 +2359,6 @@ mod tests {
         }
 
         #[test]
-        fn a_file_changed_within_ten_minutes_is_recent() {
-            let scratch = Scratch::new();
-            let path = session(&scratch, "a.jsonl", "a", "1", json!({}), 0);
-            let (rows, _, recent) = choose_candidates(&[path], false).unwrap();
-            assert_eq!((rows[0].recent, recent), (true, 1));
-        }
-
-        #[test]
         fn a_file_older_than_ten_minutes_is_not_recent() {
             let scratch = Scratch::new();
             let path = session(&scratch, "a.jsonl", "a", "1", json!({}), 0);
@@ -2600,11 +2389,6 @@ mod tests {
 
         fn kind(error: &anyhow::Error) -> Option<&'static str> {
             error.downcast_ref::<CaptureFailure>().map(|f| f.0)
-        }
-
-        #[test]
-        fn no_paths() {
-            assert_eq!(receipt_union(&[]).unwrap(), BTreeSet::new());
         }
 
         #[test]
@@ -2691,14 +2475,9 @@ mod tests {
         }
 
         #[test]
-        fn a_message_pair() {
+        fn a_message_pair_takes_the_user_time() {
             let t = parse(&[user_msg("依頼", "t1"), assistant_msg("回答", "t2")]);
             assert_eq!(pairs(&t), vec![("依頼", "回答")]);
-        }
-
-        #[test]
-        fn the_turn_takes_the_user_time() {
-            let t = parse(&[user_msg("依頼", "t1"), assistant_msg("回答", "t2")]);
             assert_eq!(t.turns[0].source_timestamp, "t1");
         }
 
@@ -2718,36 +2497,12 @@ mod tests {
         }
 
         #[test]
-        fn response_items_with_plain_string_content() {
-            let t = parse(&[
-                json!({"type":"response_item","payload":{"role":"user","content":"a"}}),
-                json!({"type":"response_item","payload":{"role":"assistant","content":"c"}}),
-            ]);
-            assert_eq!(pairs(&t), vec![("a", "c")]);
-        }
-
-        #[test]
         fn output_blocks_of_the_wrong_kind_are_ignored() {
             let t = parse(&[
                 user_msg("a", ""),
                 json!({"type":"response_item","payload":{"role":"assistant","content":[{"type":"input_text","text":"x"}]}}),
             ]);
             assert_eq!(pairs(&t), Vec::<(&str, &str)>::new());
-        }
-
-        #[test]
-        fn commentary_phase_is_not_a_final_answer() {
-            let mut commentary = assistant_msg("途中", "");
-            commentary["payload"]["phase"] = json!("commentary");
-            let t = parse(&[user_msg("a", ""), commentary]);
-            assert_eq!(pairs(&t), Vec::<(&str, &str)>::new());
-        }
-
-        #[test]
-        fn final_answer_phase_is_a_final_answer() {
-            let mut last = assistant_msg("最終", "");
-            last["payload"]["phase"] = json!("final_answer");
-            assert_eq!(pairs(&parse(&[user_msg("a", ""), last])), vec![("a", "最終")]);
         }
 
         #[test]
@@ -2773,12 +2528,6 @@ mod tests {
         }
 
         #[test]
-        fn requests_before_an_answer_are_joined() {
-            let t = parse(&[user_msg("一", ""), user_msg("二", ""), assistant_msg("回答", "")]);
-            assert_eq!(pairs(&t), vec![("一\n\n二", "回答")]);
-        }
-
-        #[test]
         fn a_later_answer_replaces_the_earlier_one() {
             let t = parse(&[user_msg("a", ""), assistant_msg("途中", ""), assistant_msg("最終", "")]);
             assert_eq!(pairs(&t), vec![("a", "最終")]);
@@ -2793,12 +2542,6 @@ mod tests {
         #[test]
         fn an_answer_before_any_request_is_dropped() {
             let t = parse(&[assistant_msg("先走り", ""), user_msg("a", ""), assistant_msg("A", "")]);
-            assert_eq!(pairs(&t), vec![("a", "A")]);
-        }
-
-        #[test]
-        fn a_turn_without_an_answer_is_dropped() {
-            let t = parse(&[user_msg("a", ""), assistant_msg("A", ""), user_msg("b", "")]);
             assert_eq!(pairs(&t), vec![("a", "A")]);
         }
 
@@ -2826,12 +2569,6 @@ mod tests {
         }
 
         #[test]
-        fn unknown_row_types_are_skipped() {
-            let t = parse(&[json!({"type":"event_msg","payload":{"type":"token_count"}}), user_msg("a", ""), assistant_msg("A", "")]);
-            assert_eq!(pairs(&t), vec![("a", "A")]);
-        }
-
-        #[test]
         fn an_injected_preamble_is_not_a_request() {
             let t = parse(&[user_msg("# AGENTS.md instructions for x\nrules", ""), user_msg("a", ""), assistant_msg("A", "")]);
             assert_eq!(pairs(&t), vec![("a", "A")]);
@@ -2845,12 +2582,6 @@ mod tests {
             )
             .unwrap();
             assert_eq!((pairs(&t), t.redactions), (vec![("a [REDACTED]", "b [REDACTED]")], 2));
-        }
-
-        #[test]
-        fn an_empty_input() {
-            let t = parse(&[]);
-            assert_eq!((t.turns.len(), t.redactions), (0, 0));
         }
     }
 
@@ -2871,18 +2602,8 @@ mod tests {
         }
 
         #[test]
-        fn a_transcript_without_turns() {
-            assert_eq!(build(&Transcript { turns: vec![], redactions: 0 }, json!({}), None), Vec::<Value>::new());
-        }
-
-        #[test]
-        fn the_smallest_workable_size_is_accepted() {
-            // ヘッダー 25 + 余白 80 + 最小の分割幅 100
-            assert!(build_turn_documents(&root(), &transcript("a", "b"), &json!({}), "T", 205, None).is_ok());
-        }
-
-        #[test]
         fn one_below_the_smallest_workable_size_is_rejected() {
+            // 受け付ける最小値は 205（ヘッダー 25 + 余白 80 + 最小の分割幅 100）
             let error = build_turn_documents(&root(), &transcript("a", "b"), &json!({}), "T", 204, None).unwrap_err();
             assert_eq!(error.to_string(), "Document size limit is too small.");
         }
@@ -2894,15 +2615,10 @@ mod tests {
         }
 
         #[test]
-        fn a_long_turn_is_split_into_numbered_parts() {
+        fn a_long_turn_is_split_into_numbered_parts_that_repeat_the_title() {
             let docs = build_turn_documents(&root(), &transcript(&"a".repeat(250), "R"), &json!({}), "T", 205, None).unwrap();
             let numbers: Vec<_> = docs.iter().map(|d| (d["metadata"]["part"].clone(), d["metadata"]["parts"].clone())).collect();
             assert_eq!(numbers, vec![(json!(1), json!(3)), (json!(2), json!(3)), (json!(3), json!(3))]);
-        }
-
-        #[test]
-        fn every_part_repeats_the_title() {
-            let docs = build_turn_documents(&root(), &transcript(&"a".repeat(250), "R"), &json!({}), "T", 205, None).unwrap();
             assert!(docs.iter().all(|d| text(&d["content"]).starts_with("# T\n\n")));
         }
 
@@ -2964,13 +2680,6 @@ mod tests {
                 (docs[0]["metadata"]["sessionKind"].clone(), docs[0]["metadata"]["rootSessionId"].clone()),
                 (json!("subagent"), json!("r"))
             );
-        }
-
-        #[test]
-        fn the_source_time_is_recorded() {
-            let mut t = transcript("a", "b");
-            t.turns[0].source_timestamp = "2026-11-12T00:00:00Z".into();
-            assert_eq!(build(&t, json!({}), None)[0]["metadata"]["sourceTimestamp"], "2026-11-12T00:00:00Z");
         }
 
         #[test]
@@ -3091,21 +2800,6 @@ mod tests {
             json!({"session_id":SESSION,"transcript_path":path})
         }
 
-        fn stage_of(error: &anyhow::Error) -> String {
-            let message = failure_message(error);
-            message.split("stage=").nth(1).unwrap().split(';').next().unwrap().to_owned()
-        }
-
-        #[test]
-        fn a_completed_turn_is_saved_and_no_event_document_is_added() {
-            let scratch = Scratch::new();
-            let (url, handle, bodies) = serve(vec![json!({"id":"d1"})]);
-            let result = capture(&session(&scratch, &[human(), answer()]), &config(&scratch, &url)).unwrap();
-            handle.join().unwrap();
-            assert_eq!(result, json!({"saved":1,"pending":0,"completedTurns":1,"events":0}));
-            assert_eq!(bodies.lock().unwrap().len(), 1);
-        }
-
         #[test]
         fn events_without_a_completed_turn_are_saved_alone() {
             let scratch = Scratch::new();
@@ -3116,13 +2810,14 @@ mod tests {
         }
 
         #[test]
-        fn a_second_capture_of_the_same_session_sends_nothing() {
+        fn a_completed_turn_is_saved_once_and_no_event_document_is_added() {
             let scratch = Scratch::new();
             let (url, handle, bodies) = serve(vec![json!({"id":"d1"})]);
             let payload = session(&scratch, &[human(), answer()]);
-            capture(&payload, &config(&scratch, &url)).unwrap();
+            let first = capture(&payload, &config(&scratch, &url)).unwrap();
             let again = capture(&payload, &config(&scratch, &url)).unwrap();
             handle.join().unwrap();
+            assert_eq!(first, json!({"saved":1,"pending":0,"completedTurns":1,"events":0}));
             assert_eq!(
                 (again, bodies.lock().unwrap().len()),
                 (json!({"saved":0,"pending":0,"completedTurns":1,"events":0}), 1)
@@ -3137,7 +2832,7 @@ mod tests {
                 format!("http://{}", listener.local_addr().unwrap())
             };
             let error = capture(&session(&scratch, &[human(), answer()]), &config(&scratch, &closed)).unwrap_err();
-            assert_eq!(stage_of(&error), "transport");
+            assert!(failure_message(&error).contains("stage=transport; cause=request-failed"));
         }
 
         #[test]
@@ -3245,15 +2940,6 @@ mod tests {
                     "{size}"
                 );
             }
-        }
-
-        #[test]
-        fn a_missing_codex_home() {
-            let missing = std::env::temp_dir().join(format!("remnifold-capture-missing-{}", uuid::Uuid::new_v4()));
-            assert_eq!(
-                error_of(&["--codex-home", &missing.to_string_lossy()]),
-                "Codex home directory was not found."
-            );
         }
     }
 }

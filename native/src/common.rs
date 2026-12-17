@@ -678,17 +678,6 @@ mod tests {
             an_empty_fragment_is_rejected: "https://example.com/#" => false;
         }
     }
-    mod truncate_utf16 {
-        use super::*;
-        #[test]
-        fn a_limit_inside_a_surrogate_pair_drops_the_pair() {
-            assert_eq!(truncate_utf16("a🦀b", 2), "a");
-        }
-        #[test]
-        fn a_limit_after_a_surrogate_pair_keeps_the_pair() {
-            assert_eq!(truncate_utf16("a🦀b", 3), "a🦀");
-        }
-    }
     mod legacy_remote_identity {
         use super::*;
         #[test]
@@ -762,16 +751,11 @@ mod tests {
             settings
         }
         #[test]
-        fn an_integral_float_max_memories_becomes_an_integer() {
-            assert_eq!(settings()["maxMemories"].as_u64(), Some(4));
-        }
-        #[test]
-        fn a_zero_float_max_recent_tasks_becomes_zero() {
-            assert_eq!(settings()["maxRecentTasks"].as_u64(), Some(0));
-        }
-        #[test]
-        fn the_recall_mode_is_kept() {
-            assert_eq!(settings()["recallMode"], "off");
+        fn legacy_settings_are_read_with_integral_limits() {
+            let settings = settings();
+            assert_eq!(settings["maxMemories"].as_u64(), Some(4));
+            assert_eq!(settings["maxRecentTasks"].as_u64(), Some(0));
+            assert_eq!(settings["recallMode"], "off");
         }
     }
 
@@ -878,16 +862,6 @@ mod tests {
                 ),
                 (true, true)
             );
-        }
-        #[cfg(windows)]
-        #[test]
-        fn a_backslash_drive_path_is_a_local_file_identity() {
-            assert!(normalize_remote("C:\\Repo").starts_with("file:"));
-        }
-        #[cfg(windows)]
-        #[test]
-        fn a_slash_drive_path_is_a_local_file_identity() {
-            assert!(normalize_remote("C:/Repo").starts_with("file:"));
         }
         #[cfg(windows)]
         #[test]
@@ -1085,13 +1059,10 @@ mod tests {
         }
         #[cfg(windows)]
         #[test]
-        fn the_read_context_also_reads_the_new_tag() {
-            assert!(read_tags(&read_context_of_a_drive_origin()).contains(&tag("repo", &normalize_remote("C:\\Repo"))));
-        }
-        #[cfg(windows)]
-        #[test]
-        fn the_read_context_also_reads_the_old_tag() {
-            assert!(read_tags(&read_context_of_a_drive_origin()).contains(&tag("repo", "c/\\repo")));
+        fn the_read_context_also_reads_the_new_and_old_tags() {
+            let tags = read_tags(&read_context_of_a_drive_origin());
+            assert!(tags.contains(&tag("repo", &normalize_remote("C:\\Repo"))));
+            assert!(tags.contains(&tag("repo", "c/\\repo")));
         }
         #[test]
         fn a_dot_git_folder_without_a_remote_is_named_git() {

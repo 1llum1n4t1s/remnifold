@@ -128,6 +128,57 @@ pub fn unregister(app_id: &str, executable: &Path) -> std::io::Result<bool> {
     }
 }
 
+/// 登録の判定（全 OS 共通）。値が無ければ作り、同じなら何もせず、自分のもの（`ours`）なら書き直し、
+/// それ以外は他の導入のものとして触らない。
+fn reconcile(
+    existing: Option<&str>,
+    desired: &str,
+    ours: impl FnOnce(&str) -> bool,
+    write: impl FnOnce(&str) -> std::io::Result<()>,
+) -> std::io::Result<Registration> {
+    let outcome = match existing {
+        None => Registration::Created,
+        Some(existing) if existing == desired => return Ok(Registration::Unchanged),
+        Some(existing) if ours(existing) => Registration::Updated,
+        Some(_) => return Ok(Registration::ForeignKept),
+    };
+    write(desired)?;
+    Ok(outcome)
+}
+
+/// 自分のもの（`ours`）だけを消し、消したかを返す（全 OS 共通）。
+fn remove_own(
+    existing: Option<&str>,
+    ours: impl FnOnce(&str) -> bool,
+    delete: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    match existing {
+        Some(existing) if ours(existing) => {
+            delete()?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// 既存の登録ファイル（通常ファイル）を読む。無ければ None。リンクなど通常ファイルでないものは、
+/// 他の導入のものとして扱えるよう空文字を返す（上書きも削除もしない側へ倒す）。
+fn read_existing(path: &Path) -> std::io::Result<Option<String>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(Some(
+            String::from_utf8_lossy(&std::fs::read(path)?).into_owned(),
+        )),
+        Ok(_) => Ok(Some(String::new())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// 登録ファイルを置き換える（置き場のフォルダーが無ければ作る）。
+fn write_file(path: &Path, body: &str) -> std::io::Result<()> {
+    crate::common::atomic_write(path, body.as_bytes(), false).map_err(std::io::Error::other)
+}
+
 /// Linux の XDG autostart（ログイン時に `update-apply` を1回起動する .desktop ファイル）。
 ///
 /// 設計の要点:
@@ -228,26 +279,6 @@ mod xdg {
         body.lines().any(|candidate| candidate == line)
     }
 
-    /// 既存のファイル（通常ファイル）を読む。無ければ None。リンクなど通常ファイルでないものは、
-    /// 他の導入のものとして扱えるよう空文字を返す（上書きも削除もしない側へ倒す）。
-    fn read_existing(path: &Path) -> io::Result<Option<String>> {
-        match std::fs::symlink_metadata(path) {
-            Ok(meta) if meta.is_file() => Ok(Some(
-                String::from_utf8_lossy(&std::fs::read(path)?).into_owned(),
-            )),
-            Ok(_) => Ok(Some(String::new())),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
-
-    fn write(path: &Path, body: &str) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        crate::common::atomic_write(path, body.as_bytes(), false).map_err(io::Error::other)
-    }
-
     pub fn register_in(dir: &Path, app_id: &str, executable: &Path) -> io::Result<Registration> {
         let path = desktop_path(dir, app_id);
         let home = std::env::var_os("REMNIFOLD_HOME")
@@ -259,31 +290,22 @@ mod xdg {
                 "the AppImage path cannot be written to a desktop entry",
             )
         })?;
-        match read_existing(&path)? {
-            None => {
-                write(&path, &desired)?;
-                Ok(Registration::Created)
-            }
-            Some(existing) if existing == desired => Ok(Registration::Unchanged),
-            // 自分の AppImage を指すファイルだけを最新の定義へ書き直す。
-            Some(existing) if points_at(&existing, executable) => {
-                write(&path, &desired)?;
-                Ok(Registration::Updated)
-            }
-            // 別の場所を指す同名のファイルは、他の導入のものとして触らない。
-            Some(_) => Ok(Registration::ForeignKept),
-        }
+        // 自分の AppImage を指すファイルだけを最新の定義へ書き直す。
+        reconcile(
+            read_existing(&path)?.as_deref(),
+            &desired,
+            |existing| points_at(existing, executable),
+            |body| write_file(&path, body),
+        )
     }
 
     pub fn unregister_in(dir: &Path, app_id: &str, executable: &Path) -> io::Result<bool> {
         let path = desktop_path(dir, app_id);
-        match read_existing(&path)? {
-            Some(existing) if points_at(&existing, executable) => {
-                std::fs::remove_file(&path)?;
-                Ok(true)
-            }
-            _ => Ok(false),
-        }
+        remove_own(
+            read_existing(&path)?.as_deref(),
+            |existing| points_at(existing, executable),
+            || std::fs::remove_file(&path),
+        )
     }
 
     #[cfg(test)]
@@ -465,28 +487,11 @@ mod macos {
         ))
     }
 
-    /// 既存の plist（通常ファイル）を読む。無ければ None。リンクなど通常ファイルでないものは、
-    /// 他の導入のものとして扱えるよう空文字を返す（上書きも削除もしない側へ倒す）。
-    fn read_existing(path: &Path) -> io::Result<Option<String>> {
-        match std::fs::symlink_metadata(path) {
-            Ok(meta) if meta.is_file() => Ok(Some(
-                String::from_utf8_lossy(&std::fs::read(path)?).into_owned(),
-            )),
-            Ok(_) => Ok(Some(String::new())),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
-
     pub fn points_at_file(dir: &Path, app_id: &str, executable: &Path) -> bool {
         read_existing(&plist_path(dir, app_id))
             .ok()
             .flatten()
             .is_some_and(|body| points_at(&body, executable))
-    }
-
-    fn write(path: &Path, body: &str) -> io::Result<()> {
-        crate::common::atomic_write(path, body.as_bytes(), false).map_err(io::Error::other)
     }
 
     pub fn register_in(dir: &Path, app_id: &str, executable: &Path) -> io::Result<Registration> {
@@ -495,31 +500,22 @@ mod macos {
             .map(PathBuf::from)
             .filter(|home| home.is_absolute());
         let desired = plist_body(app_id, executable, home.as_deref());
-        match read_existing(&path)? {
-            None => {
-                write(&path, &desired)?;
-                Ok(Registration::Created)
-            }
-            Some(existing) if existing == desired => Ok(Registration::Unchanged),
-            // 自分の導入先を指す plist だけを最新の定義へ書き直す。
-            Some(existing) if points_at(&existing, executable) => {
-                write(&path, &desired)?;
-                Ok(Registration::Updated)
-            }
-            // 別の場所を指す同名の plist は、他の導入のものとして触らない。
-            Some(_) => Ok(Registration::ForeignKept),
-        }
+        // 自分の導入先を指す plist だけを最新の定義へ書き直す。
+        reconcile(
+            read_existing(&path)?.as_deref(),
+            &desired,
+            |existing| points_at(existing, executable),
+            |body| write_file(&path, body),
+        )
     }
 
     pub fn unregister_in(dir: &Path, app_id: &str, executable: &Path) -> io::Result<bool> {
         let path = plist_path(dir, app_id);
-        match read_existing(&path)? {
-            Some(existing) if points_at(&existing, executable) => {
-                std::fs::remove_file(&path)?;
-                Ok(true)
-            }
-            _ => Ok(false),
-        }
+        remove_own(
+            read_existing(&path)?.as_deref(),
+            |existing| points_at(existing, executable),
+            || std::fs::remove_file(&path),
+        )
     }
 
     unsafe extern "C" {
@@ -808,20 +804,13 @@ mod windows {
         let key = root.create_subkey(subkey)?;
         let name = value_name(app_id);
         let desired = run_command(executable);
-        match key.query_string(&name)? {
-            None => {
-                key.set_string(&name, &desired)?;
-                Ok(Registration::Created)
-            }
-            Some(existing) if existing == desired => Ok(Registration::Unchanged),
-            // 自分の導入先を指す値だけを最新の定義へ張り直す。
-            Some(existing) if points_at(&existing, executable) => {
-                key.set_string(&name, &desired)?;
-                Ok(Registration::Updated)
-            }
-            // 別の場所を指す同名の値は、他の導入のものとして触らない。
-            Some(_) => Ok(Registration::ForeignKept),
-        }
+        // 自分の導入先を指す値だけを最新の定義へ張り直す。
+        reconcile(
+            key.query_string(&name)?.as_deref(),
+            &desired,
+            |existing| points_at(existing, executable),
+            |value| key.set_string(&name, value),
+        )
     }
 
     pub fn unregister_in(
@@ -832,13 +821,11 @@ mod windows {
     ) -> io::Result<bool> {
         let key = root.create_subkey(subkey)?;
         let name = value_name(app_id);
-        match key.query_string(&name)? {
-            Some(existing) if points_at(&existing, executable) => {
-                key.delete_value(&name)?;
-                Ok(true)
-            }
-            _ => Ok(false),
-        }
+        remove_own(
+            key.query_string(&name)?.as_deref(),
+            |existing| points_at(existing, executable),
+            || key.delete_value(&name),
+        )
     }
 
     #[cfg(test)]

@@ -464,7 +464,7 @@ mod setup_saved_connection {
         );
     }
 
-    // 保存する設定の組み立て（既定値・上限・既存設定の保持）と、キーの選び方（stdin・環境変数の順・
+    // 保存する設定の組み立て（既存設定の保持）と、キーの選び方（stdin・環境変数の順・
     // 保存済みキー）は native/src/local.rs の connection_document / choose_api_key の単体テストにある。
     #[test]
     fn a_stdin_key_is_trimmed() {

@@ -907,15 +907,11 @@ mod tests {
     }
 
     #[test]
-    fn a_new_install_in_auto_with_both_served_registers_nothing_directly() {
+    fn a_new_install_in_auto_with_both_served_skips_both_for_toolport() {
         let plan = fresh_plan(McpMode::Auto, served);
         assert_eq!((plan.fresh, plan.tools), (true, Vec::<&str>::new()));
-    }
-
-    #[test]
-    fn a_new_install_in_auto_with_both_served_skips_both_for_toolport() {
         assert_eq!(
-            fresh_plan(McpMode::Auto, served).skips,
+            plan.skips,
             vec![("claude", "toolport"), ("codex", "toolport")]
         );
     }
@@ -943,25 +939,16 @@ mod tests {
 
     #[test]
     fn direct_ignores_the_detection_and_registers_both() {
-        assert_eq!(fresh_plan(McpMode::Direct, served).tools, vec!["claude", "codex"]);
+        let plan = fresh_plan(McpMode::Direct, served);
+        assert_eq!(plan.tools, vec!["claude", "codex"]);
+        assert_eq!(plan.skips, Vec::<(&str, &str)>::new());
     }
 
     #[test]
-    fn direct_skips_nothing() {
-        assert_eq!(fresh_plan(McpMode::Direct, served).skips, Vec::<(&str, &str)>::new());
-    }
-
-    #[test]
-    fn off_registers_nothing_directly() {
-        assert_eq!(fresh_plan(McpMode::Off, served).tools, Vec::<&str>::new());
-    }
-
-    #[test]
-    fn off_remembers_off_as_the_reason() {
-        assert_eq!(
-            fresh_plan(McpMode::Off, served).skips,
-            vec![("claude", "off"), ("codex", "off")]
-        );
+    fn off_registers_nothing_directly_and_remembers_off_as_the_reason() {
+        let plan = fresh_plan(McpMode::Off, served);
+        assert_eq!(plan.tools, Vec::<&str>::new());
+        assert_eq!(plan.skips, vec![("claude", "off"), ("codex", "off")]);
     }
 
     fn fresh_plan(mode: McpMode, detect: fn(&str) -> Detection) -> Plan {

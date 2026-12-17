@@ -404,6 +404,34 @@ fn claude_settings_path() -> PathBuf {
         .join("settings.json")
 }
 
+/// Claude Code の settings.json を読む。無ければ None。
+fn read_claude_settings(path: &Path) -> Result<Option<Value>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => bail!("Claude Code settings could not be read."),
+    };
+    serde_json::from_slice::<Value>(&bytes)
+        .map(Some)
+        .map_err(|_| anyhow::anyhow!("Claude Code settings is not valid JSON; it was not changed."))
+}
+
+/// Claude Code の settings.json を書き換える。元のファイルがあり退避がまだ無いときだけ、
+/// 利用者が戻せるように元の内容を退避し、その退避先を返す。
+fn write_claude_settings(path: &Path, settings: &Value) -> Result<Option<PathBuf>> {
+    let backup = path.with_file_name("settings.json.remnifold-backup");
+    let copied = path.exists() && !backup.exists();
+    if copied {
+        fs::copy(path, &backup)?;
+    }
+    atomic_write(
+        path,
+        &[serde_json::to_vec_pretty(settings)?, b"\n".to_vec()].concat(),
+        false,
+    )?;
+    Ok(copied.then_some(backup))
+}
+
 fn claude_code(
     executable: &Path,
     cli: Option<PathBuf>,
@@ -433,13 +461,7 @@ fn claude_hooks_at(
     apply: bool,
     recall: bool,
 ) -> Result<Value> {
-    let mut settings = match fs::read(&settings_path) {
-        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).map_err(|_| {
-            anyhow::anyhow!("Claude Code settings is not valid JSON; it was not changed.")
-        })?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
-        Err(_) => bail!("Claude Code settings could not be read."),
-    };
+    let mut settings = read_claude_settings(&settings_path)?.unwrap_or_else(|| json!({}));
     let before = settings.clone();
     merge_hooks(&mut settings, executable, recall)?;
     let mut result = json!({
@@ -454,18 +476,10 @@ fn claude_hooks_at(
     if !apply {
         return Ok(result);
     }
-    if settings != before {
-        // 初回の書換え前だけ元の内容を退避し、利用者が戻せるようにする。
-        let backup = settings_path.with_file_name("settings.json.remnifold-backup");
-        if settings_path.exists() && !backup.exists() {
-            fs::copy(&settings_path, &backup)?;
-            result["backup"] = json!(backup);
-        }
-        atomic_write(
-            &settings_path,
-            &[serde_json::to_vec_pretty(&settings)?, b"\n".to_vec()].concat(),
-            false,
-        )?;
+    if settings != before
+        && let Some(backup) = write_claude_settings(&settings_path, &settings)?
+    {
+        result["backup"] = json!(backup);
     }
     Ok(result)
 }
@@ -617,16 +631,9 @@ fn claude_code_remove_at(
     bounded: bool,
 ) -> Result<Value> {
     // settings.json が無ければ何も作らない（Claude Code 未使用の環境に空のファイルを残さない）。
-    let (mut settings, exists) = match fs::read(&settings_path) {
-        Ok(bytes) => (
-            serde_json::from_slice::<Value>(&bytes).map_err(|_| {
-                anyhow::anyhow!("Claude Code settings is not valid JSON; it was not changed.")
-            })?,
-            true,
-        ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (json!({}), false),
-        Err(_) => bail!("Claude Code settings could not be read."),
-    };
+    let existing = read_claude_settings(&settings_path)?;
+    let exists = existing.is_some();
+    let mut settings = existing.unwrap_or_else(|| json!({}));
     let before = settings.clone();
     remove_hooks(&mut settings, executable)?;
     let mut result = json!({
@@ -640,17 +647,11 @@ fn claude_code_remove_at(
     if !apply {
         return Ok(result);
     }
-    if exists && settings != before {
-        let backup = settings_path.with_file_name("settings.json.remnifold-backup");
-        if !backup.exists() {
-            fs::copy(&settings_path, &backup)?;
-            result["backup"] = json!(backup);
-        }
-        atomic_write(
-            &settings_path,
-            &[serde_json::to_vec_pretty(&settings)?, b"\n".to_vec()].concat(),
-            false,
-        )?;
+    if exists
+        && settings != before
+        && let Some(backup) = write_claude_settings(&settings_path, &settings)?
+    {
+        result["backup"] = json!(backup);
     }
     result["mcp"] = unregister_mcp(cli.or_else(|| find("claude")), true, executable, bounded)?;
     Ok(result)
@@ -748,14 +749,9 @@ pub fn register_tool_for_setup(
 pub fn refresh_claude_hooks_for_setup(executable: &Path, recall: bool) -> (bool, String) {
     let outcome = (|| -> Result<bool> {
         let settings_path = claude_settings_path();
-        let bytes = match fs::read(&settings_path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(_) => bail!("Claude Code settings could not be read."),
+        let Some(mut settings) = read_claude_settings(&settings_path)? else {
+            return Ok(false);
         };
-        let mut settings = serde_json::from_slice::<Value>(&bytes).map_err(|_| {
-            anyhow::anyhow!("Claude Code settings is not valid JSON; it was not changed.")
-        })?;
         let ours = HOOKS.iter().any(|(event, ..)| {
             settings["hooks"][event].as_array().is_some_and(|items| {
                 items.iter().any(|entry| {
@@ -771,15 +767,7 @@ pub fn refresh_claude_hooks_for_setup(executable: &Path, recall: bool) -> (bool,
         if settings == before {
             return Ok(false);
         }
-        let backup = settings_path.with_file_name("settings.json.remnifold-backup");
-        if !backup.exists() {
-            fs::copy(&settings_path, &backup)?;
-        }
-        atomic_write(
-            &settings_path,
-            &[serde_json::to_vec_pretty(&settings)?, b"\n".to_vec()].concat(),
-            false,
-        )?;
+        write_claude_settings(&settings_path, &settings)?;
         Ok(true)
     })();
     match outcome {
@@ -1069,16 +1057,19 @@ mod tests {
         }
 
         #[test]
-        fn other_settings_are_kept() {
-            assert_eq!(merged(true)["model"], "keep");
-        }
-
-        #[test]
-        fn another_tools_hook_event_is_kept() {
+        fn a_merge_keeps_other_settings_and_registers_the_tool_and_stop_hooks() {
+            let settings = merged(true);
+            assert_eq!(settings["model"], "keep");
             assert_eq!(
-                merged(true)["hooks"]["Notification"],
+                settings["hooks"]["Notification"],
                 json!([{"hooks":[{"type":"command","command":"notify"}]}])
             );
+            assert_eq!(
+                settings["hooks"]["PreToolUse"][0]["matcher"],
+                "^mcp__remnifold__|^mcp__toolport__toolport_(call_tool|run_script)$"
+            );
+            assert_eq!(settings["hooks"]["Stop"][0]["hooks"][0]["async"], true);
+            assert_eq!(settings["hooks"]["Stop"][0]["hooks"][0]["timeout"], 120);
         }
 
         #[test]
@@ -1094,24 +1085,6 @@ mod tests {
                     {"hooks":[{"type":"command","command":expected,"timeout":30,"statusMessage":"Loading memory index..."}]}
                 ])
             );
-        }
-
-        #[test]
-        fn the_pre_tool_hook_matches_remnifold_and_toolport_calls() {
-            assert_eq!(
-                merged(true)["hooks"]["PreToolUse"][0]["matcher"],
-                "^mcp__remnifold__|^mcp__toolport__toolport_(call_tool|run_script)$"
-            );
-        }
-
-        #[test]
-        fn the_stop_hook_is_async() {
-            assert_eq!(merged(true)["hooks"]["Stop"][0]["hooks"][0]["async"], true);
-        }
-
-        #[test]
-        fn the_stop_hook_has_a_two_minute_timeout() {
-            assert_eq!(merged(true)["hooks"]["Stop"][0]["hooks"][0]["timeout"], 120);
         }
 
         #[test]
@@ -1246,26 +1219,15 @@ mod tests {
         }
 
         #[test]
-        fn other_settings_are_kept() {
-            assert_eq!(removed()["model"], "keep");
-        }
-
-        #[test]
-        fn another_tools_hook_event_is_kept() {
+        fn only_remnifold_entries_are_removed() {
+            let settings = removed();
+            assert_eq!(settings["model"], "keep");
             assert_eq!(
-                removed()["hooks"]["Notification"],
+                settings["hooks"]["Notification"],
                 json!([{"hooks":[{"type":"command","command":"notify"}]}])
             );
-        }
-
-        #[test]
-        fn another_tools_entry_in_a_shared_event_is_kept() {
-            assert_eq!(removed()["hooks"]["SessionStart"], json!([other_tool_start()]));
-        }
-
-        #[test]
-        fn an_event_that_only_held_remnifold_entries_is_dropped() {
-            assert_eq!(removed()["hooks"].get("Stop"), None);
+            assert_eq!(settings["hooks"]["SessionStart"], json!([other_tool_start()]));
+            assert_eq!(settings["hooks"].get("Stop"), None);
         }
 
         #[test]
