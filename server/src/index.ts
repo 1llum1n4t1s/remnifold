@@ -1067,10 +1067,6 @@ async function hardDeleteMemory(id: string, env: Env, ctx: ExecutionContext): Pr
     .first<{ container_tag: string }>();
   if (!current) throw new HttpError(404, "Document not found");
   const now = new Date().toISOString();
-  const dependency = `(consolidation.memory_id = ? OR EXISTS (
-    SELECT 1 FROM memory_consolidation_sources AS source
-    WHERE source.consolidation_id = consolidation.id AND source.memory_id = ?
-  ))`;
   const results = await env.DB.batch([
     // 消える記録の事実が直接置き換えていた事実を、DELETE の前に同じ batch で戻す。
     // 存在しない ID では事実が無く、何も変えない。
@@ -1078,39 +1074,7 @@ async function hardDeleteMemory(id: string, env: Env, ctx: ExecutionContext): Pr
       sql: "SELECT id FROM memories WHERE id = ?",
       values: [id],
     }),
-    env.DB.prepare(
-      `UPDATE memory_consolidation_projects
-       SET active_consolidation_id = NULL, updated_at = ?
-       WHERE active_consolidation_id IN (
-         SELECT consolidation.id FROM memory_consolidations AS consolidation
-         WHERE consolidation.status = 'active' AND ${dependency}
-       )`,
-    ).bind(now, id, id),
-    env.DB.prepare(
-      `DELETE FROM facts WHERE source_memory_id IN (
-         SELECT consolidation.memory_id FROM memory_consolidations AS consolidation
-         WHERE consolidation.status = 'active' AND ${dependency}
-       )`,
-    ).bind(id, id),
-    env.DB.prepare(
-      `DELETE FROM memory_topics WHERE memory_id IN (
-         SELECT consolidation.memory_id FROM memory_consolidations AS consolidation
-         WHERE consolidation.status = 'active' AND ${dependency}
-       )`,
-    ).bind(id, id),
-    env.DB.prepare(
-      `UPDATE memories
-       SET status = 'superseded', is_forgotten = 1, vector_status = 'pending',
-           vector_mutation_id = NULL, vector_attempted_at = NULL, updated_at = ?
-       WHERE id IN (
-         SELECT consolidation.memory_id FROM memory_consolidations AS consolidation
-         WHERE consolidation.status = 'active' AND ${dependency}
-       )`,
-    ).bind(now, id, id),
-    env.DB.prepare(
-      `UPDATE memory_consolidations AS consolidation SET status = 'invalid', updated_at = ?
-       WHERE consolidation.status = 'active' AND ${dependency}`,
-    ).bind(now, id, id),
+    ...dependentConsolidationStatements(env, "SELECT ?", [id], now),
     env.DB.prepare("DELETE FROM memories WHERE id = ?").bind(id),
   ]);
   // 末尾の DELETE memories。先頭に文を足しても添字がずれないよう末尾で数える。

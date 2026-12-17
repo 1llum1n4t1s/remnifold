@@ -339,6 +339,11 @@ async function fairCandidates(env:Environment, fresh:()=>Promise<Candidate[]>):P
   }
   return [];
 }
+// 読み取り文を1回の batch で実行し、文ごとの先頭行（無ければ null）を順に返す。
+async function batchRows(env: Environment, statements: D1PreparedStatement[]): Promise<unknown[]> {
+  if (!statements.length) return [];
+  return (await env.DB.batch(statements)).map(result => result.results[0] ?? null);
+}
 async function prepare(body: ObjectValue, env: Environment): Promise<ObjectValue> {
   // days の範囲の基準時刻はクライアント時計ではなくDB時刻から計算し、時差やずれを避ける。
   const {requested,days,rangeStart}=prepareRequest(body);
@@ -420,6 +425,8 @@ async function prepare(body: ObjectValue, env: Environment): Promise<ObjectValue
       .all<CaptureRow & {progress_revision:string;next_offset:number;memo:string;has_embedding:number}>();
     selectedRows=loaded.results;
   }
+  // 読み取る行と範囲を先に確定し、行ごとの判定は2回の batch にまとめて D1 の往復を抑える。
+  const targets:{row:(typeof selectedRows)[number];metadata:ObjectValue;partition:string;partitionSupported:boolean;offset:number;end:number}[]=[];
   let remaining = 48000;
   for (const row of selectedRows) {
     const metadata = JSON.parse(row.metadata_json) as ObjectValue;
@@ -428,24 +435,42 @@ async function prepare(body: ObjectValue, env: Environment): Promise<ObjectValue
     const offset = row.progress_revision === row.revision ? row.next_offset : 0;
     const end = boundary(row.content, offset, Math.min(8000, remaining));
     if (end <= offset) continue;
-    const { capture, completeCapture } = captureContinuation(metadata);
-    const checkpoint = metadata.sm_consolidation === true ? await env.DB.prepare(
+    targets.push({row,metadata,partition,partitionSupported,offset,end});
+    remaining -= end - offset;
+    if (!remaining) break;
+  }
+  const facts=await batchRows(env,targets.flatMap(({row,metadata})=>[
+    env.DB.prepare('SELECT 1 FROM memory_organization_capture_blocking_conflicts WHERE id=?').bind(row.id),
+    env.DB.prepare('SELECT 1 FROM memory_organization_single_part_v2 WHERE id=?').bind(row.id),
+    ...(metadata.sm_consolidation === true ? [env.DB.prepare(
       "SELECT id,revision FROM memory_consolidations WHERE memory_id=? AND status='active'",
-    ).bind(row.id).first<{id: string; revision: number}>() : null;
-    const ambiguous=await env.DB.prepare('SELECT 1 FROM memory_organization_capture_blocking_conflicts WHERE id=?').bind(row.id).first();
-    const unsafe=ambiguous?await env.DB.prepare('SELECT 1 FROM memory_organization_capture_unsafe WHERE id=?').bind(row.id).first():null;
-    const checkpointConflict=checkpoint?await env.DB.prepare(`SELECT 1 FROM memory_consolidation_sources d
-      JOIN memory_organization_capture_conflicts c ON c.id=d.memory_id WHERE d.consolidation_id=? LIMIT 1`).bind(checkpoint.id).first():null;
-    const variantShape=await env.DB.prepare('SELECT 1 FROM memory_organization_single_part_v2 WHERE id=?').bind(row.id).first();
-    const coarseConflict=variantShape?await env.DB.prepare('SELECT 1 FROM memory_organization_capture_conflicts WHERE id=?').bind(row.id).first():null;
+    ).bind(row.id)] : []),
+  ]));
+  let factIndex=0;
+  const checked=targets.map(target=>{
+    const ambiguous=facts[factIndex++];
+    const variantShape=facts[factIndex++];
+    const checkpoint=(target.metadata.sm_consolidation === true ? facts[factIndex++] : null) as {id: string; revision: number}|null;
+    return {...target,ambiguous,variantShape,checkpoint};
+  });
+  const followUps=await batchRows(env,checked.flatMap(({row,ambiguous,variantShape,checkpoint})=>[
+    ...(ambiguous?[env.DB.prepare('SELECT 1 FROM memory_organization_capture_unsafe WHERE id=?').bind(row.id)]:[]),
+    ...(checkpoint?[env.DB.prepare(`SELECT 1 FROM memory_consolidation_sources d
+      JOIN memory_organization_capture_conflicts c ON c.id=d.memory_id WHERE d.consolidation_id=? LIMIT 1`).bind(checkpoint.id)]:[]),
+    ...(variantShape?[env.DB.prepare('SELECT 1 FROM memory_organization_capture_conflicts WHERE id=?').bind(row.id)]:[]),
+  ]));
+  let followUpIndex=0;
+  for (const {row,metadata,partition,partitionSupported,offset,end,ambiguous,variantShape,checkpoint} of checked) {
+    const { capture, completeCapture } = captureContinuation(metadata);
+    const unsafe=ambiguous?followUps[followUpIndex++]:null;
+    const checkpointConflict=checkpoint?followUps[followUpIndex++]:null;
+    const coarseConflict=variantShape?followUps[followUpIndex++]:null;
     const captureVariant=variantShape?await verifiedCaptureVariant(row.content,metadata):undefined;
     const deferReason=sourceDeferReason({unsafe:!!unsafe,ambiguous:!!ambiguous,checkpointConflict:!!checkpointConflict,coarseConflict:!!coarseConflict,verified:!!captureVariant,
       enrichmentOn:env.AI_ENRICHMENT_MODE==='on',hasEmbedding:!!row.has_embedding,recall:recallClass(metadata,row.content)});
     sources.push({ id: row.id, revision: row.revision, content: row.content.slice(offset, end), metadata: projectedMetadata(metadata),dates:evidenceDates(row,metadata),...(captureVariant?{captureVariant}:{}),...(deferReason?{deferReason}:{}), partition, partitionSupported, recallClass: recallClass(metadata, row.content), offset, end, total: row.content.length,
       memo: row.progress_revision === row.revision ? row.memo : '', ...(checkpoint ? { checkpoint } : {}), ...(capture ? { capture } : {}), completeCapture,
       recallable: documentIndex({ id: row.id, content: row.content, metadata }).recallable === true });
-    remaining -= end - offset;
-    if (!remaining) break;
   }
   const candidates = await summaries(env, '', sources);
   const batchId = crypto.randomUUID();
@@ -525,13 +550,24 @@ async function commit(body: ObjectValue, env: Environment): Promise<ObjectValue>
     .all<{id: string; container_tag: string; metadata_json: string; content: string; revision: string}>();
   const partitions = new Map<string, {key: string; containerTag: string; provenance: ObjectValue; recallClass: RecallClass; filepath?: string}>();
   const verifiedSources=new Set<string>();
+  const current:{row:(typeof sourceRows.results)[number];metadata:ObjectValue;key:string;source:Snapshot['sources'][number]}[]=[];
+  // 不一致の行より前の証明検査を先に済ませ、行順のエラー優先順位を保つ。
+  let rejected:{error:unknown}|undefined;
   for (const row of sourceRows.results) {
-    const metadata = JSON.parse(row.metadata_json) as ObjectValue;
-    const key = await fingerprint(row.container_tag, metadata, row.content);
-    const source = sourceMap.get(row.id)!;
-    if (source.revision !== row.revision || source.partition !== key) throw new Failure(409, 'Source partition or revision changed');
-    const shape=await env.DB.prepare('SELECT 1 FROM memory_organization_single_part_v2 WHERE id=?').bind(row.id).first();
-    if(shape && coverage.some(value=>value.id===row.id && value.status==='complete')) {
+    try {
+      const metadata = JSON.parse(row.metadata_json) as ObjectValue;
+      const key = await fingerprint(row.container_tag, metadata, row.content);
+      const source = sourceMap.get(row.id)!;
+      if (source.revision !== row.revision || source.partition !== key) throw new Failure(409, 'Source partition or revision changed');
+      current.push({row,metadata,key,source});
+    } catch(error) {
+      rejected={error};
+      break;
+    }
+  }
+  const shapes=await batchRows(env,current.map(({row})=>env.DB.prepare('SELECT 1 FROM memory_organization_single_part_v2 WHERE id=?').bind(row.id)));
+  for (const [index,{row,metadata,key,source}] of current.entries()) {
+    if(shapes[index] && coverage.some(value=>value.id===row.id && value.status==='complete')) {
       const proof=await verifiedCaptureVariant(row.content,metadata);
       if((source as Source & {captureVariant?:CaptureVariant}).captureVariant && !proof)throw new Failure(409,'Capture hash proof changed');
       if(proof)verifiedSources.add(row.id);
@@ -539,12 +575,13 @@ async function commit(body: ObjectValue, env: Environment): Promise<ObjectValue>
     partitions.set(row.id, {key, containerTag: row.container_tag, provenance: provenance(metadata), recallClass: recallClass(metadata, row.content),
       ...(typeof metadata.filepath === 'string' && metadata.filepath.trim() && metadata.filepath.length <= 2048 ? {filepath: metadata.filepath} : {})});
   }
+  if (rejected) throw rejected.error;
   // Additional read-only lookup results carry their exact revision back to commit.
-  for (const value of incoming) if (typeof value.id === 'string' && !previousMap.has(value.id)) {
-    const row = await env.DB.prepare(`SELECT s.id,s.revision,s.memory_id AS memoryId,m.content,m.metadata_json,m.container_tag
+  const lookupIds=new Set(incoming.flatMap(value => typeof value.id === 'string' && !previousMap.has(value.id) ? [value.id] : []));
+  const looked=await batchRows(env,[...lookupIds].map(id => env.DB.prepare(`SELECT s.id,s.revision,s.memory_id AS memoryId,m.content,m.metadata_json,m.container_tag
       FROM memory_organization_summaries s JOIN memories m ON m.id=s.memory_id
-      WHERE s.id=? AND s.status='active' AND m.is_forgotten=0`).bind(value.id)
-      .first<{id: string; revision: string; memoryId: string; content: string; metadata_json: string; container_tag: string}>();
+      WHERE s.id=? AND s.status='active' AND m.is_forgotten=0`).bind(id)));
+  for (const row of looked as ({id: string; revision: string; memoryId: string; content: string; metadata_json: string; container_tag: string}|null)[]) {
     if (row) previousMap.set(row.id, { id: row.id, revision: row.revision, memoryId: row.memoryId, partition: await fingerprint(row.container_tag, JSON.parse(row.metadata_json), row.content, true), recallClass: recallClass(JSON.parse(row.metadata_json), row.content) });
   }
   const used = new Set<string>();
@@ -565,21 +602,19 @@ async function commit(body: ObjectValue, env: Environment): Promise<ObjectValue>
     const filepath = partition.filepath && sources.every(id => partitions.get(id)?.filepath === partition.filepath) ? partition.filepath : undefined;
     return { ref, id: previous?.id ?? crypto.randomUUID(), previous, memoryId: crypto.randomUUID(), revision: crypto.randomUUID(), title, content, index, topic, sources, partition, filepath };
   });
-  for (const output of outputs) if (output.previous && output.filepath) {
-    const mismatch = await env.DB.prepare(`SELECT 1 AS found FROM memory_organization_dependencies_all d
+  const inherited=outputs.filter(output => output.previous && output.filepath);
+  const dependencyMismatches=await batchRows(env,inherited.map(output => env.DB.prepare(`SELECT 1 AS found FROM memory_organization_dependencies_all d
       LEFT JOIN memories m ON m.id=d.memory_id WHERE d.summary_id=?
       AND (m.id IS NULL OR json_type(m.metadata_json,'$.filepath') IS NOT 'text'
-        OR json_extract(m.metadata_json,'$.filepath')<>?) LIMIT 1`).bind(output.id, output.filepath).first();
-    if (mismatch) output.filepath = undefined;
-  }
-  for(const output of outputs) if(output.filepath) {
-    const mismatch=await env.DB.prepare(`SELECT 1 FROM memories m WHERE (
+        OR json_extract(m.metadata_json,'$.filepath')<>?) LIMIT 1`).bind(output.id, output.filepath)));
+  for (const [index,output] of inherited.entries()) if (dependencyMismatches[index]) output.filepath = undefined;
+  const located=outputs.filter(output => output.filepath);
+  const memberMismatches=await batchRows(env,located.map(output => env.DB.prepare(`SELECT 1 FROM memories m WHERE (
       m.id IN (SELECT memory_id FROM memory_organization_group_members WHERE group_id=?) OR
       m.id IN (SELECT d.memory_id FROM memory_consolidation_sources d JOIN json_each(?) e ON d.consolidation_id=e.value))
       AND (json_type(m.metadata_json,'$.filepath') IS NOT 'text' OR json_extract(m.metadata_json,'$.filepath')<>?) LIMIT 1`)
-      .bind(snapshot.group?.id??'',JSON.stringify(output.sources.flatMap(id=>sourceMap.get(id)?.checkpoint?.id??[])),output.filepath).first();
-    if(mismatch) output.filepath=undefined;
-  }
+      .bind(snapshot.group?.id??'',JSON.stringify(output.sources.flatMap(id=>sourceMap.get(id)?.checkpoint?.id??[])),output.filepath)));
+  for (const [index,output] of located.entries()) if (memberMismatches[index]) output.filepath = undefined;
   if (outputs.reduce((n, s) => n + s.content.length + s.title.length + s.topic.length, 0) > 24000) fail('Summary output exceeds character limit');
   if (new Set(outputs.map(s => s.id)).size !== outputs.length) fail('Duplicate previous summary');
   const seenSources = new Set<string>();

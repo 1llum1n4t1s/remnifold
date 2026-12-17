@@ -32,8 +32,8 @@ test('organization core: fixed raw ID windows advance across 12000 rows and wrap
 test('organization core: database-time publication fence rejects an expired suspended commit and preserves receipts', async () => {
   const f=fixture(); await save(f); const old=await prepare(f); const oldBody=publish(old);
   let intercepted=false;
-  f.DB.hooks.batch=async () => {
-    if(intercepted) return; intercepted=true;
+  f.DB.hooks.batch=async operations => {
+    if(intercepted || !operations[0].sql.startsWith('UPDATE memory_organization_batches SET request_json=')) return; intercepted=true;
     f.db.prepare("UPDATE memory_organization_batches SET expires_at='2000-01-01T00:00:00.000Z' WHERE id=?").run(old.batchId);
   };
   assert.equal((await f.api('/v4/organize/commit',oldBody)).status,409);

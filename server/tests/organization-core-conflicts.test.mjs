@@ -77,7 +77,7 @@ for(const race of ['same-key','edit'])test(`organization verified variant reject
     const a=await variant('A complete independent conclusion.');
     const id=await save(f,a.metadata,a.content);
     const prepared=await f.api('/v4/organize/prepare',{sourceIds:[id]});assert.equal(prepared.status,200);
-    f.DB.hooks.batch=async()=>{f.DB.hooks.batch=undefined;
+    f.DB.hooks.batch=async operations=>{if(!operations[0].sql.startsWith('UPDATE memory_organization_batches SET request_json='))return;f.DB.hooks.batch=undefined;
       if(race==='same-key')await save(f,a.metadata,a.content);
       else assert.equal((await f.api(`/v3/documents/${id}`,{content:a.content+' changed'},'PATCH')).status,200);
     };
@@ -370,7 +370,7 @@ test('organization capture conflict: deterministic ID retry is unchanged and a s
 test('organization capture conflict: late insertion is rechecked by the atomic publication guard',async()=>{
   const f=fixture();try{
     await save(f,{...identity,captureKey:'before'});const body=payload(await prepare(f));
-    f.DB.hooks.batch=async()=>{f.DB.hooks.batch=undefined;await save(f,{...identity,captureKey:'after'},'The conflicting decision arrived after preparation.');};
+    f.DB.hooks.batch=async operations=>{if(!operations[0].sql.startsWith('UPDATE memory_organization_batches SET request_json='))return;f.DB.hooks.batch=undefined;await save(f,{...identity,captureKey:'after'},'The conflicting decision arrived after preparation.');};
     assert.equal((await f.api('/v4/organize/commit',body)).status,409);
     assert.equal(f.db.prepare('SELECT COUNT(*) n FROM memory_organization_summaries').get().n,0);
   }finally{f.DB.hooks.batch=undefined;await f.drain();f.db.close();}
