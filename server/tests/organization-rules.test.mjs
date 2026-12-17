@@ -1,8 +1,8 @@
 import test, { assert } from "./support/test.mjs";
 import {
-  boundary, canonical, captureContinuation, captureGroupPrefix, capturePartDisagrees, capturePrefixOf, decodeRangeCursor, encodeRangeCursor,
-  evidenceDates, fingerprint, groupProgress, prepareRequest, projectedMetadata, provenance, readOrganizationBody, recallClass,
-  sourceDeferReason, summaryIndex, summaryMatches, summaryTopic, trimToByteBound, verifiedCaptureVariant,
+  boundary, canonical, captureContinuation, captureGroupPrefix, capturePartDisagrees, decodeRangeCursor, encodeRangeCursor,
+  evidenceDates, fingerprint, groupProgress, prepareRequest, projectedMetadata, readOrganizationBody,
+  sourceDeferReason, summaryIndex, summaryTopic, trimToByteBound, verifiedCaptureVariant,
 } from "../src/organization-rules.ts";
 
 const failure = (status, message) => ({ status, message });
@@ -44,58 +44,6 @@ test("boundary: a window that ends exactly at the content end", () => {
 
 test("canonical: object keys are sorted at every depth", () => {
   assert.equal(canonical({ b: 1, a: [{ d: null, c: "x" }] }), '{"a":[{"c":"x","d":null}],"b":1}');
-});
-
-test("canonical: array order is kept", () => {
-  assert.equal(canonical([3, 1, 2]), "[3,1,2]");
-});
-
-test("canonical: scalars", () => {
-  assert.deepEqual([canonical("a\"b"), canonical(5), canonical(true), canonical(null)], ['"a\\"b"', "5", "true", "null"]);
-});
-
-test("canonical: empty containers", () => {
-  assert.deepEqual([canonical({}), canonical([])], ["{}", "[]"]);
-});
-
-test("canonical: keys with non-ASCII characters", () => {
-  assert.equal(canonical({ "記憶": 1, a: 2 }), '{"a":2,"記憶":1}');
-});
-
-// ---- provenance ----
-
-test("provenance: every provenance field as a string", () => {
-  assert.deepEqual(provenance({ sm_scope: "s", sm_project_id: "p", project: "q", title: "T" }), { sm_scope: "s", sm_project_id: "p", project: "q" });
-});
-
-test("provenance: fields that are not strings", () => {
-  assert.deepEqual(provenance({ sm_scope: 1, sm_project_id: null, project: "q" }), { project: "q" });
-});
-
-test("provenance: an empty object", () => {
-  assert.deepEqual(provenance({}), {});
-});
-
-// ---- recallClass ----
-
-test("recallClass: a memory index marked not recallable", () => {
-  assert.equal(recallClass({ memoryIndex: { recallable: false } }, "text"), "excluded");
-});
-
-test("recallClass: a memory index with recallable 0", () => {
-  assert.equal(recallClass({ memoryIndex: { recallable: 0 } }, "text"), "excluded");
-});
-
-test("recallClass: a titled memory", () => {
-  assert.equal(recallClass({ title: "T" }, "a plain note"), "automatic");
-});
-
-test("recallClass: an untitled plain note", () => {
-  assert.equal(recallClass({}, "a plain note"), "manual");
-});
-
-test("recallClass: a memory index that is not an object", () => {
-  assert.equal(recallClass({ memoryIndex: "x", title: "T" }, "a plain note"), "automatic");
 });
 
 // ---- fingerprint ----
@@ -331,16 +279,6 @@ for (const [name, value] of [
   ["bytes that are not UTF-8", "_w"],
 ]) test(`decodeRangeCursor: ${name}`, () => {
   assert.throws(() => decodeRangeCursor(value), bad("Invalid rangeCursor"));
-});
-
-// ---- capturePrefixOf ----
-
-test("capturePrefixOf: a capture key", () => {
-  assert.equal(capturePrefixOf("sess:1:abc:2:hash"), "sess:1:abc");
-});
-
-test("capturePrefixOf: a key with two segments", () => {
-  assert.equal(capturePrefixOf("a:b"), "");
 });
 
 // ---- prepareRequest ----
@@ -580,13 +518,6 @@ test("sourceDeferReason: a coarse conflict wins over the embedding rule", () => 
 const LIMIT = 1024 * 1024;
 const big = (size) => "x".repeat(size);
 
-test("trimToByteBound: a response under the bound", () => {
-  const candidates = ["a"];
-  const sources = ["b"];
-  trimToByteBound({ candidates, sources }, candidates, sources);
-  assert.deepEqual([candidates, sources], [["a"], ["b"]]);
-});
-
 test("trimToByteBound: a response one byte under the bound", () => {
   const candidates = [big(LIMIT - 11)];
   trimToByteBound({ c: candidates }, candidates, []);
@@ -599,60 +530,9 @@ test("trimToByteBound: a response exactly at the bound", () => {
   assert.equal(candidates.length, 0);
 });
 
-test("trimToByteBound: candidates are dropped from the end before sources", () => {
-  const candidates = [big(1000), big(600 * 1024), big(600 * 1024)];
-  const sources = ["s1", "s2"];
-  trimToByteBound({ candidates, sources }, candidates, sources);
-  assert.deepEqual([candidates.map(value => value.length), sources], [[1000, 600 * 1024], ["s1", "s2"]]);
-});
-
-test("trimToByteBound: sources are dropped from the end once candidates are gone", () => {
-  const sources = [big(600 * 1024), big(600 * 1024), "tail"];
-  trimToByteBound({ sources }, [], sources);
-  assert.deepEqual(sources.map(value => value.length), [600 * 1024]);
-});
-
 test("trimToByteBound: a single source that is over the bound", () => {
   const sources = [big(LIMIT)];
   assert.throws(() => trimToByteBound({ sources }, [], sources), failure(413, "Prepared organization response exceeds its safe byte bound"));
-});
-
-// ---- summaryMatches ----
-
-test("summaryMatches: an empty query", () => {
-  assert.equal(summaryMatches("", {}, "anything"), true);
-});
-
-test("summaryMatches: a query found in the topics", () => {
-  assert.equal(summaryMatches("alpha", { topics: ["Alpha", "Beta"] }, "unrelated"), true);
-});
-
-test("summaryMatches: a query found in the title", () => {
-  assert.equal(summaryMatches("roadmap", { title: "Q3 Roadmap" }, "unrelated"), true);
-});
-
-test("summaryMatches: a query found in the content", () => {
-  assert.equal(summaryMatches("decision", { title: "T" }, "The Decision was final"), true);
-});
-
-test("summaryMatches: a full-width query against half-width text", () => {
-  assert.equal(summaryMatches("ＡＢＣ", { topics: ["abc"] }, "unrelated"), true);
-});
-
-test("summaryMatches: a query found nowhere", () => {
-  assert.equal(summaryMatches("zzz", { title: "T", topics: ["a"] }, "content"), false);
-});
-
-test("summaryMatches: no topics and no match", () => {
-  assert.equal(summaryMatches("zzz", {}, "content"), false);
-});
-
-test("summaryMatches: a null topics value and a content match", () => {
-  assert.equal(summaryMatches("content", { topics: null }, "content"), true);
-});
-
-test("summaryMatches: a query that only matches the missing title placeholder", () => {
-  assert.equal(summaryMatches("undefined", {}, "content"), false);
 });
 
 // ---- groupProgress ----

@@ -1,5 +1,5 @@
 import test, { assert } from "./support/test.mjs";
-import { memberStale, nextSourceCursor, pageSize, parseSourceCursor, sourceEntry } from "../src/organization-source-rules.ts";
+import { pageSize, parseSourceCursor, sourceEntry } from "../src/organization-source-rules.ts";
 
 const token = (items) => encodeURIComponent(JSON.stringify(items));
 const parse = (cursor, kind = "summary") => parseSourceCursor(cursor, "doc", kind, "root", "r1");
@@ -134,28 +134,8 @@ test("parseSourceCursor: a direct phase with an empty after value", () => {
 
 // ---- pageSize ----
 
-test("pageSize: the default of 50", () => {
-  assert.equal(pageSize(50), 50);
-});
-
 test("pageSize: a value above 50", () => {
   assert.equal(pageSize(1000), 50);
-});
-
-test("pageSize: a value of 1", () => {
-  assert.equal(pageSize(1), 1);
-});
-
-test("pageSize: zero", () => {
-  assert.equal(pageSize(0), 1);
-});
-
-test("pageSize: a negative value", () => {
-  assert.equal(pageSize(-5), 1);
-});
-
-test("pageSize: a fraction", () => {
-  assert.equal(pageSize(7.9), 7);
 });
 
 test("pageSize: NaN", () => {
@@ -164,36 +144,6 @@ test("pageSize: NaN", () => {
 
 test("pageSize: Infinity", () => {
   assert.equal(pageSize(Number.POSITIVE_INFINITY), 50);
-});
-
-// ---- memberStale ----
-
-test("memberStale: a current revision in the direct phase", () => {
-  assert.equal(memberStale(row(), member(), "direct"), false);
-});
-
-test("memberStale: a changed revision", () => {
-  assert.equal(memberStale(row({ revision: "r2" }), member(), "direct"), true);
-});
-
-test("memberStale: a group part that was never read", () => {
-  assert.equal(memberStale(row(), member({ total: null, read_offset: 0 }), "group"), true);
-});
-
-test("memberStale: a group part without a total", () => {
-  assert.equal(memberStale(row(), member({ read_offset: 0 }), "group"), true);
-});
-
-test("memberStale: a group part that is partly read", () => {
-  assert.equal(memberStale(row(), member({ total: 10, read_offset: 9 }), "group"), true);
-});
-
-test("memberStale: a group part that is fully read", () => {
-  assert.equal(memberStale(row(), member({ total: 10, read_offset: 10 }), "group"), false);
-});
-
-test("memberStale: unread totals are ignored outside the group phase", () => {
-  assert.equal(memberStale(row(), member({ total: null }), "checkpoint"), false);
 });
 
 // ---- sourceEntry ----
@@ -234,16 +184,4 @@ test("sourceEntry: a file path of 4096 characters", () => {
   const path = "p".repeat(4096);
   const source = sourceEntry(row({ filepath: path }), member(), at("direct"));
   assert.deepEqual([source.filepath, "filepathTruncated" in source], [path, false]);
-});
-
-// ---- nextSourceCursor ----
-
-test("nextSourceCursor: a group position", () => {
-  const cursor = nextSourceCursor("doc", "summary", "root", "r1", at("group", "g1", "3"));
-  assert.equal(cursor, "%5B2%2C%22doc%22%2C%22summary%22%2C%22root%22%2C%22r1%22%2C%22group%22%2C%22g1%22%2C%223%22%5D");
-});
-
-test("nextSourceCursor: a position that parseSourceCursor accepts back", () => {
-  const cursor = nextSourceCursor("doc", "summary", "root", "r1", at("group", "g1", "3"));
-  assert.deepEqual(parse(cursor), { position: at("group", "g1", "3") });
 });

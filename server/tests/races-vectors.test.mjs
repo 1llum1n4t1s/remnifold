@@ -65,21 +65,11 @@ async function forgetThenRecreate() {
   });
 }
 
-test("forget then recreate while the vector delete is pending: the document returns under the same ID", async () => {
-  const { forgetStatus, restoredStatus, sameId } = await forgetThenRecreate();
+test("forget then recreate while the vector delete is pending: the same ID returns with a new revision and the delete keeps it", async () => {
+  const { forgetStatus, restoredStatus, sameId, revisionChanged, beforeRelease, upserts, vectorRevisionMatches, vectorValues, row } = await forgetThenRecreate();
 
   assert.deepEqual({ forgetStatus, restoredStatus, sameId }, { forgetStatus: 200, restoredStatus: 201, sameId: true });
-});
-
-test("forget then recreate while the vector delete is pending: the new revision is upserted before the delete completes", async () => {
-  const { revisionChanged, beforeRelease } = await forgetThenRecreate();
-
   assert.deepEqual({ revisionChanged, ...beforeRelease }, { revisionChanged: true, vectorRevisionMatches: true });
-});
-
-test("forget then recreate while the vector delete is pending: the delete finishing keeps the restored vector", async () => {
-  const { upserts, vectorRevisionMatches, vectorValues, row } = await forgetThenRecreate();
-
   assert.deepEqual(
     { upserts, vectorRevisionMatches, vectorValues, row },
     {
@@ -194,15 +184,10 @@ async function failedRepairThenReconcile() {
   });
 }
 
-test("a failed repair upsert after forget cleanup leaves the document live and immediately eligible", async () => {
-  const { afterRace } = await failedRepairThenReconcile();
+test("a failed repair upsert after forget cleanup leaves the document live and reconciliation re-upserts it", async () => {
+  const { afterRace, upserts, vectorStatus } = await failedRepairThenReconcile();
 
   assert.deepEqual(afterRace, { is_forgotten: 0, vector_status: "failed", vector_mutation_id: null, vector_attempted_at: null });
-});
-
-test("reconciliation re-upserts a document whose forget-cleanup repair failed", async () => {
-  const { upserts, vectorStatus } = await failedRepairThenReconcile();
-
   assert.deepEqual({ upserts, vectorStatus }, { upserts: 3, vectorStatus: "queued" });
 });
 
@@ -247,15 +232,10 @@ async function upsertAcceptedAfterForget() {
   });
 }
 
-test("an enrichment upsert accepted after forget cleanup leaves a pending vector for the forgotten document", async () => {
-  const { afterUpsert } = await upsertAcceptedAfterForget();
+test("an enrichment upsert accepted after forget cleanup stays pending until reconciliation removes it", async () => {
+  const { afterUpsert, deleteCalls, storedVector } = await upsertAcceptedAfterForget();
 
   assert.deepEqual(afterUpsert, { vectorId: true, vectorStatus: "pending" });
-});
-
-test("reconciliation removes an enrichment upsert accepted after forget cleanup", async () => {
-  const { deleteCalls, storedVector } = await upsertAcceptedAfterForget();
-
   assert.deepEqual({ deleteCalls, storedVector }, { deleteCalls: 3, storedVector: undefined });
 });
 
@@ -286,15 +266,10 @@ async function disabledForgetWithFailingDelete() {
   });
 }
 
-test("AI-disabled forget: a failed vector deletion leaves the vector after the first attempt", async () => {
-  const { afterForget } = await disabledForgetWithFailingDelete();
+test("AI-disabled forget: a failed vector deletion is retried by reconciliation", async () => {
+  const { afterForget, deleteCalls, storedVector } = await disabledForgetWithFailingDelete();
 
   assert.deepEqual(afterForget, { deleteCalls: 1, vectorId: true });
-});
-
-test("AI-disabled forget: reconciliation retries the failed vector deletion", async () => {
-  const { deleteCalls, storedVector } = await disabledForgetWithFailingDelete();
-
   assert.deepEqual({ deleteCalls, storedVector }, { deleteCalls: 2, storedVector: undefined });
 });
 
@@ -325,15 +300,10 @@ async function asynchronousDelete() {
   });
 }
 
-test("forgotten reconciliation: the forget itself submits one vector delete", async () => {
-  const { afterForget } = await asynchronousDelete();
+test("forgotten reconciliation rechecks an accepted asynchronous delete until the vector disappears", async () => {
+  const { afterForget, deleteCalls, storedVector } = await asynchronousDelete();
 
   assert.equal(afterForget, 1);
-});
-
-test("forgotten reconciliation rechecks an accepted asynchronous delete until the vector disappears", async () => {
-  const { deleteCalls, storedVector } = await asynchronousDelete();
-
   assert.deepEqual({ deleteCalls, storedVector }, { deleteCalls: 3, storedVector: undefined });
 });
 
@@ -389,15 +359,10 @@ async function restoredBetweenLookupAndDelete() {
   });
 }
 
-test("forgotten reconciliation: a document saved again during the lookup keeps its ID and gets its vector at once", async () => {
-  const { sameId, beforeRelease } = await restoredBetweenLookupAndDelete();
+test("forgotten reconciliation repairs a canonical vector restored after lookup but before bulk delete", async () => {
+  const { sameId, beforeRelease, revisionChanged, upserts, vectorRevisionMatches, vectorValues } = await restoredBetweenLookupAndDelete();
 
   assert.deepEqual({ sameId, beforeRelease }, { sameId: true, beforeRelease: true });
-});
-
-test("forgotten reconciliation repairs a canonical vector restored after lookup but before bulk delete", async () => {
-  const { revisionChanged, upserts, vectorRevisionMatches, vectorValues } = await restoredBetweenLookupAndDelete();
-
   assert.deepEqual(
     { revisionChanged, upserts, vectorRevisionMatches, vectorValues },
     { revisionChanged: true, upserts: 2, vectorRevisionMatches: true, vectorValues: embedding(0, 1) },
@@ -466,27 +431,12 @@ async function staleVectorRevision() {
   });
 }
 
-test("semantic search ignores a vector with a stale revision", async () => {
-  const { staleSearch } = await staleVectorRevision();
+test("semantic search ignores a stale vector revision until reconciliation replaces and indexes it", async () => {
+  const { staleSearch, firstReconcile, secondReconcile, currentSearch } = await staleVectorRevision();
 
   assert.deepEqual(staleSearch, { count: 1, similarity: 0, semanticSimilarity: 0, returnMetadata: "all" });
-});
-
-test("reconciliation upserts the current revision over a stale vector and queues it", async () => {
-  const { firstReconcile } = await staleVectorRevision();
-
   assert.deepEqual(firstReconcile, { upserts: 1, upsertedRevisionIsCurrent: true, vectorStatus: "queued" });
-});
-
-test("a second reconciliation indexes the queued vector without upserting again", async () => {
-  const { secondReconcile } = await staleVectorRevision();
-
   assert.deepEqual(secondReconcile, { upserts: 1, vectorStatus: "indexed" });
-});
-
-test("semantic search scores the reconciled vector", async () => {
-  const { currentSearch } = await staleVectorRevision();
-
   assert.deepEqual(currentSearch, { similarity: 0.99, semanticSimilarity: 0.99 });
 });
 
@@ -788,26 +738,11 @@ async function lateOldUpsert() {
   });
 }
 
-test("late old vector upsert: the patch stores the current revision first", async () => {
-  const { afterPatch } = await lateOldUpsert();
+test("late old vector upsert: the current revision is requeued and the next reconciliation indexes it", async () => {
+  const { afterPatch, afterReconcile, afterLateUpsert, final } = await lateOldUpsert();
 
   assert.deepEqual(afterPatch, { patchStatus: 200, revisionChanged: true, vectorRevisionMatches: true });
-});
-
-test("late old vector upsert: reconciling before it completes indexes the current revision", async () => {
-  const { afterReconcile } = await lateOldUpsert();
-
   assert.equal(afterReconcile, "indexed");
-});
-
-test("late old vector upsert: after it completes the current revision is requeued", async () => {
-  const { afterLateUpsert } = await lateOldUpsert();
-
   assert.deepEqual(afterLateUpsert, { vectorRevisionMatches: true, vectorStatus: "queued" });
-});
-
-test("late old vector upsert: the next reconciliation repairs it and indexes the current revision", async () => {
-  const { final } = await lateOldUpsert();
-
   assert.deepEqual(final, { vectorRevisionMatches: true, vectorStatus: "indexed" });
 });

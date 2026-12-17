@@ -108,18 +108,13 @@ async function consolidationHistory(upTo) {
   });
 }
 
-test("consolidation publishes revision 1 over every source record", async () => {
-  const { first, sourceIds } = await consolidationHistory(1);
+test("consolidation publishes revision 1 over every source record as a live marked summary without facts", async () => {
+  const { first, sourceIds, firstSummary, firstFacts } = await consolidationHistory(1);
 
   assert.deepEqual(
     { status: first.status, state: first.body.status, revision: first.body.revision, sourceCount: first.body.sourceCount, sourceMemoryIds: [...first.body.sourceMemoryIds].sort() },
     { status: 200, state: "consolidated", revision: 1, sourceCount: 20, sourceMemoryIds: [...sourceIds].sort() },
   );
-});
-
-test("the published checkpoint summary is live, marked as a consolidation and has no facts", async () => {
-  const { firstSummary, firstFacts } = await consolidationHistory(1);
-
   assert.deepEqual(
     { isForgotten: firstSummary.is_forgotten, factStatus: firstSummary.fact_status, marked: JSON.parse(firstSummary.metadata_json).sm_consolidation, facts: firstFacts },
     { isForgotten: 0, factStatus: "disabled", marked: true, facts: 0 },
@@ -132,15 +127,10 @@ test("a failed consolidation answers 500 and keeps the previous checkpoint activ
   assert.deepEqual(failed, { status: 500, consolidationStatus: "active", summaryForgotten: 0 });
 });
 
-test("a consolidation started while another holds the lease answers busy", async () => {
-  const { competing } = await consolidationHistory(3);
+test("a competing consolidation answers busy while the leased one publishes revision 2 and retires the prior checkpoint", async () => {
+  const { competing, second, firstSummaryAfterSecond } = await consolidationHistory(3);
 
   assert.equal(competing.status, "busy");
-});
-
-test("the leased consolidation publishes revision 2 over 21 sources and retires the prior checkpoint", async () => {
-  const { second, firstSummaryAfterSecond } = await consolidationHistory(3);
-
   assert.deepEqual(
     { revision: second.revision, sourceCount: second.sourceCount, priorSummaryForgotten: firstSummaryAfterSecond },
     { revision: 2, sourceCount: 21, priorSummaryForgotten: 1 },
