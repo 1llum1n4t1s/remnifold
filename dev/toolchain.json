@@ -15,15 +15,15 @@
         "entry": "package/lib/tsc"
       },
       "workerd": {
-        "version": "1.20261210.1",
-        "url": "https://registry.npmjs.org/@cloudflare/workerd-darwin-arm64/-/workerd-darwin-arm64-1.20261210.1.tgz",
-        "integrity": "sha512-ZeZI9Mqfl5bevpUY98MGpaYMM+P0dlJLQlAkgBwaYSBxIQ0bIIIodv3wJYzqDuTVDrx9vvfaH36YfhTVjKpfjg==",
+        "version": "1.20261216.1",
+        "url": "https://registry.npmjs.org/@cloudflare/workerd-darwin-arm64/-/workerd-darwin-arm64-1.20261216.1.tgz",
+        "integrity": "sha512-D1o0w5IcIeF+5p1c/M6RO9BbS0F9cbei3/QRs/u4q05zOR/dpEQLoJRbqighqMP8uJjW/TV+e9zSeDvb8gv/Ig==",
         "entry": "package/bin/workerd"
       },
       "cloudflare_types": {
-        "version": "5.20261210.1",
-        "url": "https://registry.npmjs.org/@cloudflare/workers-types/-/workers-types-5.20261210.1.tgz",
-        "integrity": "sha512-Vd0mQBI15mjxeXNt8Md6pALkdVQmVoMzN96TEFQscaku8O//kbYFBQI9KDLMPFNZs2sEFutGhwWgYiS0sfgsGg==",
+        "version": "5.20261216.1",
+        "url": "https://registry.npmjs.org/@cloudflare/workers-types/-/workers-types-5.20261216.1.tgz",
+        "integrity": "sha512-/mL94z0tfDmCqzcRegW8hJ/O8R8qMXXcTISmmmbWWVg7+t3m9O7s4h9o+NeIES5ZQH1i7C/rx6jg4Z4W5AgATw==",
         "entry": "package/index.d.ts"
       }
     },
@@ -41,15 +41,15 @@
         "entry": "package/lib/tsc"
       },
       "workerd": {
-        "version": "1.20261210.1",
-        "url": "https://registry.npmjs.org/@cloudflare/workerd-linux-arm64/-/workerd-linux-arm64-1.20261210.1.tgz",
-        "integrity": "sha512-9tbo15YeNmmnYorwOFFM+4UwFyLlVsusn1Qinhmk4Xvz601TZRZj8lsD/zAE9apM3EHaIsbx6XjRVtS4rjhsvw==",
+        "version": "1.20261216.1",
+        "url": "https://registry.npmjs.org/@cloudflare/workerd-linux-arm64/-/workerd-linux-arm64-1.20261216.1.tgz",
+        "integrity": "sha512-WC00qx7cPPHfOqog1e0hKKCxUegZ6b8DAd053OO9K9o+kF+F+cqt/cR4SFRD4PLxY3lDWSgtfGDD5edlkC6lCA==",
         "entry": "package/bin/workerd"
       },
       "cloudflare_types": {
-        "version": "5.20261210.1",
-        "url": "https://registry.npmjs.org/@cloudflare/workers-types/-/workers-types-5.20261210.1.tgz",
-        "integrity": "sha512-Vd0mQBI15mjxeXNt8Md6pALkdVQmVoMzN96TEFQscaku8O//kbYFBQI9KDLMPFNZs2sEFutGhwWgYiS0sfgsGg==",
+        "version": "5.20261216.1",
+        "url": "https://registry.npmjs.org/@cloudflare/workers-types/-/workers-types-5.20261216.1.tgz",
+        "integrity": "sha512-/mL94z0tfDmCqzcRegW8hJ/O8R8qMXXcTISmmmbWWVg7+t3m9O7s4h9o+NeIES5ZQH1i7C/rx6jg4Z4W5AgATw==",
         "entry": "package/index.d.ts"
       }
     },
@@ -67,15 +67,15 @@
         "entry": "package/lib/tsc.exe"
       },
       "workerd": {
-        "version": "1.20261210.1",
-        "url": "https://registry.npmjs.org/@cloudflare/workerd-windows-64/-/workerd-windows-64-1.20261210.1.tgz",
-        "integrity": "sha512-ALECM7UFvYkW3Cpw8hyXHGFcMEyI+RwIbUVeRbcoKRQQzfMtSY+Osp/3GaActFKviUV5I6GjgyI9F5+tzF66JQ==",
+        "version": "1.20261216.1",
+        "url": "https://registry.npmjs.org/@cloudflare/workerd-windows-64/-/workerd-windows-64-1.20261216.1.tgz",
+        "integrity": "sha512-vMyI14LGhWcsybnwvDnljGclj0InGN9THPcDeFndl+f+RS2v7CivM9ytk+gZdEfYb0t2XW8FcdVq0oLSadpJzg==",
         "entry": "package/bin/workerd.exe"
       },
       "cloudflare_types": {
-        "version": "5.20261210.1",
-        "url": "https://registry.npmjs.org/@cloudflare/workers-types/-/workers-types-5.20261210.1.tgz",
-        "integrity": "sha512-Vd0mQBI15mjxeXNt8Md6pALkdVQmVoMzN96TEFQscaku8O//kbYFBQI9KDLMPFNZs2sEFutGhwWgYiS0sfgsGg==",
+        "version": "5.20261216.1",
+        "url": "https://registry.npmjs.org/@cloudflare/workers-types/-/workers-types-5.20261216.1.tgz",
+        "integrity": "sha512-/mL94z0tfDmCqzcRegW8hJ/O8R8qMXXcTISmmmbWWVg7+t3m9O7s4h9o+NeIES5ZQH1i7C/rx6jg4Z4W5AgATw==",
         "entry": "package/index.d.ts"
       }
     },
@@ -93,15 +93,15 @@
         "entry": "package/lib/tsc"
       },
       "workerd": {
-        "version": "1.20261210.1",
-        "url": "https://registry.npmjs.org/@cloudflare/workerd-linux-64/-/workerd-linux-64-1.20261210.1.tgz",
-        "integrity": "sha512-LP2W9+naqSaYLCY3nU+DL8cPfskJjiriCQ3s7p7MBGvCqv6jrS5zavvy7t7nhtrJ98s3LjU6pEWxzEmAHdITpw==",
+        "version": "1.20261216.1",
+        "url": "https://registry.npmjs.org/@cloudflare/workerd-linux-64/-/workerd-linux-64-1.20261216.1.tgz",
+        "integrity": "sha512-mcPzUwI/QA3mBcf/9SQ8i1dVFbbtsahvwzn2cgBsV1vjkA9GW6qTGwNx351B566WItJFQQ9fnOfNTIbaw2qqfw==",
         "entry": "package/bin/workerd"
       },
       "cloudflare_types": {
-        "version": "5.20261210.1",
-        "url": "https://registry.npmjs.org/@cloudflare/workers-types/-/workers-types-5.20261210.1.tgz",
-        "integrity": "sha512-Vd0mQBI15mjxeXNt8Md6pALkdVQmVoMzN96TEFQscaku8O//kbYFBQI9KDLMPFNZs2sEFutGhwWgYiS0sfgsGg==",
+        "version": "5.20261216.1",
+        "url": "https://registry.npmjs.org/@cloudflare/workers-types/-/workers-types-5.20261216.1.tgz",
+        "integrity": "sha512-/mL94z0tfDmCqzcRegW8hJ/O8R8qMXXcTISmmmbWWVg7+t3m9O7s4h9o+NeIES5ZQH1i7C/rx6jg4Z4W5AgATw==",
         "entry": "package/index.d.ts"
       }
     }
