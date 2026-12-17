@@ -41,7 +41,7 @@ Rust の単一実行ファイルが全コマンドを担い、Node.js を要し�
 
 ## Enrichment and topics
 
-埋め込み・事実・トピックの補強と、revision の防護。詳細は [docs/design/enrichment-and-topics.md](docs/design/enrichment-and-topics.md)。
+埋め込みとトピックの補強と、revision の防護。AI の事実抽出は、同梱クライアントの記憶機能が事実を使わないため止め、事実の表と API だけを残す。詳細は [docs/design/enrichment-and-topics.md](docs/design/enrichment-and-topics.md)。
 
 ## Vector reconciliation
 
