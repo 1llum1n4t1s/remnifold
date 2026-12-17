@@ -276,11 +276,7 @@ mod tests {
     {
         let base = std::env::var_os("REMNIFOLD_VALIDATION_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                std::env::temp_dir()
-                    .canonicalize()
-                    .expect("test temporary root required")
-            });
+            .unwrap_or_else(|| crate::default_work().expect("test temporary root required"));
         let root = base.join(format!("remnifold-source-{}", uuid::Uuid::new_v4()));
         crate::package::safe_path(&root)?;
         fs::create_dir_all(&root)?;
