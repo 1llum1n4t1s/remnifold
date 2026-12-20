@@ -14,6 +14,8 @@
 # - 公開中の releases.<channel>.json の最大版より低い版は配信前に拒否する（-AllowOlderVersion でだけ許す）。
 # - 固定名（<packId>-<channel>-Setup.exe、releases.<channel>.json、assets.<channel>.json、RELEASES*）は最新を指すため
 #   置き換える。クライアントから未配信の nupkg が見える時間を作らないよう、manifest は最後に置く。
+# - 配信の成功後に prune-r2.ps1 で旧版を清掃する（現行版と直前の 1 版、manifest が参照するファイル、固定名を残す。
+#   取得・形式の検査に失敗したら何も消さない。清掃の失敗は警告にとどめる）。
 # - 認証: CI（Environment r2-release）は R2_RELEASE_ACCESS_KEY_ID / R2_RELEASE_SECRET_ACCESS_KEY と
 #   CLOUDFLARE_ACCOUNT_ID（既存の publisher と同じ権限境界）。手元は CLOUDFLARE_API_TOKEN、
 #   無ければ D:\Dev\Secret\secrets.json の cloudflare.api_token。値はログへ出さない。
@@ -138,3 +140,13 @@ foreach ($file in $ordered) {
 # 固定名のオブジェクトは Cache-Control: no-cache, must-revalidate で置いているため、キャッシュの破棄は行わない
 # （必要なら、Cloudflare のダッシュボードで該当 URL を手動で破棄する）。
 Write-Host "Published to $BaseUrl/"
+
+# 配信（manifest の配置まで）が成功した後にだけ、旧版を清掃する（現行版と直前の 1 版を残す。R2 の無料枠に収めるため）。
+# 巻き戻しの配信（-AllowOlderVersion）では行わない。清掃の失敗は配信の成否に影響させない（警告にとどめ、次の配信で再試行される）。
+if ($AllowOlderVersion) { Write-Host 'Skipping the old-version cleanup (-AllowOlderVersion).'; return }
+try {
+    & (Join-Path $PSScriptRoot 'prune-r2.ps1') -AccountId $AccountId -Bucket $Bucket -Prefix $Prefix `
+        -AccessKeyId "$accessKey" -SecretAccessKey "$secretKey" -ApiToken "$apiToken"
+} catch {
+    Write-Warning "The old-version cleanup was skipped: $($_.Exception.Message)"
+}
