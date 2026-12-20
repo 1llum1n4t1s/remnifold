@@ -145,8 +145,10 @@ Write-Host "Published to $BaseUrl/"
 # 巻き戻しの配信（-AllowOlderVersion）では行わない。清掃の失敗は配信の成否に影響させない（警告にとどめ、次の配信で再試行される）。
 if ($AllowOlderVersion) { Write-Host 'Skipping the old-version cleanup (-AllowOlderVersion).'; return }
 try {
+    # 今回の版が新しい 2 世代に入らなければ、清掃は何も消さずに失敗する。
+    $published = Get-FeedMaxVersion (Get-Content -LiteralPath (Join-Path $packagesRoot.FullName "releases.$Channel.json") -Raw | ConvertFrom-Json)
     & (Join-Path $PSScriptRoot 'prune-r2.ps1') -AccountId $AccountId -Bucket $Bucket -Prefix $Prefix `
-        -AccessKeyId "$accessKey" -SecretAccessKey "$secretKey" -ApiToken "$apiToken"
+        -AccessKeyId "$accessKey" -SecretAccessKey "$secretKey" -ApiToken "$apiToken" -CurrentVersion "$published"
 } catch {
     Write-Warning "The old-version cleanup was skipped: $($_.Exception.Message)"
 }
