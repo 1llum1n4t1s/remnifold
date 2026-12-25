@@ -124,7 +124,7 @@ async function authorizePost(request: Request, env: Env): Promise<Response> {
   const result = new URL(data.redirect);
   if (data.state !== null) result.searchParams.set("state", data.state);
   if (p.get("decision") === "deny") result.searchParams.set("error", "access_denied");
-  else if (p.get("decision") === "allow" && equal(await hash(p.get("key") ?? ""), await hash(env.MEMORY_API_KEY))) {
+  else if (p.get("decision") === "allow" && equal(await hash((p.get("key") ?? "").trim()), await hash(env.MEMORY_API_KEY.trim()))) {
     const code = random();
     const time = now();
     const results = await env.DB.batch([

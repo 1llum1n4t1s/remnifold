@@ -299,6 +299,7 @@ test("registration and consent reject untrusted redirects, invalid origins, and 
   const denied = await authorization(f, client, { decision: "deny" });
   assert.equal((await completionTarget(denied.consent)).searchParams.get("error"), "access_denied");
   assert.equal(f.db.prepare("SELECT count(*) AS n FROM mcp_oauth_codes").get().n, 0);
+  assert.equal((await authorization(f, client, { key: " owner-secret　" })).consent.status, 200);
   f.db.close();
 });
 
