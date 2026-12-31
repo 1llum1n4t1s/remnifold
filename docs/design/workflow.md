@@ -11,7 +11,7 @@ Remnifold はセッションごとの `mcp` とプロンプトごとの `hook` �
 
 ## Setup の公開
 
-フィード `https://remnifold-updates.kagayoi.com/velopack/` は strict の索引とは別で、`releases.<channel>.json`（`win`、`osx`、`linux-x64`、`linux-arm64`）、`*-full.nupkg`、Setup、署名済みブートストラップを持つ。版付きの物は create-only、固定名の Setup とマニフェストは置き換え、マニフェストが最後。ソースは `update_source` だけが構築し、`update-feed-test` は本番ビルドにない。
+フィード `https://remnifold-updates.kagayoi.com/velopack/` は strict の索引とは別で、`releases.<channel>.json`（`win`、`osx`、`linux-x64`、`linux-arm64`）、`*-full.nupkg`、Setup、署名済みブートストラップを持つ。版付きの物は create-only、固定名の Setup とマニフェストは置き換え、マニフェストが最後。R2 の無料枠に収めるため、配信の成功後に旧版を清掃し、版付きの物は新しい 2 世代と、マニフェストが参照する物などを残すだけにする（古い版は取り戻せない代わりに容量が増え続けない。保持の条件は[リリース手順](../agents/release-process.md)）。ソースは `update_source` だけが構築し、`update-feed-test` は本番ビルドにない。
 
 `release-velopack.yml` は `main` のコミット上の軽量タグ `v<x.y.z>` の push で始まる。GitHub Release は作らず、タグを ref に指定した手動実行で再開できる。Environment もシークレットもない `gate` が、タグの形、プラグイン版との一致、実行コミット、既定ブランチの祖先であること（compare API）を確かめ、同じコミットの既定ブランチの push による `ci.yml` の成功を待ち、タグを再確認する。タグの push による 4 ターゲットの CI は待たない事後検査である。
 
