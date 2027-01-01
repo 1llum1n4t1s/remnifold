@@ -411,18 +411,20 @@ fn install(
     )?;
     verify(&stage, target, package, key)?;
     match rename_stage(&stage, &dir) {
-        Ok(()) => (),
-        Err(e) if dir.exists() => {
-            let _ = e;
+        // 直前に自分の作業フォルダーで全体を照合したものを、そのまま移しただけなので、照合を繰り返さない。
+        Ok(()) => {
+            safe_root(&dir)?;
+            Ok(dir.join(&package.entry))
         }
+        Err(_) if dir.exists() => verify(&dir, target, package, key),
         Err(e) => {
             let _ = fs::remove_dir_all(&stage);
-            return Err(e.into());
+            Err(e.into())
         }
     }
-    verify(&dir, target, package, key)
 }
-pub fn prepare(root: &Path) -> Result<Toolchain> {
+/// `keys` のツールだけを並列に取得・照合し、`keys` と同じ順で返す。
+fn prepare_tools<const N: usize>(root: &Path, keys: [&str; N]) -> Result<[PathBuf; N]> {
     safe_root(root)?;
     fs::create_dir_all(root)?;
     let manifest: Manifest = serde_json::from_str(include_str!("../toolchain.json"))?;
@@ -438,19 +440,35 @@ pub fn prepare(root: &Path) -> Result<Toolchain> {
         .timeout(Duration::from_secs(180))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    let mut paths = BTreeMap::new();
-    for (key, package) in packages {
-        eprintln!("Verifying {key} {} ({target})", package.version);
-        paths.insert(key.as_str(), install(&client, root, target, key, package)?);
-    }
+    let paths = std::thread::scope(|scope| {
+        let installs = keys.map(|key| {
+            let client = &client;
+            scope.spawn(move || {
+                let package = packages.get(key).with_context(|| key.to_owned())?;
+                eprintln!("Verifying {key} {} ({target})", package.version);
+                install(client, root, target, key, package)
+            })
+        });
+        installs
+            .into_iter()
+            .map(|install| install.join().expect("tool preparation panicked"))
+            .collect::<Result<Vec<_>>>()
+    })?;
+    Ok(paths.try_into().expect("one path per requested tool"))
+}
+pub fn prepare(root: &Path) -> Result<Toolchain> {
+    let [esbuild, tsc, workerd, cloudflare_types] =
+        prepare_tools(root, ["esbuild", "tsc", "workerd", "cloudflare_types"])?;
     Ok(Toolchain {
-        esbuild: paths.remove("esbuild").context("esbuild")?,
-        tsc: paths.remove("tsc").context("tsc")?,
-        workerd: paths.remove("workerd").context("workerd")?,
-        cloudflare_types: paths
-            .remove("cloudflare_types")
-            .context("Cloudflare types")?,
+        esbuild,
+        tsc,
+        workerd,
+        cloudflare_types,
     })
+}
+pub fn prepare_esbuild(root: &Path) -> Result<PathBuf> {
+    let [esbuild] = prepare_tools(root, ["esbuild"])?;
+    Ok(esbuild)
 }
 pub fn check_types(tools: &Toolchain, repo: &Path, work: &Path) -> Result<()> {
     safe_root(work)?;

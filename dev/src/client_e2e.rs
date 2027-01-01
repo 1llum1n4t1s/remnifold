@@ -6,11 +6,16 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{BufRead, BufReader, Read, Write},
     path::Path,
     process::{Child, Command, Stdio},
-    sync::mpsc::{self, Receiver},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{self, Receiver},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -1252,13 +1257,124 @@ pub fn run(repo: &Path, tools: &Toolchain, work: &Path, binary: &Path) -> Result
         )?,
     )?;
     println!("Native client contracts: {} passed", checks.len());
-    let recall = recall_contracts(binary, &home, &project, endpoint, &client, work);
-    let diagnostics = diagnostic_contracts(binary, &project, endpoint, &client, work);
-    recall?;
-    diagnostics?;
-    organization_contracts(binary, &home, &project, endpoint, &client)?;
+    let shards = thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .saturating_sub(1)
+        .clamp(1, MAX_RECALL_SHARDS);
+    let progress = RecallProgress::default();
+    let start_lock = Mutex::new(());
+    thread::scope(|scope| -> Result<()> {
+        let recalls: Vec<_> = (0..shards)
+            .map(|shard| {
+                let (client, project, progress, start_lock) =
+                    (&client, &project, &progress, &start_lock);
+                scope.spawn(move || -> Result<usize> {
+                    let mut fixture = {
+                        let _guard = start_lock.lock().unwrap();
+                        start_fixture(repo, tools, &work.join(format!("r{shard}")))?
+                    };
+                    let shard_work = work.join(format!("recall-{shard}"));
+                    let home = shard_work.join("codex");
+                    fs::create_dir_all(home.join("sessions"))?;
+                    let cases = recall_contracts(
+                        binary,
+                        &home,
+                        project,
+                        &fixture.base_url,
+                        client,
+                        &shard_work,
+                        &work.join(RECALL_REPORT),
+                        progress,
+                    )?;
+                    fixture.cleanup_state()?;
+                    Ok(cases)
+                })
+            })
+            .collect();
+        let others = diagnostic_contracts(binary, &project, endpoint, &client, work)
+            .and_then(|()| organization_contracts(binary, &home, &project, endpoint, &client));
+        let cases = recalls
+            .into_iter()
+            .map(|recall| recall.join().expect("recall contract worker panicked"))
+            .collect::<Result<Vec<_>>>();
+        let recall = cases.and_then(|cases| progress.finish(&cases, &work.join(RECALL_REPORT)));
+        recall?;
+        others
+    })?;
     fixture.cleanup_state()?;
     Ok(())
+}
+const MAX_RECALL_SHARDS: usize = 3;
+const RECALL_REPORT: &str = "recall-efficiency-validation.json";
+
+/// 並列に進む recall の検査で、次に引き受ける番号と結果を共有する。
+#[derive(Default)]
+struct RecallProgress {
+    next: AtomicUsize,
+    outcomes: Mutex<BTreeMap<usize, (String, Option<Value>)>>,
+}
+impl RecallProgress {
+    fn claim(&self) -> usize {
+        self.next.fetch_add(1, Ordering::SeqCst)
+    }
+    fn record(
+        &self,
+        index: usize,
+        name: String,
+        failure: Option<Value>,
+        report: &Path,
+    ) -> Result<()> {
+        let mut outcomes = self.outcomes.lock().unwrap();
+        outcomes.insert(index, (name, failure));
+        Self::write(&outcomes, false, report)
+    }
+    fn write(
+        outcomes: &BTreeMap<usize, (String, Option<Value>)>,
+        complete: bool,
+        report: &Path,
+    ) -> Result<()> {
+        let checks: Vec<_> = outcomes
+            .values()
+            .filter(|(_, failure)| failure.is_none())
+            .map(|(name, _)| name)
+            .collect();
+        let failures: Vec<_> = outcomes
+            .values()
+            .filter_map(|(_, failure)| failure.as_ref())
+            .collect();
+        fs::write(
+            report,
+            serde_json::to_vec_pretty(
+                &json!({"passed":complete && failures.is_empty(),"complete":complete,"runtime":"actual native MCP/hooks + workerd","checks":checks,"failures":failures,"timingComparison":false}),
+            )?,
+        )?;
+        Ok(())
+    }
+    /// `cases` は各並列分が数えた検査の総数。全件が一度ずつ終わったことも確かめる。
+    fn finish(&self, cases: &[usize], report: &Path) -> Result<()> {
+        let outcomes = self.outcomes.lock().unwrap();
+        ensure!(
+            !outcomes.is_empty()
+                && cases.iter().all(|&total| total == outcomes.len())
+                && outcomes.keys().copied().eq(0..outcomes.len()),
+            "recall contracts did not all run: {} finished, totals {cases:?}",
+            outcomes.len()
+        );
+        Self::write(&outcomes, true, report)?;
+        let failed = outcomes
+            .values()
+            .filter(|(_, failure)| failure.is_some())
+            .count();
+        println!(
+            "Native recall contracts: {} passed, {failed} failed",
+            outcomes.len() - failed
+        );
+        ensure!(
+            failed == 0,
+            "{failed} native recall contracts failed; see {RECALL_REPORT}"
+        );
+        Ok(())
+    }
 }
 fn organization_contracts(
     binary: &Path,
@@ -2094,6 +2210,8 @@ impl Recall<'_> {
         Ok(())
     }
 }
+/// 引き受けた番号の検査だけを実行し、検査の総数を返す。
+#[allow(clippy::too_many_arguments)]
 fn recall_contracts(
     binary: &Path,
     home: &Path,
@@ -2101,7 +2219,9 @@ fn recall_contracts(
     endpoint: &str,
     http: &reqwest::blocking::Client,
     work: &Path,
-) -> Result<()> {
+    report: &Path,
+    progress: &RecallProgress,
+) -> Result<usize> {
     let mut mcp = Mcp::start(binary, home, project, endpoint)?;
     mcp.exchange("initialize",json!({"protocolVersion":"2025-06-18","capabilities":{"roots":{}},"clientInfo":{"name":"native-recall-contracts","version":"1"}}))?;
     mcp.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
@@ -2114,9 +2234,9 @@ fn recall_contracts(
         mcp,
         ai: std::cell::Cell::new(true),
     };
-    let mut checks = Vec::<String>::new();
-    let mut failures = Vec::<Value>::new();
-    macro_rules! case {($name:expr,$body:block)=>{{println!("Recall: {}",$name);f.reset()?;let result:Result<()>=(||$body)();match result{Ok(())=>checks.push($name.into()),Err(error)=>{eprintln!("{}: {error:#}",$name);failures.push(json!({"name":$name,"message":format!("{error:#}"),"state":f.counts()?}));}}fs::write(work.join("recall-efficiency-validation.json"),serde_json::to_vec_pretty(&json!({"passed":failures.is_empty(),"checks":checks,"failures":failures}))?)?;}};}
+    let mut index = 0;
+    let claimed = std::cell::Cell::new(progress.claim());
+    macro_rules! case {($name:expr,$body:block)=>{{if index==claimed.get(){println!("Recall: {}",$name);f.reset()?;let result:Result<()>=(||$body)();let failure=match result{Ok(())=>None,Err(error)=>{eprintln!("{}: {error:#}",$name);Some(json!({"name":$name,"message":format!("{error:#}"),"state":f.counts()?}))}};progress.record(index,$name.to_string(),failure,report)?;claimed.set(progress.claim());}index+=1;}};}
     case!(
         "project paths exclude account prefixes and generic repair noise",
         {
@@ -3850,21 +3970,5 @@ fn recall_contracts(
         Ok(())
     });
     f.mcp.close()?;
-    fs::write(
-        work.join("recall-efficiency-validation.json"),
-        serde_json::to_vec_pretty(
-            &json!({"passed":failures.is_empty(),"runtime":"actual native MCP/hooks + workerd","checks":checks,"failures":failures,"timingComparison":false}),
-        )?,
-    )?;
-    println!(
-        "Native recall contracts: {} passed, {} failed",
-        checks.len(),
-        failures.len()
-    );
-    ensure!(
-        failures.is_empty(),
-        "{} native recall contracts failed; see recall-efficiency-validation.json",
-        failures.len()
-    );
-    Ok(())
+    Ok(index)
 }

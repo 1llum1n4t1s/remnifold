@@ -752,6 +752,7 @@ fn native_hook_recall_state_recovery_revision_and_partial_failure() {
             .contains("直近の作業を取得できませんでした")
     );
     assert!(!failure.to_string().contains("private fixture"));
+    fixture.recent_failure.store(false, Ordering::Relaxed);
     assert_eq!(
         hook(&root, &fixture.url, "UserPromptSubmit", b"[]"),
         json!({})

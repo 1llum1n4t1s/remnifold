@@ -696,6 +696,20 @@ mod tests {
     }
 
     #[test]
+    fn velopack_linux_workflow_caches_cargo_without_credentials() {
+        let workflow = include_str!("../../.github/workflows/velopack-linux.yml");
+        assert!(!workflow.contains("secrets.") && !workflow.contains("environment:"));
+        assert!(workflow.contains("permissions:\n  contents: read\n"));
+        let blocks = job_blocks(workflow);
+        let cached = steps(job(&blocks, "linux"))
+            .into_iter()
+            .filter(|step| assert_action_step("linux", step))
+            .count();
+        assert_eq!(cached, 1);
+        assert!(workflow.contains("'CARGO_TARGET_DIR=%s/target\\n' \"$GITHUB_WORKSPACE\""));
+    }
+
+    #[test]
     fn matrix_output_names_are_unique_and_actions_are_tracked_by_dependabot() {
         let workflow = include_str!("../../.github/workflows/ci.yml");
         for name in ["windows_x64", "macos_arm64", "linux_x64", "linux_arm64"] {

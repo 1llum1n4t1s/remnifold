@@ -76,6 +76,9 @@ fn run() -> Result<()> {
             &required_path(&options, "--archive")?,
         );
     }
+    if command == "native-test" {
+        return native_tests(&repo, &tools::prepare_esbuild(&root)?, &work);
+    }
     let configured = tools::prepare(&root)?;
     Job {
         repo: &repo,
@@ -223,7 +226,6 @@ impl Job<'_> {
                 Ok(())
             }
             "type-check" => tools::check_types(configured, repo, work),
-            "native-test" => native_tests(repo, configured, work),
             "server-test" => server_tests::run(repo, configured, work),
             "client-test" => self.client_test(),
             "updater-test" => self.updater_test(),
@@ -291,7 +293,7 @@ impl Job<'_> {
     fn check(&self) -> Result<()> {
         let (repo, configured, work, target) = (self.repo, self.configured, self.work, self.target);
         tools::check_types(configured, repo, work)?;
-        native_tests(repo, configured, work)?;
+        native_tests(repo, &configured.esbuild, work)?;
         server_tests::run(repo, configured, &work.join("server"))?;
         build_native(repo, configured, None, false)?;
         let native = self.binary;
@@ -430,7 +432,7 @@ fn default_work() -> Result<PathBuf> {
     }
     .join("remnifold-validation"))
 }
-fn native_tests(repo: &Path, tools: &tools::Toolchain, work: &Path) -> Result<()> {
+fn native_tests(repo: &Path, esbuild: &Path, work: &Path) -> Result<()> {
     let isolated = work.join(format!("n-{}", uuid::Uuid::new_v4().simple()));
     let temporary = isolated.join("t");
     fs::create_dir_all(&temporary)?;
@@ -453,7 +455,7 @@ fn native_tests(repo: &Path, tools: &tools::Toolchain, work: &Path) -> Result<()
     }
     command
         .args(["test", "--locked", "--workspace"])
-        .env("REMNIFOLD_ESBUILD", &tools.esbuild)
+        .env("REMNIFOLD_ESBUILD", esbuild)
         .env("REMNIFOLD_VALIDATION_DIR", &isolated)
         .env("CODEX_HOME", isolated.join("codex"))
         .env("REMNIFOLD_HOME", isolated.join("remnifold-home"))

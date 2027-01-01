@@ -2058,12 +2058,18 @@ mod tests {
 
         #[test]
         fn repeated_near_matches_in_a_large_text_stay_fast() {
-            for unit in ["token: x=1\n", r#"token=r#"x "#, "token:|,", "token=token=", r#"token=\"x "#] {
-                let input = unit.repeat(1_000_000usize.div_ceil(unit.len()));
-                let started = Instant::now();
-                clean(&input);
-                assert!(started.elapsed() < Duration::from_secs(20), "{unit}");
-            }
+            std::thread::scope(|scope| {
+                for unit in
+                    ["token: x=1\n", r#"token=r#"x "#, "token:|,", "token=token=", r#"token=\"x "#]
+                {
+                    scope.spawn(move || {
+                        let input = unit.repeat(1_000_000usize.div_ceil(unit.len()));
+                        let started = Instant::now();
+                        clean(&input);
+                        assert!(started.elapsed() < Duration::from_secs(20), "{unit}");
+                    });
+                }
+            });
         }
 
         #[test]
