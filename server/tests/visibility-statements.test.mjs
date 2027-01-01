@@ -1,11 +1,3 @@
-// 非表示判定を束縛 id にした UPDATE 7文と、忘却 SELECT の2枝 UNION ALL 化が、結果を変えないことを確かめる。
-// - 旧文はこのテストに固定した版（h.memory_id=memories.id、旧の忘却 SELECT）。新文は製品コード（server/src/index.ts）が
-//   実際に発行した文を、フックで捕まえたものを使う。文面は期待する新文と空白を畳んで一致すること、束縛値は流した値と
-//   位置まで一致することを確かめる（束縛の順を入れ替えると落ちる）。
-// - 同値: 同じ DB・同じ乱択の操作列（NULL・同点・型違い metadata・forget・復元・整理の公開/失効・hidden 行）で、
-//   UPDATE はトランザクション内の changes と対象行の全列、SELECT は順序込み LIMIT 1/7/100/700 を新旧で比べる。
-// - 検出力: 最後の束縛を別 id にした文と、束縛を入れ替えた文が、同じ比較で必ず食い違うこと。
-// - 計画: 新しい UPDATE の非表示判定が (memory_id=?) の SEARCH になること。時間は測らない。
 import test, { assert } from './support/test.mjs';
 import { fixture, embedding } from './worker-fixture.mjs';
 import worker from '../src/index.ts';
@@ -14,8 +6,6 @@ const norm = (sql) => sql.replace(/\s+/gu, ' ').trim();
 const vis = (view, idExpr) => `NOT EXISTS(SELECT 1 FROM ${view} h WHERE h.memory_id=${idExpr})`;
 const VIEWS = ['memory_organization_hidden', 'memory_organization_complete'];
 
-// 7文の固定文面。v は非表示判定の式。旧は memories.id、新は束縛の ?。
-// 束縛の順（in は {id, mut, at, rev, updatedAt, status}）。新は判定の ? を attempt 用の ? より前（本テストは attempt なしの形）に置く。
 const SITES = {
   'vector-queued': { tpl: (v) => `UPDATE memories SET vector_status = 'queued', vector_mutation_id = ?, vector_attempted_at = ?
     WHERE id = ? AND updated_at = ? AND topic_revision = ? AND is_forgotten = 0 AND ${v}`,
@@ -42,7 +32,6 @@ const SITES = {
 const oldSql = (site, view) => norm(SITES[site].tpl(vis(view, 'memories.id')));
 const expectedNewSql = (site, view) => norm(SITES[site].tpl(vis(view, '?')));
 
-// 旧の忘却 SELECT（固定）。新は製品が発行した文。
 const OLD_FORGOTTEN = norm(`SELECT id FROM memories
   WHERE is_forgotten = 1 OR NOT ${vis('memory_organization_hidden', 'memories.id')}
   ORDER BY COALESCE(vector_attempted_at, updated_at) ASC
@@ -57,7 +46,6 @@ const NEW_FORGOTTEN = norm(`SELECT id FROM (
     ORDER BY k, r LIMIT ?)
 ) ORDER BY k, r LIMIT ?`);
 
-// ---- 製品が発行した文の捕捉 ----
 function capture(f) {
   const log = [];
   for (const hook of ['first', 'all', 'run', 'execute']) f.DB.hooks[hook] = (sql, values) => { log.push({ sql: norm(sql), values: [...values] }); };
@@ -73,7 +61,6 @@ async function addMemory(f, name) {
   return saved.body.id;
 }
 
-// 保存 → 埋め込み → ベクトル upsert の流れ。interfere は最初の upsert の中で DB を書き換え、後続の UPDATE を不成立にする。
 async function vectorFlow({ offAtUpsert = false, interfere } = {}) {
   const f = fixture();
   f.env.AI_ENRICHMENT_MODE = 'on';
@@ -95,7 +82,6 @@ async function vectorFlow({ offAtUpsert = false, interfere } = {}) {
   return { f, log, seen };
 }
 
-// 再照合（scheduled）の流れ。mode は先頭の AI_ENRICHMENT_MODE。
 async function reconcile(f) {
   worker.scheduled({ cron: '*/5 * * * *' }, f.env, f.ctx);
   await f.drain();
@@ -133,14 +119,12 @@ async function activeFlow({ stale, offAtVector }) {
   return { f, log, id, row };
 }
 
-// ---- 新旧の比較 ----
 function mulberry32(seed) {
   let a = seed;
   return () => { a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
 }
 const pick = (rng, values) => values[Math.floor(rng() * values.length)];
 
-// 比較用の状態。source 8件と summary 用 4件を作る。
 async function randomWorld(f) {
   f.env.AI_ENRICHMENT_MODE = 'off';
   const sources = [];
@@ -160,8 +144,6 @@ const UPDATED = ['t1', 't1', 't2', 't0', ''];
 
 function mutate(f, world, rng) {
   const id = pick(rng, world.all);
-  // 更新トリガーの対象列（is_forgotten・topic_revision・metadata_json）は source にだけ書く。summary の記憶に書くと、
-  // トリガーが summary を失効させて記憶を忘却し、復元もできず、公開（complete・hidden）の行が残らなくなる。
   const source = pick(rng, world.sources);
   const run = (sql, ...args) => f.db.prepare(sql).run(...args);
   switch (Math.floor(rng() * 11)) {
@@ -186,8 +168,6 @@ function mutate(f, world, rng) {
   }
 }
 
-// 整理の公開/失効を成立させる（summary を復元・active にし、source の coverage を現在の版で作り直す）。
-// 乱択の操作だけでは coverage がトリガーで失効し、complete・hidden の行がほとんど残らないため、比較の前に足す。
 function settle(f, world, rng) {
   const run = (sql, ...args) => f.db.prepare(sql).run(...args);
   for (const summary of world.summaries) {
@@ -216,7 +196,6 @@ const runUpdate = (f, sql, args, id) => inRollback(f, () => {
   return { changes, row: JSON.stringify(f.db.prepare('SELECT * FROM memories WHERE id = ?').get(id) ?? null) };
 });
 
-// 新旧の UPDATE を、状態を進めながら比べ、食い違いの数を返す。nextArgs で新文の束縛を差し替えられる。
 function compareUpdates(f, world, site, { oldText, newText, nextArgs = SITES[site].next, rounds = 14, seed = 7 }) {
   const rng = mulberry32(seed);
   const stats = { compared: 0, mismatches: 0, hiddenSeen: 0, changed: 0 };
@@ -239,8 +218,6 @@ function compareUpdates(f, world, site, { oldText, newText, nextArgs = SITES[sit
   return stats;
 }
 
-// ---- 各文の確認 ----
-// 製品が発行した文を1つだけ取り出し、文面と束縛値を確かめ、乱択の比較に使う。
 function productStatement(log, site, view, expectValues) {
   const hits = find(log, expectedNewSql(site, view));
   assert.ok(hits.length >= 1, `${site}/${view}: product statement was issued\n${[...new Set(log.map((e) => e.sql))].filter((s) => s.startsWith('UPDATE memories SET vector_status')).join('\n')}`);
@@ -254,13 +231,11 @@ async function verifyEquivalence(f, site, view, statement) {
   const stats = compareUpdates(f, world, site, text);
   assert.equal(stats.mismatches, 0, `${site}/${view}: ${JSON.stringify(stats)}`);
   assert.ok(stats.compared > 500 && stats.changed > 20 && stats.hiddenSeen > 5, `coverage of the random run ${JSON.stringify(stats)}`);
-  // 検出力: 非表示判定の束縛を別 id にした文は、同じ比較で食い違う。
   const wrongId = compareUpdates(f, world, site, { ...text, nextArgs: (i) => SITES[site].next(i).map((v, index, all) => index === all.length - 1 ? 'other-id' : v), rounds: 6, seed: 11 });
   assert.ok(wrongId.mismatches > 0, `${site}/${view}: wrong id bind is detected ${JSON.stringify(wrongId)}`);
   return stats;
 }
 
-// 1 ケースにつき fixture は1つだけ（同じ Durable Object で作り直せない）。変種ごとにケースを分ける。
 for (const offAtUpsert of [false, true]) {
   test(`visibility statements: vector-queued binds the id after the revision (${offAtUpsert ? 'complete' : 'hidden'})`, async () => {
     const { f, log, seen } = await vectorFlow({ offAtUpsert });
@@ -353,7 +328,6 @@ test('visibility statements: forgotten SELECT returns the same ids in the same o
       if (hidden > 0 && forgotten > 0) hiddenForgottenMix += 1;
     }
     assert.ok(nonEmpty > 40 && hiddenForgottenMix > 5, `coverage ${nonEmpty} ${hiddenForgottenMix}`);
-    // 検出力: 束縛の LIMIT を小さくした文は食い違う。
     const small = f.db.prepare(hits[0].sql).all(1, 1, 1).map((row) => row.id);
     assert.ok(f.db.prepare(OLD_FORGOTTEN).all(100).length > small.length, 'limit sensitivity');
   } finally { f.db.close(); }
@@ -370,8 +344,6 @@ test('visibility statements: the id bind becomes a memory_id SEARCH', async () =
   } finally { f.db.close(); }
 });
 
-// 整理のまとめの埋め込み（organizationAttemptFence 付き）。判定の ? は attempt の ? より前に束縛され、
-// 新旧の文は同じ状態で同じ changes と行を返す。製品が発行した文を捕捉して比べる。
 const ATTEMPT_FENCE = norm(` AND is_forgotten=0 AND EXISTS(
     SELECT 1 FROM memory_organization_embedding_attempts a JOIN memory_organization_summaries s ON s.memory_id=a.memory_id
     WHERE a.memory_id=memories.id AND a.source_revision=memories.topic_revision AND a.token=? AND s.status='active'
@@ -399,7 +371,6 @@ test('visibility statements: organization attempt form binds the id before the t
     const values = hits[0].values;
     assert.deepEqual(values, ['mut-org', values[1], id, before.updatedAt, before.rev, id, token], 'bind order: visibility id before the token');
     assert.match(values[1], ISO);
-    // 各状態で新旧を比べる。prep は状態を作り、結果は巻き戻す。
     const states = {
       valid: () => f.db.prepare(`UPDATE memory_organization_embedding_attempts SET expires_at = '9999-01-01T00:00:00.000Z' WHERE memory_id = ?`).run(id),
       expired: () => {},
@@ -409,7 +380,6 @@ test('visibility statements: organization attempt form binds the id before the t
         f.db.prepare(`INSERT INTO memory_organization_summaries(id, memory_id, revision, status, updated_at) VALUES ('s-cover', ?, 'r', 'active', 't')`).run(control);
         f.db.prepare(`INSERT INTO memory_organization_coverage(memory_id, source_revision, status) VALUES (?, ?, 'active')`).run(id, before.rev);
         f.db.prepare('INSERT INTO memory_organization_coverage_summaries(memory_id, summary_id) VALUES (?, ?)').run(id, 's-cover');
-        // 原本は、被覆する要約の記憶が索引済みになると隠れる。
         f.db.prepare(`UPDATE memories SET embedding_json = '[1]', embedding_status = 'done', vector_status = 'indexed' WHERE id = ?`).run(control);
       },
     };
@@ -427,7 +397,6 @@ test('visibility statements: organization attempt form binds the id before the t
       seen[name] = next.changes;
     }
     assert.deepEqual(seen, { valid: 1, expired: 0, forgotten: 0, hidden: 0 });
-    // 検出力: 判定の束縛を別 id にした文は、hidden の状態で食い違う。
     const wrong = outcome(hits[0].sql, values.map((v, index) => index === 5 ? 'other-id' : v), states.hidden);
     assert.notEqual(wrong.changes, 0);
   } finally { f.db.close(); }

@@ -65,7 +65,6 @@ scenario("recent task chronology validates dates, respects timezones and selects
   const olderRevision = await seed("revisions", "revision-task", { sm_project_id: "revision-project", sourceTimestamp: "2026-10-22T19:00:00Z", turn: 4, part: 1 });
   const latestRevision = await seed("revisions", "revision-task", { sm_project_id: "revision-project", sourceTimestamp: "2026-10-22T19:00:00Z", turn: 4, part: 1 }, "2020-01-02T00:00:00Z");
   f.db.prepare("UPDATE memories SET updated_at = '2020-01-03T00:00:00Z' WHERE id = ?").run(latestRevision);
-  // 旧版だけを後から更新しても、後に作成された新版を代表にする。
   const patched = await f.raw(`/v3/documents/${olderRevision}`, { content: "# 旧版の再更新\n元の完了記録を再送しました" }, "PATCH");
   assert.equal(patched.status, 200); await f.drain();
   const revisionDates = f.db.prepare("SELECT created_at, updated_at FROM memories WHERE id IN (?, ?) ORDER BY created_at ASC").all(olderRevision, latestRevision);

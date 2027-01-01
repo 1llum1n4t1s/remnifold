@@ -1,4 +1,3 @@
-// 統合（checkpoint）の入力の予算・再生成の上限・実行対象の選定のうち、入力だけから決まるもの。I/O（D1・AI）を持たない。
 import { truncateUtf16 } from "./shared/unicode-text.ts";
 import type { ConsolidationPayload } from "./enrichment-rules.ts";
 import type { JsonObject } from "./http-rules.ts";
@@ -8,7 +7,6 @@ export const MAX_RECURRING_CONSOLIDATIONS = 25;
 
 export type ConsolidationInputSource = { id: string; containerTag: string; createdAt: string; content: string };
 
-// 前回の要約は20,000文字まで、各原文は残りの予算を件数で割って500〜5,000文字に切る。
 export function consolidationInput(previousSummary: string | null, sources: ConsolidationInputSource[]) {
   const baseline = previousSummary ? truncateUtf16(previousSummary, 20_000) : null;
   const overhead = 250;
@@ -23,7 +21,6 @@ export function consolidationInput(previousSummary: string | null, sources: Cons
   return { baseline, records };
 }
 
-// 通常の出力も予算内に抑え、切断・不正JSON時だけ同じ入力で短い出力を一度再生成する。
 export function consolidationLimits(compact: boolean) {
   return compact
     ? { titleLength: 80, overviewLength: 400, maxItems: 3, itemLength: 120 }
@@ -39,7 +36,6 @@ export type ConsolidationAttemptLog = {
   retrying: boolean;
 };
 
-// 本文やAI出力は含めない（件数と終了理由だけ）。
 export function consolidationInvalidLog(
   attemptIndex: number, finishReason: string | undefined, outputCharacters: number, sourceCount: number,
 ): ConsolidationAttemptLog {
@@ -58,8 +54,6 @@ export const MAX_STORED_CONSOLIDATION_SOURCE_IDS = 1_000;
 
 export type ConsolidationRecordSource = { id: string; containerTag: string; scope: unknown };
 
-// 新しい統合の metadata。原文IDは重複を除いて新しい1,000件、原文コンテナーは新しい50件だけ保存し、切り詰めを示す。
-// sm_scope は原文（と前回の統合）の scope が1種類のときだけ付ける。
 export function consolidationRecord(input: {
   payload: ConsolidationPayload;
   previousMetadata: JsonObject;
@@ -118,7 +112,6 @@ export function consolidationRecord(input: {
 
 type ScheduledTarget = { initialBackfillCompleted: number | null };
 
-// 初回バックフィル中の対象を先に全件、定期の対象は先頭25件だけを実行する。
 export function scheduledConsolidationTargets<T extends ScheduledTarget>(due: T[]): T[] {
   const initial = due.filter((target) => target.initialBackfillCompleted !== 1);
   const recurring = due.filter((target) => target.initialBackfillCompleted === 1).slice(0, MAX_RECURRING_CONSOLIDATIONS);

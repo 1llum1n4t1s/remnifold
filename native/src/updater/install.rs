@@ -124,7 +124,6 @@ fn arguments(argv: &[String]) -> Result<Args> {
 fn install(argv: &[String]) -> Result<Value> {
     let args = arguments(argv)?;
     let version = args.version.as_str();
-    // --config は検証用 fixture のための入力（リポジトリ名と gh コマンドの差し替え）。
     let config: Value = match &args.config {
         Some(path) => serde_json::from_slice(&fs::read(absolute(path)?)?)?,
         None => json!({}),
@@ -143,7 +142,6 @@ fn install(argv: &[String]) -> Result<Value> {
         Some(path) => absolute(path)?,
         None => default_work_parent()?.join(format!("install-{version}")),
     };
-    // 作業ルートは導入先・設定/状態フォルダ・Git 作業ツリー・実行中の実行ファイルと重ねない。
     ensure!(
         !within(&app, &work)
             && !within(&work, &app)
@@ -232,7 +230,6 @@ fn install(argv: &[String]) -> Result<Value> {
         return Ok(result);
     }
     let wanted = hashes(&published.files);
-    // 版ごとの展開は不変。既にある同名版の内容が違えば、置き換えずに止める。
     let fresh = if version_dir.exists() {
         no_links(&version_dir, false)?;
         ensure!(
@@ -265,8 +262,6 @@ fn install(argv: &[String]) -> Result<Value> {
         fs::rename(&incoming, &version_dir)?;
         true
     };
-    // CI の保持期限後もオフライン検証できるよう、導入した実物に結び付く最小の受領証を残す。
-    // 受領証フォルダは作業ルートと同じく利用者だけが書ける私用フォルダにし、差し替えを防ぐ。
     let _receipts = private_work::PrivateWorkGuard::open(receipt_path.parent().unwrap())?;
     no_links(&receipt_path, true)?;
     private_work::validate_receipt(&receipt_path)?;
@@ -295,8 +290,6 @@ fn install(argv: &[String]) -> Result<Value> {
     result["files"] = json!(wanted.len());
     result["installRoot"] = json!(app);
     result["executable"] = json!(executable_path);
-    // 起動中のプロセスが旧版を使い続けるのは、既存の実行ファイルを置き換えたときだけ。
-    // 初回の配置では古い実行ファイルが無いので、再起動は不要。
     result["restartRequired"] = json!(placement == Placement::Replaced);
     Ok(result)
 }
@@ -365,7 +358,6 @@ fn place_executable(target: &Path, bytes: &[u8]) -> Result<Placement> {
     );
     let existed = target.exists();
     if existed {
-        // 起動中でも名前の変更はできる。退避名へ移してから新しいファイルを置く。
         let retired = directory.join(format!(".remnifold-{suffix}.old"));
         fs::rename(target, &retired)?;
         if let Err(error) = fs::rename(&incoming, target) {
@@ -543,7 +535,6 @@ mod tests {
     fn executable_placement_is_idempotent_and_replaces_by_rename() {
         let root = env::temp_dir().join(format!("remnifold-install-{}", uuid::Uuid::new_v4()));
         let target = root.join("bin").join("remnifold.bin");
-        // 初回の配置は再起動不要の Created、同じ内容なら Unchanged。
         assert_eq!(
             place_executable(&target, b"one").unwrap(),
             Placement::Created
@@ -552,7 +543,6 @@ mod tests {
             place_executable(&target, b"one").unwrap(),
             Placement::Unchanged
         );
-        // 置き換え中のファイルを開いたままでも（Windows で起動中の実行ファイルと同じく）置き換えられる。
         let held = fs::File::open(&target).unwrap();
         assert_eq!(
             place_executable(&target, b"two").unwrap(),

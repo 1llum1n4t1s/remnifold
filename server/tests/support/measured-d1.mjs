@@ -7,8 +7,6 @@ export async function bounded(promise, description) {
   } finally { clearTimeout(timer); }
 }
 
-// D1の返却直前に、実SELECTのJSONサイズとembedding取得数を測る。WireサイズやD1課金の推定ではない。
-// keepRecords を指定した場合だけ、返した行そのものを reads[].records に残す。
 export function measuredD1(db, { keepRecords = false } = {}) {
   const reads = [];
   let beforeRead;

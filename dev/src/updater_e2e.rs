@@ -14,6 +14,7 @@ use std::{
     io::{Read, Write},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -41,7 +42,6 @@ fn files(root: &Path) -> Result<BTreeMap<String, String>> {
     }
     Ok(out)
 }
-// 旧1.0.15 updaterの公開tree契約を独立oracleとして残す。
 fn old_native_source(name: &str) -> bool {
     if name.contains(".test.")
         || name
@@ -188,7 +188,6 @@ pub(crate) fn directory_link(target: &Path, link: &Path) -> Result<()> {
     test_links::directory_link(target, link)
 }
 struct Fixture {
-    legacy_temp: bool,
     root: PathBuf,
     home: PathBuf,
     work: PathBuf,
@@ -199,7 +198,6 @@ struct Fixture {
     sha: String,
     expected: BTreeMap<String, String>,
 }
-// umask が 0002 の環境でも、更新領域の祖先を共有書込み可能にしない。
 pub(crate) fn create_private_fixture_dir(path: &Path, recursive: bool) -> Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(recursive);
@@ -225,7 +223,6 @@ impl Fixture {
             .filter(|v| v["kind"] == "codex" && v["args"][1] == "add")
             .count())
     }
-    // 単独アプリの導入先（REMNIFOLD_HOME=home のため <home>/app）。
     fn app(&self) -> PathBuf {
         self.home.join("app")
     }
@@ -246,9 +243,6 @@ impl Fixture {
         fs::write(&self.state, serde_json::to_vec(&state)?)?;
         Ok(())
     }
-    fn run(&self, mode: &str, work: Option<&Path>, from_source: bool) -> Result<Value> {
-        self.run_hook_environment(mode, work, from_source, None)
-    }
     fn bootstrap(&self, modes: &[&str], config: Option<&Path>) -> Result<Value> {
         let mut command = Command::new(&self.binary);
         for (name, _) in std::env::vars_os() {
@@ -262,7 +256,6 @@ impl Fixture {
                 command.env_remove(name);
             }
         }
-        // 旧 bootstrap の検証項目を、単独アプリの導入コマンドで確かめる（--download-only は導入として扱う）。
         let modes: Vec<&str> = modes
             .iter()
             .map(|mode| {
@@ -299,11 +292,6 @@ impl Fixture {
         );
         #[cfg(not(windows))]
         command.env("PATH", "");
-        // bootstrap は検証対象バイナリ自身で R2 アーカイブ取得・SHA-256 検証・展開・インストール・
-        // 受領証検証を行い、同じ実行ファイル（debug ビルドでは約 124MB）を何度も読み直す。
-        // `cargo xtask check` は最適化なしの debug バイナリを渡すため、遅い GitHub 提供 x64 ランナーでは
-        // 既定の 30 秒を超えて正常な実行でも打ち切られていた。待ち時間の上限は残したまま、
-        // bootstrap だけ余裕のある上限にする（ハングは引き続きこの上限で失敗として検出される）。
         let output =
             crate::client_e2e::process_output_with_timeout(command, b"", Duration::from_secs(180))?;
         ensure!(
@@ -336,13 +324,7 @@ impl Fixture {
         }
         Ok(result)
     }
-    fn run_hook_environment(
-        &self,
-        mode: &str,
-        work: Option<&Path>,
-        from_source: bool,
-        pathext: Option<Option<&str>>,
-    ) -> Result<Value> {
+    fn run(&self, mode: &str, work: Option<&Path>, from_source: bool) -> Result<Value> {
         let work = work.unwrap_or(&self.work);
         let mut command = Command::new(if from_source {
             self.app_executable()
@@ -375,14 +357,7 @@ impl Fixture {
             .env("GH_HOST", "hostile.example")
             .env("TEMP", self.root.join("temp"))
             .env("TMP", self.root.join("temp"))
-            .env(
-                "TMPDIR",
-                if self.legacy_temp {
-                    work.to_path_buf()
-                } else {
-                    self.root.join("temp")
-                },
-            )
+            .env("TMPDIR", self.root.join("temp"))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -393,13 +368,6 @@ impl Fixture {
         );
         #[cfg(not(windows))]
         command.env("PATH", "");
-        if let Some(pathext) = pathext {
-            if let Some(value) = pathext {
-                command.env("PATHEXT", value);
-            } else {
-                command.env_remove("PATHEXT");
-            }
-        }
         let mut child = command.spawn()?;
         let mut out = child.stdout.take().unwrap();
         let mut err = child.stderr.take().unwrap();
@@ -456,7 +424,6 @@ impl Fixture {
         );
         Ok(())
     }
-    // 版ごとの展開・固定の実行ファイル・現在の版が、検証済みパッケージと一致する。
     fn installed(&self) -> Result<()> {
         let app = self.app();
         let version = app.join("versions").join(&self.version);
@@ -486,7 +453,6 @@ struct MigrationState {
     payload: Value,
     files: BTreeMap<PathBuf, Vec<u8>>,
 }
-// 公開配信fixtureはHTTP境界も実際に通し、認証情報と書込みの漏出を記録する。
 struct R2Fixture {
     base: String,
     calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -512,8 +478,6 @@ impl R2Fixture {
             while stopped.try_recv().is_err() {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        // Windowsではacceptしたsocketもlistenerのnonblockingを継承する。
-                        // 要求到着前のWouldBlockを空のGET/404として扱わない。
                         if stream.set_nonblocking(false).is_err() {
                             continue;
                         }
@@ -623,7 +587,6 @@ fn bootstrap_case(f: &Fixture, fault: &str, scenarios: &mut Vec<&'static str>) -
             "bootstrap default created an apply receipt"
         );
         if fault == "recovery" {
-            // 中断した前回の導入の残り（置きかけの実行ファイル）があっても導入できる。
             fs::create_dir_all(f.app().join("bin"))?;
             fs::write(f.app().join("bin/.remnifold-interrupted.new"), b"partial")?;
         }
@@ -658,8 +621,6 @@ fn bootstrap_case(f: &Fixture, fault: &str, scenarios: &mut Vec<&'static str>) -
             "bootstrap accepted conflicting modes"
         );
     } else {
-        // Invalid publication fails before download delivery, so all fixture output remains on D:.
-        // No Codex command is configured or available through PATH for this first-download path.
         let config = f.root.join("download-only-config.json");
         let mut settings: Value = serde_json::from_slice(&fs::read(&f.config)?)?;
         settings["commands"]
@@ -697,9 +658,7 @@ fn bootstrap_case(f: &Fixture, fault: &str, scenarios: &mut Vec<&'static str>) -
     Ok(())
 }
 
-// 単独アプリの導入に固有の場面。R2 の公開検証が通った導入済み fixture で確かめる。
 fn install_scenarios(f: &Fixture, scenarios: &mut Vec<&'static str>) -> Result<()> {
-    // 導入済みの固定実行ファイル自身から再実行しても同じ結果になる（自己更新の経路）。
     let result = f.run("--apply", None, true)?;
     ensure!(
         result["exitCode"] == 0
@@ -708,8 +667,6 @@ fn install_scenarios(f: &Fixture, scenarios: &mut Vec<&'static str>) -> Result<(
         "installed executable could not re-run install: {result}"
     );
     scenarios.push("running-from-installed-executable");
-    // 固定の実行ファイルが開かれたまま（Windows で起動中の MCP サーバーと同じ状態）でも、
-    // 名前の変更で置き換え、再起動が必要なことを返す。
     let executable = f.app_executable();
     let good = fs::read(&executable)?;
     let mut stale = good.clone();
@@ -734,7 +691,6 @@ fn install_scenarios(f: &Fixture, scenarios: &mut Vec<&'static str>) -> Result<(
         "retired executables were not cleaned: {leftovers:?}"
     );
     scenarios.push("open-executable-replaced-by-rename");
-    // 版ごとの展開が変わっていれば、検証は失敗し、導入は置き換えずに止める。
     let readme = f.app().join("versions").join(&f.version).join("README.md");
     let original = fs::read(&readme)?;
     fs::write(&readme, b"Corrupted installed copy\n")?;
@@ -758,21 +714,105 @@ fn install_scenarios(f: &Fixture, scenarios: &mut Vec<&'static str>) -> Result<(
     Ok(())
 }
 
-fn r2_cases(
-    make: &impl Fn(&str, &Path, bool, &str, &str) -> Result<Fixture>,
-    package: &Path,
-    archive: &Path,
-    target: &str,
-    previous: Option<&Path>,
-    endpoint: Option<&str>,
-    scenarios: &mut Vec<&'static str>,
+type MakeFixture<'a> = dyn Fn(&str, &Path, bool, &str, &str) -> Result<Fixture> + Sync + 'a;
+type RunScenario<'a> = dyn Fn(&mut Vec<&'static str>) -> Result<()> + Sync + 'a;
+struct Scenario<'a> {
+    label: String,
+    exclusive: bool,
+    run: Box<RunScenario<'a>>,
+}
+enum Suite<'a> {
+    Full,
+    Bootstrap,
+    Focus(&'a str),
+}
+impl<'a> Scenario<'a> {
+    fn new(
+        label: impl Into<String>,
+        run: impl Fn(&mut Vec<&'static str>) -> Result<()> + Sync + 'a,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            exclusive: false,
+            run: Box::new(run),
+        }
+    }
+    fn execute(&self) -> Result<(Vec<&'static str>, u64)> {
+        let started = Instant::now();
+        let mut names = Vec::new();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.run)(&mut names)))
+            .unwrap_or_else(|panic| {
+                let message = panic
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| panic.downcast_ref::<&str>().copied())
+                    .unwrap_or("unknown panic");
+                Err(anyhow::anyhow!("panicked: {message}"))
+            })
+            .map_err(|error| {
+                anyhow::anyhow!("updater scenario {} failed: {error:#}", self.label)
+            })?;
+        Ok((names, started.elapsed().as_millis() as u64))
+    }
+}
+fn run_scenarios(scenarios: &[Scenario]) -> Result<(Vec<&'static str>, Vec<Value>)> {
+    let mut outcomes = Vec::new();
+    for (index, scenario) in scenarios.iter().enumerate().filter(|(_, s)| s.exclusive) {
+        outcomes.push((index, scenario.execute()));
+    }
+    let shared: Vec<usize> = (0..scenarios.len())
+        .filter(|index| !scenarios[*index].exclusive)
+        .collect();
+    let next = AtomicUsize::new(0);
+    let abort = AtomicBool::new(outcomes.iter().any(|(_, outcome)| outcome.is_err()));
+    let workers = thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(shared.len());
+    thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    while !abort.load(Ordering::SeqCst) {
+                        let Some(&index) = shared.get(next.fetch_add(1, Ordering::SeqCst)) else {
+                            break;
+                        };
+                        let outcome = scenarios[index].execute();
+                        if outcome.is_err() {
+                            abort.store(true, Ordering::SeqCst);
+                        }
+                        done.push((index, outcome));
+                    }
+                    done
+                })
+            })
+            .collect();
+        for handle in handles {
+            outcomes.extend(handle.join().expect("updater scenario worker panicked"));
+        }
+    });
+    outcomes.sort_by_key(|(index, _)| *index);
+    let mut names = Vec::new();
+    let mut durations = Vec::new();
+    for (index, outcome) in outcomes {
+        let (passed, elapsed) = outcome?;
+        names.extend(passed);
+        durations.push(json!({"scenario":scenarios[index].label,"ms":elapsed}));
+    }
+    Ok((names, durations))
+}
+#[derive(Clone, Copy)]
+struct R2Input<'a> {
+    make: &'a MakeFixture<'a>,
+    package: &'a Path,
+    archive: &'a Path,
+    target: &'a str,
+    previous: Option<&'a Path>,
+    endpoint: Option<&'a str>,
     bootstrap: bool,
-) -> Result<()> {
-    const REPO: &str = "1llum1n4t1s/remnifold";
-    let archive_bytes = fs::read(archive)?;
-    let native_hash = hash(&fs::read(package.join("native-build.json"))?);
-    let focus = std::env::var("REMNIFOLD_UPDATER_R2_FOCUS").ok();
-    for fault in [
+}
+fn r2_scenarios(input: R2Input<'_>) -> Vec<Scenario<'_>> {
+    [
         "success",
         "legacy-success",
         "schema-cross",
@@ -825,9 +865,11 @@ fn r2_cases(
         "witness-job-duplicate",
         "witness-legacy-gh",
         "witness-gh-unknownflag",
-    ] {
-        if bootstrap
-            && ![
+    ]
+    .into_iter()
+    .filter(|fault| {
+        !input.bootstrap
+            || [
                 "success",
                 "recovery",
                 "archive-tamper",
@@ -835,414 +877,426 @@ fn r2_cases(
                 "witness-missing",
                 "redirect",
             ]
-            .contains(&fault)
-        {
+            .contains(fault)
+    })
+    .map(|fault| {
+        let kind = if input.bootstrap { "bootstrap" } else { "r2" };
+        let mut scenario = Scenario::new(format!("{kind}-{fault}"), move |scenarios| {
+            r2_case(input, fault, scenarios)
+        });
+        scenario.exclusive = fault == "success" && input.previous.is_some();
+        scenario
+    })
+    .collect()
+}
+fn r2_case(input: R2Input<'_>, fault: &str, scenarios: &mut Vec<&'static str>) -> Result<()> {
+    const REPO: &str = "1llum1n4t1s/remnifold";
+    let R2Input {
+        make,
+        package,
+        archive,
+        target,
+        previous,
+        endpoint,
+        bootstrap,
+    } = input;
+    let archive_bytes = fs::read(archive)?;
+    let native_hash = hash(&fs::read(package.join("native-build.json"))?);
+    let initial = if fault == "success" {
+        previous.unwrap_or(package)
+    } else {
+        package
+    };
+    let f = make(
+        &format!("{}-{fault}", if bootstrap { "bootstrap" } else { "r2" }),
+        initial,
+        initial != package || fault == "same-version",
+        "source",
+        "",
+    )?;
+    if fault == "same-version" {
+        let dir = f.app().join("versions").join(&f.version);
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("README.md"), "Changed same-version bytes\n")?;
+    }
+    let mut archive_bytes = archive_bytes.clone();
+    if fault == "binary-tamper" {
+        let corrupt = f.root.join("corrupt-package");
+        copy_tree(package, &corrupt)?;
+        let executable = corrupt.join(if cfg!(windows) {
+            "bin/remnifold.exe"
+        } else {
+            "bin/remnifold"
+        });
+        let mut bytes = fs::read(&executable)?;
+        bytes[0] ^= 1;
+        fs::write(executable, bytes)?;
+        let corrupt_archive = f.root.join("corrupt.tar.gz");
+        fixture_archive(&corrupt, &corrupt_archive)?;
+        archive_bytes = fs::read(corrupt_archive)?;
+    }
+    let migration = if fault == "success" && previous.is_some() {
+        let old_binary = initial.join(if cfg!(windows) {
+            "bin/remnifold.exe"
+        } else {
+            "bin/remnifold"
+        });
+        Some(prepare_migration_state(
+            &f,
+            &old_binary,
+            endpoint.context("R2 migration Worker")?,
+        )?)
+    } else {
+        None
+    };
+    let asset_hash = hash(&archive_bytes);
+    let prefix = format!("releases/{}/{}/100-1", f.version, f.sha);
+    let asset_key = format!("{prefix}/{target}/{asset_hash}.tar.gz");
+    let manifest_key = format!("{prefix}/manifest.json");
+    let mut targets = serde_json::Map::new();
+    let release_schema = if fault == "legacy-success" { 1 } else { 2 };
+    for t in [
+        "x86_64-pc-windows-msvc",
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+    ] {
+        if release_schema == 2 && t == "x86_64-apple-darwin" {
             continue;
         }
-        if focus.as_deref().is_some_and(|wanted| wanted != fault) {
+        targets.insert(t.into(), json!({"key":format!("{prefix}/{t}/{asset_hash}.tar.gz"),"size":archive_bytes.len(),"sha256":asset_hash,"nativeManifestSha256":native_hash}));
+    }
+    if fault == "missing-target" {
+        targets.remove(target);
+    }
+    if fault == "unsafe-key" {
+        targets.get_mut(target).unwrap()["key"] = json!("../archive.tar.gz");
+    }
+    if fault == "size" {
+        targets.get_mut(target).unwrap()["size"] = json!(archive_bytes.len() + 1);
+    }
+    if fault == "native-hash" {
+        targets.get_mut(target).unwrap()["nativeManifestSha256"] = json!("0".repeat(64));
+    }
+    let manifest = json!({"schema":release_schema,"repository":REPO,"version":f.version,"sourceCommit":f.sha,"runId":100,"runAttempt":1,"targets":targets});
+    let mut manifest_bytes = serde_json::to_vec(&manifest)?;
+    if fault == "duplicate-target" {
+        let text = String::from_utf8(manifest_bytes)?;
+        manifest_bytes = text
+            .replacen(
+                "\"targets\":{",
+                &format!(
+                    "\"targets\":{{\"{target}\":{},",
+                    manifest["targets"][target]
+                ),
+                1,
+            )
+            .into_bytes();
+    }
+    let manifest_hash = hash(&manifest_bytes);
+    let mut index = json!({"schema":if fault == "schema-cross" { 1 } else { release_schema },"repository":REPO,"version":f.version,"sourceCommit":f.sha,"runId":100,"runAttempt":1,"manifestKey":manifest_key,"manifestSha256":manifest_hash});
+    if fault == "index-commit" {
+        index["sourceCommit"] = json!("f".repeat(40));
+    }
+    if fault == "index-attempt" {
+        index["runAttempt"] = json!(2);
+    }
+    if fault == "manifest-tamper" {
+        manifest_bytes.push(b' ');
+    }
+    let mut objects = BTreeMap::from([
+        (
+            format!("releases/{}/index.json", f.version),
+            serde_json::to_vec(&index)?,
+        ),
+        (manifest_key, manifest_bytes),
+        (asset_key, archive_bytes.clone()),
+    ]);
+    if fault == "index-missing" {
+        objects.remove(&format!("releases/{}/index.json", f.version));
+    }
+    if fault == "archive-tamper" {
+        objects
+            .get_mut(&format!("{prefix}/{target}/{asset_hash}.tar.gz"))
+            .unwrap()[0] ^= 1;
+    }
+    if fault == "archive-missing" {
+        objects.remove(&format!("{prefix}/{target}/{asset_hash}.tar.gz"));
+    }
+    for (key, bytes) in &objects {
+        if !key.ends_with(".json") {
             continue;
         }
-        let initial = if fault == "success" {
-            previous.unwrap_or(package)
-        } else {
-            package
-        };
-        let f = make(
-            &format!("{}-{fault}", if bootstrap { "bootstrap" } else { "r2" }),
-            initial,
-            initial != package || fault == "same-version",
-            "source",
-            "",
-        )?;
-        if fault == "same-version" {
-            // 同名版が既に違う内容で展開されている。版ごとの展開は不変なので置き換えない。
-            let dir = f.app().join("versions").join(&f.version);
-            fs::create_dir_all(&dir)?;
-            fs::write(dir.join("README.md"), "Changed same-version bytes\n")?;
-        }
-        let mut archive_bytes = archive_bytes.clone();
-        if fault == "binary-tamper" {
-            let corrupt = f.root.join("corrupt-package");
-            copy_tree(package, &corrupt)?;
-            let executable = corrupt.join(if cfg!(windows) {
-                "bin/remnifold.exe"
+        let output = f.root.join("http-objects").join(key);
+        safe_path(&output)?;
+        fs::create_dir_all(output.parent().unwrap())?;
+        fs::write(output, bytes)?;
+    }
+    let mut server = R2Fixture::start(objects, fault == "redirect", f.root.join("http.jsonl"))?;
+    let config = serde_json::to_string(
+        &json!({"schema":1,"repository":REPO,"stagingBucket":"remnifold-builds","publicBucket":"remnifold-updates","publicBaseUrl":server.base,"statusContext":"remnifold/r2/v1","workflowPath":".github/workflows/ci.yml"}),
+    )?;
+    let run = json!({"id":100,"run_attempt":1,"name":"CI","head_sha":f.sha,"event":"push","head_branch":format!("release/{}",f.version),"path":".github/workflows/ci.yml","workflow_id":42,"repository":{"id":77,"full_name":REPO},"head_repository":{"id":77,"full_name":REPO},"status":"completed","conclusion":"success"});
+    let mut publication = run.clone();
+    match fault {
+        "run-id" => publication["id"] = json!(101),
+        "run-attempt" => publication["run_attempt"] = json!(2),
+        "run-commit" => publication["head_sha"] = json!("f".repeat(40)),
+        "run-target" => publication["head_repository"]["full_name"] = json!("attacker/remnifold"),
+        "run-path" => publication["path"] = json!(".github/workflows/attacker.yml"),
+        "run-repository-id" => publication["repository"]["id"] = json!(78),
+        "run-head-repository-id" => publication["head_repository"]["id"] = json!(78),
+        "run-workflow" => publication["workflow_id"] = json!(43),
+        _ => (),
+    }
+    let mut latest = run.clone();
+    latest["id"] = json!(101);
+    if fault == "latest-failed" {
+        latest["conclusion"] = json!("failure");
+    }
+    let mut anchor = json!({"context":"remnifold/r2/v1","state":"success","target_url":format!("https://github.com/{REPO}/actions/runs/100/attempts/1"),"description":format!("sha256:{manifest_hash}"),"creator":{"id":41898282,"login":"github-actions[bot]","type":"Bot"}});
+    if fault == "anchor-creator" {
+        anchor["creator"]["id"] = json!(7);
+    }
+    if fault == "anchor-hash" {
+        anchor["description"] = json!(format!("sha256:{}", "0".repeat(64)));
+    }
+    let mut marker_fields = vec![
+        format!("REMNIFOLD_R2_MANIFEST_V{release_schema}"),
+        f.version.clone(),
+        f.sha.clone(),
+        "100".into(),
+        "1".into(),
+        manifest_hash.clone(),
+    ];
+    match fault {
+        "witness-version" => marker_fields[1] = "999.0.0".into(),
+        "witness-commit" => marker_fields[2] = "f".repeat(40),
+        "witness-run" => marker_fields[3] = "101".into(),
+        "witness-attempt" => marker_fields[4] = "2".into(),
+        "witness-hash" => marker_fields[5] = "0".repeat(64),
+        _ => (),
+    }
+    let marker = marker_fields.join(" ");
+    let mut job_log = match fault {
+        "witness-missing" => "unrelated job output\n".into(),
+        "witness-duplicate" => format!("{marker}\n{marker}\n"),
+        "witness-partial" => format!("prefix {marker} suffix\n"),
+        _ => format!("2026-11-03T00:00:00.0000000Z {marker}\n"),
+    };
+    job_log.insert_str(0, "\u{1b}[32mUnrelated CI diagnostic\u{1b}[0m\n");
+    for (target, asset) in manifest["targets"].as_object().unwrap() {
+        let asset_line = format!(
+            "REMNIFOLD_R2_ASSET_V{} {target} {} {} {}\n",
+            if fault == "witness-schema-cross" {
+                1
             } else {
-                "bin/remnifold"
-            });
-            let mut bytes = fs::read(&executable)?;
-            bytes[0] ^= 1;
-            fs::write(executable, bytes)?;
-            let corrupt_archive = f.root.join("corrupt.tar.gz");
-            fixture_archive(&corrupt, &corrupt_archive)?;
-            archive_bytes = fs::read(corrupt_archive)?;
+                release_schema
+            },
+            asset["sha256"].as_str().unwrap(),
+            asset["size"],
+            asset["key"].as_str().unwrap()
+        );
+        if fault == "witness-asset-missing" && target == "aarch64-apple-darwin" {
+            continue;
         }
-        let migration = if fault == "success" && previous.is_some() {
-            let old_binary = initial.join(if cfg!(windows) {
-                "bin/remnifold.exe"
-            } else {
-                "bin/remnifold"
-            });
-            Some(prepare_migration_state(
-                &f,
-                &old_binary,
-                endpoint.context("R2 migration Worker")?,
-            )?)
-        } else {
-            None
-        };
-        let asset_hash = hash(&archive_bytes);
-        let prefix = format!("releases/{}/{}/100-1", f.version, f.sha);
-        let asset_key = format!("{prefix}/{target}/{asset_hash}.tar.gz");
-        let manifest_key = format!("{prefix}/manifest.json");
-        let mut targets = serde_json::Map::new();
-        let release_schema = if fault == "legacy-success" { 1 } else { 2 };
-        for t in [
-            "x86_64-pc-windows-msvc",
-            "aarch64-apple-darwin",
-            "x86_64-apple-darwin",
-            "x86_64-unknown-linux-gnu",
-            "aarch64-unknown-linux-gnu",
-        ] {
-            if release_schema == 2 && t == "x86_64-apple-darwin" {
-                continue;
-            }
-            targets.insert(t.into(), json!({"key":format!("{prefix}/{t}/{asset_hash}.tar.gz"),"size":archive_bytes.len(),"sha256":asset_hash,"nativeManifestSha256":native_hash}));
+        if fault == "witness-asset-duplicate" && target == "aarch64-apple-darwin" {
+            job_log.push_str(&asset_line);
         }
-        if fault == "missing-target" {
-            targets.remove(target);
-        }
-        if fault == "unsafe-key" {
-            targets.get_mut(target).unwrap()["key"] = json!("../archive.tar.gz");
-        }
-        if fault == "size" {
-            targets.get_mut(target).unwrap()["size"] = json!(archive_bytes.len() + 1);
-        }
-        if fault == "native-hash" {
-            targets.get_mut(target).unwrap()["nativeManifestSha256"] = json!("0".repeat(64));
-        }
-        let manifest = json!({"schema":release_schema,"repository":REPO,"version":f.version,"sourceCommit":f.sha,"runId":100,"runAttempt":1,"targets":targets});
-        let mut manifest_bytes = serde_json::to_vec(&manifest)?;
-        if fault == "duplicate-target" {
-            let text = String::from_utf8(manifest_bytes)?;
-            manifest_bytes = text
-                .replacen(
-                    "\"targets\":{",
-                    &format!(
-                        "\"targets\":{{\"{target}\":{},",
-                        manifest["targets"][target]
-                    ),
-                    1,
-                )
-                .into_bytes();
-        }
-        let manifest_hash = hash(&manifest_bytes);
-        let mut index = json!({"schema":if fault == "schema-cross" { 1 } else { release_schema },"repository":REPO,"version":f.version,"sourceCommit":f.sha,"runId":100,"runAttempt":1,"manifestKey":manifest_key,"manifestSha256":manifest_hash});
-        if fault == "index-commit" {
-            index["sourceCommit"] = json!("f".repeat(40));
-        }
-        if fault == "index-attempt" {
-            index["runAttempt"] = json!(2);
-        }
-        if fault == "manifest-tamper" {
-            manifest_bytes.push(b' ');
-        }
-        let mut objects = BTreeMap::from([
-            (
-                format!("releases/{}/index.json", f.version),
-                serde_json::to_vec(&index)?,
-            ),
-            (manifest_key, manifest_bytes),
-            (asset_key, archive_bytes.clone()),
-        ]);
-        if fault == "index-missing" {
-            objects.remove(&format!("releases/{}/index.json", f.version));
-        }
-        if fault == "archive-tamper" {
-            objects
-                .get_mut(&format!("{prefix}/{target}/{asset_hash}.tar.gz"))
-                .unwrap()[0] ^= 1;
-        }
-        if fault == "archive-missing" {
-            objects.remove(&format!("{prefix}/{target}/{asset_hash}.tar.gz"));
-        }
-        for (key, bytes) in &objects {
-            if !key.ends_with(".json") {
-                continue;
-            }
-            let output = f.root.join("http-objects").join(key);
-            safe_path(&output)?;
-            fs::create_dir_all(output.parent().unwrap())?;
-            fs::write(output, bytes)?;
-        }
-        let mut server = R2Fixture::start(objects, fault == "redirect", f.root.join("http.jsonl"))?;
-        let config = serde_json::to_string(
-            &json!({"schema":1,"repository":REPO,"stagingBucket":"remnifold-builds","publicBucket":"remnifold-updates","publicBaseUrl":server.base,"statusContext":"remnifold/r2/v1","workflowPath":".github/workflows/ci.yml"}),
-        )?;
-        let run = json!({"id":100,"run_attempt":1,"name":"CI","head_sha":f.sha,"event":"push","head_branch":format!("release/{}",f.version),"path":".github/workflows/ci.yml","workflow_id":42,"repository":{"id":77,"full_name":REPO},"head_repository":{"id":77,"full_name":REPO},"status":"completed","conclusion":"success"});
-        let mut publication = run.clone();
-        match fault {
-            "run-id" => publication["id"] = json!(101),
-            "run-attempt" => publication["run_attempt"] = json!(2),
-            "run-commit" => publication["head_sha"] = json!("f".repeat(40)),
-            "run-target" => {
-                publication["head_repository"]["full_name"] = json!("attacker/remnifold")
-            }
-            "run-path" => publication["path"] = json!(".github/workflows/attacker.yml"),
-            "run-repository-id" => publication["repository"]["id"] = json!(78),
-            "run-head-repository-id" => publication["head_repository"]["id"] = json!(78),
-            "run-workflow" => publication["workflow_id"] = json!(43),
-            _ => (),
-        }
-        let mut latest = run.clone();
-        latest["id"] = json!(101); // immutable indexは以前の成功した公開実行も許可する。
-        if fault == "latest-failed" {
-            latest["conclusion"] = json!("failure");
-        }
-        let mut anchor = json!({"context":"remnifold/r2/v1","state":"success","target_url":format!("https://github.com/{REPO}/actions/runs/100/attempts/1"),"description":format!("sha256:{manifest_hash}"),"creator":{"id":41898282,"login":"github-actions[bot]","type":"Bot"}});
-        if fault == "anchor-creator" {
-            anchor["creator"]["id"] = json!(7);
-        }
-        if fault == "anchor-hash" {
-            anchor["description"] = json!(format!("sha256:{}", "0".repeat(64)));
-        }
-        let mut marker_fields = vec![
-            format!("REMNIFOLD_R2_MANIFEST_V{release_schema}"),
-            f.version.clone(),
-            f.sha.clone(),
-            "100".into(),
-            "1".into(),
-            manifest_hash.clone(),
-        ];
-        match fault {
-            "witness-version" => marker_fields[1] = "999.0.0".into(),
-            "witness-commit" => marker_fields[2] = "f".repeat(40),
-            "witness-run" => marker_fields[3] = "101".into(),
-            "witness-attempt" => marker_fields[4] = "2".into(),
-            "witness-hash" => marker_fields[5] = "0".repeat(64),
-            _ => (),
-        }
-        let marker = marker_fields.join(" ");
-        let mut job_log = match fault {
-            "witness-missing" => "unrelated job output\n".into(),
-            "witness-duplicate" => format!("{marker}\n{marker}\n"),
-            "witness-partial" => format!("prefix {marker} suffix\n"),
-            _ => format!("2026-11-03T00:00:00.0000000Z {marker}\n"),
-        };
-        job_log.insert_str(0, "\u{1b}[32mUnrelated CI diagnostic\u{1b}[0m\n");
-        for (target, asset) in manifest["targets"].as_object().unwrap() {
-            let asset_line = format!(
-                "REMNIFOLD_R2_ASSET_V{} {target} {} {} {}\n",
-                if fault == "witness-schema-cross" {
-                    1
-                } else {
-                    release_schema
-                },
+        if fault == "witness-asset-hash" && target == "aarch64-apple-darwin" {
+            job_log.push_str(&asset_line.replacen(
                 asset["sha256"].as_str().unwrap(),
-                asset["size"],
-                asset["key"].as_str().unwrap()
-            );
-            if fault == "witness-asset-missing" && target == "aarch64-apple-darwin" {
-                continue;
-            }
-            if fault == "witness-asset-duplicate" && target == "aarch64-apple-darwin" {
-                job_log.push_str(&asset_line);
-            }
-            if fault == "witness-asset-hash" && target == "aarch64-apple-darwin" {
-                job_log.push_str(&asset_line.replacen(
-                    asset["sha256"].as_str().unwrap(),
-                    &"0".repeat(64),
-                    1,
-                ));
-            } else {
-                job_log.push_str(&asset_line);
-            }
-        }
-        if fault == "witness-log-oversized" {
-            job_log.push_str(&"x".repeat(4 * 1024 * 1024 + 1));
-        }
-        let mut job = json!({"id":1000,"name":"publish-r2","run_id":101,"head_sha":f.sha,"status":"completed","conclusion":"success"});
-        match fault {
-            "witness-job-name" => job["name"] = json!("attacker-publish"),
-            "witness-job-run" => job["run_id"] = json!(100),
-            "witness-job-sha" => job["head_sha"] = json!("f".repeat(40)),
-            "witness-job-failed" => job["conclusion"] = json!("failure"),
-            _ => (),
-        }
-        let jobs = if fault == "witness-job-duplicate" {
-            json!({"total_count":2,"jobs":[job,job]})
+                &"0".repeat(64),
+                1,
+            ));
         } else {
-            json!({"total_count":1,"jobs":[job]})
-        };
-        let mut state: Value = serde_json::from_slice(&fs::read(&f.state)?)?;
-        state["repository"] = json!(REPO);
-        let mut blob = Sha1::new();
-        blob.update(format!("blob {}\0", config.len()));
-        blob.update(config.as_bytes());
-        let blob_hash = blob
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
-        state["tree"].as_array_mut().unwrap().push(json!({"path":".github/remnifold-distribution.json","type":"blob","mode":"100644","sha":if fault=="config-blob"{"0".repeat(40)}else{blob_hash}}));
-        state["r2"] = json!({"config":config,"latestRun":latest,"publicationRun":publication,"statuses":if fault=="anchor-missing"{json!([])}else{json!([anchor])},"jobs":jobs,"jobLog":job_log,"logUnavailable":fault=="witness-log-gone","legacyGh":fault=="witness-legacy-gh","rejectEscapeFlag":fault=="witness-gh-unknownflag"});
-        fs::write(&f.state, serde_json::to_vec(&state)?)?;
-        let mut settings: Value = serde_json::from_slice(&fs::read(&f.config)?)?;
-        settings["localPlugin"]["repository"] = json!(REPO);
-        fs::write(&f.config, serde_json::to_vec(&settings)?)?;
-        if bootstrap {
-            bootstrap_case(&f, fault, scenarios)?;
-            server.secure_requests()?;
-            continue;
+            job_log.push_str(&asset_line);
         }
-        let before = f.snapshot()?;
-        if fault == "success"
-            || fault == "legacy-success"
-            || fault == "recovery"
-            || fault == "witness-legacy-gh"
-        {
-            f.success("--check-published", "published")?;
+    }
+    if fault == "witness-log-oversized" {
+        job_log.push_str(&"x".repeat(4 * 1024 * 1024 + 1));
+    }
+    let mut job = json!({"id":1000,"name":"publish-r2","run_id":101,"head_sha":f.sha,"status":"completed","conclusion":"success"});
+    match fault {
+        "witness-job-name" => job["name"] = json!("attacker-publish"),
+        "witness-job-run" => job["run_id"] = json!(100),
+        "witness-job-sha" => job["head_sha"] = json!("f".repeat(40)),
+        "witness-job-failed" => job["conclusion"] = json!("failure"),
+        _ => (),
+    }
+    let jobs = if fault == "witness-job-duplicate" {
+        json!({"total_count":2,"jobs":[job,job]})
+    } else {
+        json!({"total_count":1,"jobs":[job]})
+    };
+    let mut state: Value = serde_json::from_slice(&fs::read(&f.state)?)?;
+    state["repository"] = json!(REPO);
+    let mut blob = Sha1::new();
+    blob.update(format!("blob {}\0", config.len()));
+    blob.update(config.as_bytes());
+    let blob_hash = blob
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    state["tree"].as_array_mut().unwrap().push(json!({"path":".github/remnifold-distribution.json","type":"blob","mode":"100644","sha":if fault=="config-blob"{"0".repeat(40)}else{blob_hash}}));
+    state["r2"] = json!({"config":config,"latestRun":latest,"publicationRun":publication,"statuses":if fault=="anchor-missing"{json!([])}else{json!([anchor])},"jobs":jobs,"jobLog":job_log,"logUnavailable":fault=="witness-log-gone","legacyGh":fault=="witness-legacy-gh","rejectEscapeFlag":fault=="witness-gh-unknownflag"});
+    fs::write(&f.state, serde_json::to_vec(&state)?)?;
+    let mut settings: Value = serde_json::from_slice(&fs::read(&f.config)?)?;
+    settings["localPlugin"]["repository"] = json!(REPO);
+    fs::write(&f.config, serde_json::to_vec(&settings)?)?;
+    if bootstrap {
+        bootstrap_case(&f, fault, scenarios)?;
+        server.secure_requests()?;
+        return Ok(());
+    }
+    let before = f.snapshot()?;
+    if fault == "success"
+        || fault == "legacy-success"
+        || fault == "recovery"
+        || fault == "witness-legacy-gh"
+    {
+        f.success("--check-published", "published")?;
+        ensure!(
+            before == f.snapshot()? && !f.app().exists(),
+            "R2 preflight mutated installation"
+        );
+        if fault == "recovery" {
+            fs::create_dir_all(f.app().join("versions/.incoming-interrupted"))?;
+            fs::write(
+                f.app().join("versions/.incoming-interrupted/partial"),
+                b"partial",
+            )?;
+            fs::create_dir_all(f.app().join("bin"))?;
+            fs::write(f.app().join("bin/.remnifold-interrupted.old"), b"old")?;
+        }
+        let first = f.run("--apply", None, false)?;
+        ensure!(
+            first["exitCode"] == 0
+                && first["status"] == "installed"
+                && first["restartRequired"] == false,
+            "first install result: {first}"
+        );
+        f.installed()?;
+        if fault == "recovery" {
             ensure!(
-                before == f.snapshot()? && !f.app().exists(),
-                "R2 preflight mutated installation"
-            );
-            if fault == "recovery" {
-                // 中断した前回の導入の残り（展開途中の版・退避した旧実行ファイル）があっても導入でき、
-                // 退避した旧実行ファイルは片付ける。
-                fs::create_dir_all(f.app().join("versions/.incoming-interrupted"))?;
-                fs::write(
-                    f.app().join("versions/.incoming-interrupted/partial"),
-                    b"partial",
-                )?;
-                fs::create_dir_all(f.app().join("bin"))?;
-                fs::write(f.app().join("bin/.remnifold-interrupted.old"), b"old")?;
-            }
-            let first = f.run("--apply", None, false)?;
-            // 初回の導入では置き換える実行ファイルが無いので、再起動は不要と返す。
-            ensure!(
-                first["exitCode"] == 0
-                    && first["status"] == "installed"
-                    && first["restartRequired"] == false,
-                "first install result: {first}"
-            );
-            f.installed()?;
-            if fault == "recovery" {
-                ensure!(
-                    !f.app().join("bin/.remnifold-interrupted.old").exists(),
-                    "retired executable left behind"
-                );
-            }
-            let receipt: Value = serde_json::from_slice(&fs::read(
-                f.app()
-                    .join("receipts")
-                    .join(format!("verified-{}-{target}.json", f.sha)),
-            )?)?;
-            ensure!(
-                receipt["schema"] == 2
-                    && receipt["transport"] == "r2"
-                    && receipt["manifestSha256"] == manifest_hash
-                    && receipt["archiveSha256"] == asset_hash
-                    && receipt["nativeManifestSha256"] == native_hash
-                    && receipt["witnessRunId"] == 101
-                    && receipt["witnessRunAttempt"] == 1
-                    && receipt["witnessJobId"] == 1000,
-                "R2 receipt omitted trusted identity"
-            );
-            f.success("--apply", "already-current")?;
-            if fault == "success" {
-                install_scenarios(&f, scenarios)?;
-            }
-            let http_count = server.calls.lock().unwrap().len();
-            let gh_count = f.calls()?.len();
-            f.edit_state("historyUnavailable", json!(true))?;
-            f.edit_state("r2", json!({}))?; // config/history inaccessible; receipt must suffice.
-            server.shutdown();
-            f.success("--verify-only", "verified")?;
-            if let Some(migration) = &migration {
-                let http = reqwest::blocking::Client::builder()
-                    .no_proxy()
-                    .timeout(Duration::from_secs(30))
-                    .build()?;
-                verify_migration_state(&f, migration, endpoint.unwrap(), &http)?;
-            }
-            ensure!(
-                server.calls.lock().unwrap().len() == http_count,
-                "receipt verification requested R2"
-            );
-            ensure!(
-                !f.calls()?.iter().skip(gh_count).any(|c| c["args"]
-                    .to_string()
-                    .contains("actions/")
-                    || c["args"].to_string().contains("statuses")
-                    || c["args"].to_string().contains("distribution.json")),
-                "receipt verification requested publication evidence"
-            );
-        } else {
-            let result = f.run("--apply", None, false)?;
-            if fault == "witness-gh-unknownflag" {
-                ensure!(
-                    f.calls()?
-                        .iter()
-                        .filter(|c| c["args"].to_string().contains("actions/jobs/"))
-                        .count()
-                        == 1,
-                    "unknown GitHub log flag retried with weaker options"
-                );
-            }
-            let expected_code = match fault {
-                "config-blob" => "INVALID_DISTRIBUTION_CONFIG",
-                "anchor-missing" => "R2_ANCHOR_MISSING",
-                "anchor-creator" | "anchor-hash" => "R2_ANCHOR_MISMATCH",
-                "manifest-tamper" => "R2_MANIFEST_DIGEST_MISMATCH",
-                "archive-tamper" | "size" => "R2_ARCHIVE_DIGEST_MISMATCH",
-                "binary-tamper" => "PACKAGE_HASH_MISMATCH",
-                "native-hash" => "R2_NATIVE_MANIFEST_DIGEST_MISMATCH",
-                "run-id"
-                | "run-attempt"
-                | "run-commit"
-                | "run-target"
-                | "run-path"
-                | "run-workflow"
-                | "run-repository-id"
-                | "run-head-repository-id" => "R2_PUBLICATION_CI_MISMATCH",
-                "latest-failed" => "RELEASE_CI_NOT_SUCCESSFUL",
-                "missing-target" | "duplicate-target" | "unsafe-key" => "INVALID_R2_MANIFEST",
-                "index-commit" | "index-attempt" => "INVALID_R2_INDEX",
-                "schema-cross" => "R2_RELEASE_IDENTITY_MISMATCH",
-                "redirect" | "index-missing" | "archive-missing" => "R2_DOWNLOAD_FAILED",
-                "same-version" => "INSTALLED_VERSION_CONTENT_MISMATCH",
-                "witness-log-gone" | "witness-log-oversized" => "R2_WITNESS_LOG_UNAVAILABLE",
-                "witness-gh-unknownflag" => "R2_WITNESS_LOG_UNAVAILABLE",
-                name if name.starts_with("witness-job-") => "R2_WITNESS_JOB_MISMATCH",
-                name if name.starts_with("witness-") => "R2_WITNESS_MISMATCH",
-                _ => anyhow::bail!("unknown R2 rejection fixture"),
-            };
-            if ["archive-tamper", "archive-missing", "size"].contains(&fault) {
-                let checked = f.run("--check-published", None, false)?;
-                ensure!(
-                    checked["exitCode"] == 1
-                        && checked["code"] == expected_code
-                        && before == f.snapshot()?
-                        && f.adds()? == 0,
-                    "R2 invalid archive accepted by preflight ({fault}): {checked}"
-                );
-            }
-            ensure!(
-                result["exitCode"] == 1
-                    && result["code"] == expected_code
-                    && before == f.snapshot()?
-                    && f.adds()? == 0,
-                "R2 invalid publication changed installation ({fault}): {result}"
+                !f.app().join("bin/.remnifold-interrupted.old").exists(),
+                "retired executable left behind"
             );
         }
+        let receipt: Value = serde_json::from_slice(&fs::read(
+            f.app()
+                .join("receipts")
+                .join(format!("verified-{}-{target}.json", f.sha)),
+        )?)?;
+        ensure!(
+            receipt["schema"] == 2
+                && receipt["transport"] == "r2"
+                && receipt["manifestSha256"] == manifest_hash
+                && receipt["archiveSha256"] == asset_hash
+                && receipt["nativeManifestSha256"] == native_hash
+                && receipt["witnessRunId"] == 101
+                && receipt["witnessRunAttempt"] == 1
+                && receipt["witnessJobId"] == 1000,
+            "R2 receipt omitted trusted identity"
+        );
+        f.success("--apply", "already-current")?;
+        if fault == "success" {
+            install_scenarios(&f, scenarios)?;
+        }
+        let http_count = server.calls.lock().unwrap().len();
+        let gh_count = f.calls()?.len();
+        f.edit_state("historyUnavailable", json!(true))?;
+        f.edit_state("r2", json!({}))?;
+        server.shutdown();
+        f.success("--verify-only", "verified")?;
+        if let Some(migration) = &migration {
+            let http = reqwest::blocking::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(30))
+                .build()?;
+            verify_migration_state(&f, migration, endpoint.unwrap(), &http)?;
+        }
+        ensure!(
+            server.calls.lock().unwrap().len() == http_count,
+            "receipt verification requested R2"
+        );
         ensure!(
             !f.calls()?
                 .iter()
-                .any(|c| c["args"].to_string().contains("artifacts")),
-            "R2 downgraded to legacy artifact transport"
+                .skip(gh_count)
+                .any(|c| c["args"].to_string().contains("actions/")
+                    || c["args"].to_string().contains("statuses")
+                    || c["args"].to_string().contains("distribution.json")),
+            "receipt verification requested publication evidence"
         );
-        server.secure_requests()?;
-        scenarios.push(Box::leak(format!("r2-{fault}").into_boxed_str()));
+    } else {
+        let result = f.run("--apply", None, false)?;
+        if fault == "witness-gh-unknownflag" {
+            ensure!(
+                f.calls()?
+                    .iter()
+                    .filter(|c| c["args"].to_string().contains("actions/jobs/"))
+                    .count()
+                    == 1,
+                "unknown GitHub log flag retried with weaker options"
+            );
+        }
+        let expected_code = match fault {
+            "config-blob" => "INVALID_DISTRIBUTION_CONFIG",
+            "anchor-missing" => "R2_ANCHOR_MISSING",
+            "anchor-creator" | "anchor-hash" => "R2_ANCHOR_MISMATCH",
+            "manifest-tamper" => "R2_MANIFEST_DIGEST_MISMATCH",
+            "archive-tamper" | "size" => "R2_ARCHIVE_DIGEST_MISMATCH",
+            "binary-tamper" => "PACKAGE_HASH_MISMATCH",
+            "native-hash" => "R2_NATIVE_MANIFEST_DIGEST_MISMATCH",
+            "run-id"
+            | "run-attempt"
+            | "run-commit"
+            | "run-target"
+            | "run-path"
+            | "run-workflow"
+            | "run-repository-id"
+            | "run-head-repository-id" => "R2_PUBLICATION_CI_MISMATCH",
+            "latest-failed" => "RELEASE_CI_NOT_SUCCESSFUL",
+            "missing-target" | "duplicate-target" | "unsafe-key" => "INVALID_R2_MANIFEST",
+            "index-commit" | "index-attempt" => "INVALID_R2_INDEX",
+            "schema-cross" => "R2_RELEASE_IDENTITY_MISMATCH",
+            "redirect" | "index-missing" | "archive-missing" => "R2_DOWNLOAD_FAILED",
+            "same-version" => "INSTALLED_VERSION_CONTENT_MISMATCH",
+            "witness-log-gone" | "witness-log-oversized" => "R2_WITNESS_LOG_UNAVAILABLE",
+            "witness-gh-unknownflag" => "R2_WITNESS_LOG_UNAVAILABLE",
+            name if name.starts_with("witness-job-") => "R2_WITNESS_JOB_MISMATCH",
+            name if name.starts_with("witness-") => "R2_WITNESS_MISMATCH",
+            _ => anyhow::bail!("unknown R2 rejection fixture"),
+        };
+        if ["archive-tamper", "archive-missing", "size"].contains(&fault) {
+            let checked = f.run("--check-published", None, false)?;
+            ensure!(
+                checked["exitCode"] == 1
+                    && checked["code"] == expected_code
+                    && before == f.snapshot()?
+                    && f.adds()? == 0,
+                "R2 invalid archive accepted by preflight ({fault}): {checked}"
+            );
+        }
+        ensure!(
+            result["exitCode"] == 1
+                && result["code"] == expected_code
+                && before == f.snapshot()?
+                && f.adds()? == 0,
+            "R2 invalid publication changed installation ({fault}): {result}"
+        );
     }
+    ensure!(
+        !f.calls()?
+            .iter()
+            .any(|c| c["args"].to_string().contains("artifacts")),
+        "R2 downgraded to legacy artifact transport"
+    );
+    server.secure_requests()?;
+    scenarios.push(Box::leak(format!("r2-{fault}").into_boxed_str()));
     Ok(())
 }
 fn native_state_command(
@@ -1557,6 +1611,7 @@ pub fn run(
     binary: &Path,
     archive: &Path,
     previous_archive: Option<&Path>,
+    focus: Option<&str>,
 ) -> Result<()> {
     run_suite(
         repo,
@@ -1565,11 +1620,11 @@ pub fn run(
         binary,
         archive,
         previous_archive,
-        false,
+        focus.map_or(Suite::Full, Suite::Focus),
     )
 }
 pub fn bootstrap_tests(repo: &Path, work: &Path, binary: &Path, archive: &Path) -> Result<()> {
-    run_suite(repo, None, work, binary, archive, None, true)
+    run_suite(repo, None, work, binary, archive, None, Suite::Bootstrap)
 }
 
 #[cfg(test)]
@@ -1617,7 +1672,6 @@ mod bootstrap_shell_contract {
             ("0", "0", "false", "1.0.17", vec![]),
             ("0", "0", "truncated", "1.0.20", vec![]),
         ] {
-            // 検証済みアーカイブ以降だけを実行し、実バイナリ・Codex・通信を呼ばない。
             let script = format!(
                 "set -euo pipefail\napply=$1; download_only=$2; capability=$3\nversion=$4; commit=authenticated-release-commit\nsession='/private/work root'\narchive=verified.tar.gz\nbinary='/private/verified binary'\nquery() {{ [ \"$1\" = \"git/trees/$commit?recursive=1\" ]; [ \"$capability\" != truncated ] || fail 'subprocess failed (diagnostics retained)'; value=$capability; }}\nfail() {{ printf '%s\\n' \"Bootstrap rejected: $1\" >&2; exit 1; }}\nrun_bound() {{ shift 3; printf 'CALL'; printf '<%s>' \"$@\"; printf '\\n'; }}\nif [ \"$download_only\" = 1 ]; then{download_guard}\n{delegation}"
             );
@@ -1696,7 +1750,7 @@ fn run_suite(
     binary: &Path,
     archive: &Path,
     previous_archive: Option<&Path>,
-    bootstrap_only: bool,
+    mode: Suite,
 ) -> Result<()> {
     validate_work_root(repo, work)?;
     safe_path(binary)?;
@@ -1708,7 +1762,6 @@ fn run_suite(
     let package = unpack(archive, &root.join("published"))?;
     let input_archive = archive.to_path_buf();
     let input_sha256 = hash(&fs::read(archive)?);
-    // リポジトリと公開済み原本の版は保ち、隔離fixtureの版だけを変えて実際の更新を検証する。
     let source_build: Value =
         serde_json::from_slice(&fs::read(package.join("native-build.json"))?)?;
     let version_parts = source_build["version"]
@@ -1868,7 +1921,6 @@ fn run_suite(
             )?,
         )?;
         Ok(Fixture {
-            legacy_temp: false,
             root: directory.clone(),
             home,
             work: directory.join("work"),
@@ -1880,97 +1932,35 @@ fn run_suite(
             expected: expected.clone(),
         })
     };
-    let mut scenarios = Vec::new();
-    if bootstrap_only {
-        r2_cases(
-            &fixture,
-            &package,
-            archive,
-            target,
-            None,
-            None,
-            &mut scenarios,
-            true,
-        )?;
-        println!("Native bootstrap contracts: {} passed", scenarios.len());
+    let r2 = R2Input {
+        make: &fixture,
+        package: &package,
+        archive,
+        target,
+        previous: None,
+        endpoint: None,
+        bootstrap: false,
+    };
+    let bootstrap = R2Input {
+        bootstrap: true,
+        ..r2
+    };
+    if matches!(mode, Suite::Bootstrap) {
+        let (passed, _) = run_scenarios(&r2_scenarios(bootstrap))?;
+        println!("Native bootstrap contracts: {} passed", passed.len());
         return Ok(());
     }
-    if std::env::var_os("REMNIFOLD_UPDATER_R2_FOCUS").is_some() {
-        r2_cases(
-            &fixture,
-            &package,
-            archive,
-            target,
-            None,
-            None,
-            &mut scenarios,
-            false,
-        )?;
-        ensure!(!scenarios.is_empty(), "unknown focused R2 scenario");
+    if let Suite::Focus(wanted) = mode {
+        let mut focused = r2_scenarios(r2);
+        focused.retain(|scenario| scenario.label.strip_prefix("r2-") == Some(wanted));
+        ensure!(!focused.is_empty(), "unknown focused R2 scenario: {wanted}");
+        let (passed, _) = run_scenarios(&focused)?;
         println!(
             "Focused R2 diagnostic: {} passed; full updater contracts were not run",
-            scenarios.len()
+            passed.len()
         );
         return Ok(());
     }
-    root_boundary_cases(&root, binary, archive)?;
-    scenarios.push("codex-and-plugin-root-overlap-rejected-before-write");
-    // 廃止した Codex プラグイン更新コマンドは、固定の失敗コードで install を案内し、何も書かない。
-    let retired = fixture("retired-commands", &package, false, "source", "")?;
-    for name in ["plugin-update", "plugin-bootstrap"] {
-        let output = Command::new(binary)
-            .args([name, "--version", version])
-            .env("REMNIFOLD_HOME", &retired.home)
-            .env("CODEX_HOME", &retired.home)
-            .output()?;
-        let result: Value = serde_json::from_slice(&output.stdout)?;
-        ensure!(
-            output.status.code() == Some(1)
-                && result["code"] == "USE_REMNIFOLD_INSTALL"
-                && !retired.app().exists(),
-            "{name} was not retired: {result}"
-        );
-    }
-    scenarios.push("retired-codex-plugin-commands-point-to-install");
-    // 作業ルートが導入先の中、または導入先を含む場合は、外部照会や書込みの前に拒否する。
-    for (name, inside) in [
-        ("reject-work-inside-app", true),
-        ("reject-app-inside-work", false),
-    ] {
-        let isolated = fixture(name, &package, false, "source", "")?;
-        let work = if inside {
-            isolated.app().join("must-not-be-created")
-        } else {
-            isolated.home.clone()
-        };
-        let before = isolated.snapshot()?;
-        let result = isolated.run("--apply", Some(&work), false)?;
-        ensure!(
-            result["code"] == "INVALID_WORK_ROOT"
-                && result["exitCode"] == 1
-                && before == isolated.snapshot()?
-                && isolated.calls()?.is_empty()
-                && (!inside || !work.exists()),
-            "unsafe work root accepted: {result}"
-        );
-        scenarios.push(name);
-    }
-    let linked = fixture("reject-linked-work-root", &package, false, "source", "")?;
-    let real = linked.root.join("real-work");
-    fs::create_dir(&real)?;
-    let alias = linked.root.join("linked-work");
-    directory_link(&real, &alias)?;
-    let before = linked.snapshot()?;
-    let result = linked.run("--apply", Some(&alias.join("work")), false)?;
-    ensure!(
-        result["code"] == "LINK_PATH_REJECTED"
-            && result["exitCode"] == 1
-            && linked.snapshot()? == before
-            && linked.calls()?.is_empty()
-            && !real.join("work").exists(),
-        "linked work ancestor was followed: {result}"
-    );
-    scenarios.push("linked-work-root-rejected-before-mutation");
     let mut worker = if previous_archive.is_some() {
         Some(start_fixture(
             repo,
@@ -1984,30 +1974,99 @@ fn run_suite(
         unpack(input, &root.join("previous-native-migration-input"))?;
     }
     let previous = root.join("previous-native-migration-input/remnifold");
-    r2_cases(
-        &fixture,
-        &package,
-        archive,
-        target,
-        previous.is_dir().then_some(previous.as_path()),
-        worker.as_ref().map(|w| w.base_url.as_str()),
-        &mut scenarios,
-        false,
-    )?;
-    r2_cases(
-        &fixture,
-        &package,
-        archive,
-        target,
-        None,
-        None,
-        &mut scenarios,
-        true,
-    )?;
+    let mut suite = vec![
+        Scenario::new(
+            "codex-and-plugin-root-overlap-rejected-before-write",
+            |scenarios| {
+                root_boundary_cases(&root, binary, archive)?;
+                scenarios.push("codex-and-plugin-root-overlap-rejected-before-write");
+                Ok(())
+            },
+        ),
+        Scenario::new(
+            "retired-codex-plugin-commands-point-to-install",
+            |scenarios| {
+                let retired = fixture("retired-commands", &package, false, "source", "")?;
+                for name in ["plugin-update", "plugin-bootstrap"] {
+                    let output = Command::new(binary)
+                        .args([name, "--version", version])
+                        .env("REMNIFOLD_HOME", &retired.home)
+                        .env("CODEX_HOME", &retired.home)
+                        .output()?;
+                    let result: Value = serde_json::from_slice(&output.stdout)?;
+                    ensure!(
+                        output.status.code() == Some(1)
+                            && result["code"] == "USE_REMNIFOLD_INSTALL"
+                            && !retired.app().exists(),
+                        "{name} was not retired: {result}"
+                    );
+                }
+                scenarios.push("retired-codex-plugin-commands-point-to-install");
+                Ok(())
+            },
+        ),
+    ];
+    for (name, inside) in [
+        ("reject-work-inside-app", true),
+        ("reject-app-inside-work", false),
+    ] {
+        let fixture = &fixture;
+        let package = &package;
+        suite.push(Scenario::new(name, move |scenarios| {
+            let isolated = fixture(name, package, false, "source", "")?;
+            let work = if inside {
+                isolated.app().join("must-not-be-created")
+            } else {
+                isolated.home.clone()
+            };
+            let before = isolated.snapshot()?;
+            let result = isolated.run("--apply", Some(&work), false)?;
+            ensure!(
+                result["code"] == "INVALID_WORK_ROOT"
+                    && result["exitCode"] == 1
+                    && before == isolated.snapshot()?
+                    && isolated.calls()?.is_empty()
+                    && (!inside || !work.exists()),
+                "unsafe work root accepted: {result}"
+            );
+            scenarios.push(name);
+            Ok(())
+        }));
+    }
+    suite.push(Scenario::new(
+        "linked-work-root-rejected-before-mutation",
+        |scenarios| {
+            let linked = fixture("reject-linked-work-root", &package, false, "source", "")?;
+            let real = linked.root.join("real-work");
+            fs::create_dir(&real)?;
+            let alias = linked.root.join("linked-work");
+            directory_link(&real, &alias)?;
+            let before = linked.snapshot()?;
+            let result = linked.run("--apply", Some(&alias.join("work")), false)?;
+            ensure!(
+                result["code"] == "LINK_PATH_REJECTED"
+                    && result["exitCode"] == 1
+                    && linked.snapshot()? == before
+                    && linked.calls()?.is_empty()
+                    && !real.join("work").exists(),
+                "linked work ancestor was followed: {result}"
+            );
+            scenarios.push("linked-work-root-rejected-before-mutation");
+            Ok(())
+        },
+    ));
+    suite.extend(r2_scenarios(R2Input {
+        previous: previous.is_dir().then_some(previous.as_path()),
+        endpoint: worker.as_ref().map(|w| w.base_url.as_str()),
+        ..r2
+    }));
+    suite.extend(r2_scenarios(bootstrap));
+    let (scenarios, durations) = run_scenarios(&suite)?;
+    drop(suite);
     fs::write(
         root.join("local-plugin-update-validation.json"),
         serde_json::to_vec_pretty(
-            &json!({"passed":true,"runtime":"native CLI fixtures","nodeOnPath":false,"inputArchive":{"path":input_archive,"sha256":input_sha256,"version":source_build["version"],"sourceCommit":source_build["sourceCommit"]},"fixtureArchive":{"path":archive,"sha256":hash(&fs::read(archive)?),"version":version,"sourceCommit":sha,"executableBytesUnchanged":true},"files":expected.len(),"scenarios":scenarios,"workRoot":root}),
+            &json!({"passed":true,"runtime":"native CLI fixtures","nodeOnPath":false,"inputArchive":{"path":input_archive,"sha256":input_sha256,"version":source_build["version"],"sourceCommit":source_build["sourceCommit"]},"fixtureArchive":{"path":archive,"sha256":hash(&fs::read(archive)?),"version":version,"sourceCommit":sha,"executableBytesUnchanged":true},"files":expected.len(),"scenarios":scenarios,"durations":durations,"workRoot":root}),
         )?,
     )?;
     println!("Updater contracts: {} passed", scenarios.len());
@@ -2017,10 +2076,7 @@ fn run_suite(
     Ok(())
 }
 
-// 作業ルートは絶対パスで、リポジトリ・プラグイン・Codex home の外にあればよい。
-// 特定のドライブやフォルダ構成を前提にせず、どの利用者・CI ランナーでも同じ条件で検証する。
 pub fn validate_work_root(repo: &Path, work: &Path) -> Result<()> {
-    // Windows のパス比較用キー（区切りを / に揃え、大小文字と `\\?\` 接頭辞の違いを無視する）。
     #[cfg(windows)]
     fn key(path: &Path) -> String {
         let value = path.to_string_lossy().replace('\\', "/").to_lowercase();
@@ -2075,7 +2131,6 @@ pub fn validate_work_root(repo: &Path, work: &Path) -> Result<()> {
         "updater fixture work root overlaps repository"
     );
     let mut protected = Vec::new();
-    // Remnifold 自身の設定・状態（REMNIFOLD_HOME または OS 標準の場所）も作業ルートと重ねない。
     let roots = crate::paths::Roots::current();
     protected.push(roots.config);
     protected.push(roots.state);

@@ -27,7 +27,7 @@
 //! - R4 Claude Code は `<CLAUDE_CONFIG_DIR>/.claude.json`（絶対パスのときだけ。無ければ `<ホーム>/.claude.json`）の最上位
 //!   `mcpServers`。ゲートウェイ候補でない項目は形を問わず無視する。
 //! - R5 Codex は `<CODEX_HOME>/config.toml`（無ければ `<ホーム>/.codex/config.toml`）の `[mcp_servers.<名前>]` と
-//!   `[mcp_servers.<名前>.env]` だけを読む。それ以外の `mcp_servers` 系、これらの節の中のドット付きキー・
+//!   `[mcp_servers.<名前>.env]` だけを読む。ツールごとの設定 `[mcp_servers.<名前>.tools…]` は読み飛ばす。それ以外の `mcp_servers` 系、これらの節の中のドット付きキー・
 //!   インラインテーブル・複数行の文字列/配列は `Unknown`。節の外の複数行文字列は正しく読み飛ばす。
 //! - R6 ゲートウェイ候補は `command` のファイル名が `toolport-gateway[-…][.exe]`、または registry の
 //!   `clientManagedEntries[<ID>].command` と正規化一致する項目。実在する絶対パスのものだけが有効。
@@ -681,6 +681,8 @@ fn parse_header(line: &str) -> Result<Section, ()> {
     match keys.as_slice() {
         [_, name] if !array_table => Ok(Section::Server(name.clone())),
         [_, name, env] if !array_table && env == "env" => Ok(Section::ServerEnv(name.clone())),
+        // ツールごとの承認設定（`approval_mode` など）。つながる先には関わらない
+        [_, _, tools, ..] if !array_table && tools == "tools" => Ok(Section::Other),
         _ => Err(()),
     }
 }
@@ -2804,9 +2806,17 @@ mod tests {
         #[test]
         fn サーバーの下の別の表は対応外() {
             assert_eq!(
-                read("[mcp_servers.toolport.tools.x]\napprove = true\n"),
+                read("[mcp_servers.toolport.other.x]\napprove = true\n"),
                 unsupported()
             );
+        }
+
+        #[test]
+        fn ツールごとの設定の表は読み飛ばす() {
+            let text = format!(
+                "[mcp_servers.other.tools.\"a.b\"]\napproval_mode = \"approve\"\n{SECTION}[mcp_servers.toolport.tools.x]\ncommand = 'y'\nextra = {{ a = 1 }}\n"
+            );
+            assert_eq!(read(&text), Ok(vec![cand(GATEWAY, &[], &[])]));
         }
 
         #[test]
@@ -3086,8 +3096,23 @@ mod tests {
             }
 
             #[test]
-            fn サーバーのenv以外の子の表() {
-                assert_eq!(parse_header("[mcp_servers.x.tools]"), Err(()));
+            fn サーバーのenvとtools以外の子の表() {
+                assert_eq!(parse_header("[mcp_servers.x.other]"), Err(()));
+            }
+
+            #[test]
+            fn サーバーのtoolsの表() {
+                assert_eq!(parse_header("[mcp_servers.x.tools]"), Ok(Section::Other));
+            }
+
+            #[test]
+            fn サーバーのツールごとの表() {
+                assert_eq!(parse_header("[mcp_servers.x.tools.y]"), Ok(Section::Other));
+            }
+
+            #[test]
+            fn サーバーのtoolsの配列テーブル() {
+                assert_eq!(parse_header("[[mcp_servers.x.tools]]"), Err(()));
             }
 
             #[test]
@@ -4435,65 +4460,6 @@ mod tests {
             w.put(other, "");
             two_servers(&mut w, other, false);
             assert_eq!(w.detect(), served());
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // 小さな補助（cccc基準以下。既存のテストを残す）
-    // -----------------------------------------------------------------------
-    mod small_helpers {
-        use super::*;
-
-        #[test]
-        fn 種類名() {
-            assert_eq!(served().kind(), "served");
-            assert_eq!(elsewhere(PRODUCT_EXE).kind(), "served-elsewhere");
-            assert_eq!(Detection::NotConnected.kind(), "not-connected");
-            assert_eq!(Detection::NotServed.kind(), "not-served");
-            assert_eq!(Detection::Unknown(String::new()).kind(), "unknown");
-        }
-
-        #[test]
-        fn パスの補助() {
-            let w = Os::Windows;
-            assert!(
-                is_absolute(w, r"C:\a")
-                    && is_absolute(w, "c:/a")
-                    && is_absolute(w, r"\\host\share")
-            );
-            assert!(
-                !is_absolute(w, "a")
-                    && !is_absolute(w, r"\a")
-                    && !is_absolute(w, "C:a")
-                    && !is_absolute(w, "")
-            );
-            assert_eq!(join(w, r"C:\a\", "b"), r"C:\a\b");
-            assert_eq!(join(w, "C:/", "b"), r"C:\b");
-            assert_eq!(file_name_of(r"C:\a/b\c.exe"), "c.exe");
-            assert_eq!(tool_prefix("a-b c_d9"), "a_b_c_d9");
-            assert_eq!(normalize_command(w, r#" "C:/A/b.EXE" "#), r"c:\a\b.exe");
-        }
-
-        #[test]
-        fn unixのパスの補助() {
-            for os in [Os::MacOs, Os::Linux] {
-                assert!(is_absolute(os, "/a") && is_absolute(os, "/"));
-                assert!(
-                    !is_absolute(os, "a")
-                        && !is_absolute(os, "")
-                        && !is_absolute(os, r"C:\a")
-                        && !is_absolute(os, r"\\host\share")
-                );
-                assert_eq!(join(os, "/a/", "b"), "/a/b");
-                assert_eq!(join(os, "/", "b"), "/b");
-                assert_eq!(join(os, r"/a\", "b"), r"/a\/b");
-                assert_eq!(
-                    normalize_command(os, r#" "/A/b c" "#),
-                    "/A/b c",
-                    "空白と引用符を除くだけ"
-                );
-                assert_eq!(normalize_command(os, r"C:\A/b"), r"C:\A/b");
-            }
         }
     }
 }

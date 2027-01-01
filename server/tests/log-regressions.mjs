@@ -1,9 +1,6 @@
-// 実行: cargo xtask server-test
-// 認証済み Worker API、全 migration 適用済み SQLite、非同期完了を通す統合検証。
 import test, { assert } from "./support/test.mjs";
 import worker from "../src/index.ts";
 import { checkpoint, embedding, fixture, migrations, output, scenarioWithLogs as scenario } from "./worker-fixture.mjs";
-// 15分cronの確認は、抽出の拾い直し（毎時15分・45分の枠）に当たらない固定時刻（毎時0分）で行う。
 const OUT_OF_EXTRACTION_SLOT = Date.UTC(2026, 5, 1, 0, 0);
 
 const scopeFilters = value => ({ AND: [{ key: "sm_scope", filterType: "metadata", value }] });
@@ -210,7 +207,6 @@ scenario("legacy polluted checkpoint retry removes synthetic facts and restores 
     id, container_tag, source_memory_id, subject, predicate, object,
     subject_key, predicate_key, object_key, is_exclusive, confidence, status, created_at, updated_at
   ) VALUES (?, 'memories', ?, 'Source', 'has', ?, 'source', 'has', ?, 1, 1, ?, ?, ?)`);
-  // 旧版checkpointのfactが元資料をsupersedeした永続状態を再現する。
   insertFact.run("original-source-fact", sourceId, "original evidence", "original evidence", "superseded", now, now);
   insertFact.run("polluted-checkpoint-fact", first.memoryId, "synthetic checkpoint claim", "synthetic checkpoint claim", "active", now, now);
   f.db.prepare(`INSERT INTO fact_relations (
@@ -313,7 +309,6 @@ scenario("late revision replacement rejects stale failure status update", async 
   const [id] = await f.seed(); let replacement;
   f.DB.hooks.run = (sql) => {
     if (!sql.includes("SET embedding_status = 'processing'")) return;
-    // 他の要求が新しい版を受理した直後に旧処理が失敗する順序を再現する。
     f.db.prepare("UPDATE memories SET topic_revision = 'replacement-revision', updated_at = '2099-01-01T00:00:00.000Z', enrichment_error = 'new revision state' WHERE id = ?").run(id);
     replacement = f.db.prepare("SELECT * FROM memories WHERE id = ?").get(id);
     throw new Error("injected-stale-processing-failure");
@@ -323,7 +318,6 @@ scenario("late revision replacement rejects stale failure status update", async 
   assert.deepEqual(f.db.prepare("SELECT * FROM memories WHERE id = ?").get(id), replacement);
   assert.ok(logs.some((entry) => entry.event === "memory_enrichment_failed" && entry.revision !== "replacement-revision"));
 });
-// AI が失敗した補強。シークレットと2100文字の列を含む例外で、保存・ログ・読み出しの各結果を別々に確かめる。
 async function failedEnrichment(f) {
   const [id] = await f.seed(); f.env.AI.run = async () => { throw new Error(`injected-ai-failure ${f.env.MEMORY_API_KEY} ${"x".repeat(2100)}`); };
   assert.equal((await f.api("/v4/enrich", { id })).status, 202); await f.drain();
@@ -408,7 +402,6 @@ for (const cron of ["0 18 * * *", "*/15 * * * *"]) scenario(`cron ${cron} outer 
   assert.ok(!JSON.stringify(logs).includes(f.env.MEMORY_API_KEY));
 });
 
-// DB/AI/Vectorizeの例外が縮退・削除・再試行の各経路へ届く場合を先に列挙して検証する。
 function providerFailure(f) { return new Error(`injected-provider-failure ${f.env.MEMORY_API_KEY} ${"x".repeat(2_500)}`); }
 function boundedDiagnostics(f, logs, event, count = 1) {
   const matches = logs.filter((entry) => entry.event === event);

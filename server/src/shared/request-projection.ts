@@ -1,7 +1,6 @@
 type ProjectionEdit = { start: number; end: number; text: string };
 type ProjectionOptions = { keepInvocation?: boolean };
 
-// 伝送用の説明と利用者の依頼を分ける。元の位置を保持し、capture IDの計算には使わない。
 export function requestProjectionEdits(value: unknown, { keepInvocation = false }: ProjectionOptions = {}) {
   const text = String(value || "");
   const edits: ProjectionEdit[] = [];
@@ -26,7 +25,6 @@ export function requestProjectionEdits(value: unknown, { keepInvocation = false 
   add(/\[\$([\w:-]+)\]\([^\r\n)]*\bSKILL\.md(?:[?#][^\r\n)]*)?\)/gi,
     (match) => keepInvocation ? `$${match[1]}` : "");
   if (!keepInvocation) {
-    // 裸の変数名・絶対パスは呼出しと区別できない。添付定義で名前を確認できた場合だけ除く。
     const names = [...text.matchAll(/<skill\b[^>]*>\s*<name>([\w:-]+)<\/name>\s*<path>/gi)].map((match) => match[1]!);
     for (const name of names) {
       const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

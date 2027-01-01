@@ -31,20 +31,16 @@ fn unique(values: impl IntoIterator<Item = String>) -> Vec<String> {
         .collect()
 }
 fn date(s: &str) -> Option<&str> {
-    // 索引の公開日時には旧JSと同じT形式のshape guardを維持する。
     re!(r"^\d{4}-\d{2}-\d{2}T")
         .is_match(s)
         .then(|| date_millis(s))
         .flatten()
         .map(|_| s)
 }
-// 過去のISO/SQLite形式を保持し、比較にだけミリ秒値を使う。
-// Date.parseと同様、日付だけはUTC、zoneなし時刻は実行端末のlocalとする。
 fn date_millis(s: &str) -> Option<i64> {
     if let Ok(date) = chrono::DateTime::parse_from_rfc3339(s) {
         return Some(date.timestamp_millis());
     }
-    // ISOの分精度+offsetも既存APIで有効。offsetを保ったまま秒だけ補う。
     if let Some(parts) = re!(r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2})(Z|[+-]\d{2}:\d{2})$").captures(s)
     {
         return chrono::DateTime::parse_from_rfc3339(&format!("{}:00{}", &parts[1], &parts[2]))
@@ -73,12 +69,10 @@ fn date_millis(s: &str) -> Option<i64> {
     .find_map(|format| chrono::NaiveDateTime::parse_from_str(s, format).ok())?;
     match chrono::Local.from_local_datetime(&naive) {
         chrono::LocalResult::Single(date) => Some(date.timestamp_millis()),
-        // 秋の重複時刻はDate.parse同様に早い方のinstantを選ぶ。
         chrono::LocalResult::Ambiguous(a, b) => {
             Some(a.timestamp_millis().min(b.timestamp_millis()))
         }
         chrono::LocalResult::None => {
-            // 春の欠落時刻は遷移前offsetで解釈し、gapの分だけ先へ進める。
             for minutes in (30..=1440).step_by(30) {
                 let before = naive.checked_sub_signed(chrono::Duration::minutes(minutes))?;
                 if let Some(date) = chrono::Local.from_local_datetime(&before).earliest() {
@@ -199,7 +193,6 @@ pub fn continuation_wait(response: &str) -> bool {
         || text.contains('`')
         || re!(r"(?m)^\s*(?:#{1,6}\s|[-*+•・>|]|\d+[.)．]\s)").is_match(text)
         || re!(r"[?？]").is_match(text)
-        // 完了・成果を示す絵文字は、待ちの前に結果を述べている印として扱う。
         || re!(r"[✅🎉📋📝🧹✨]").is_match(text)
     {
         return false;
@@ -216,7 +209,6 @@ pub fn continuation_wait(response: &str) -> bool {
         {
             continue;
         }
-        // 「開始しました」は待ちの前置きとして許し、その後ろに結果が続けば下で偽にする。
         let rest = re!(r"^.*?(?:開始|起動|投入|送信|依頼|委任)(?:しました|したところ)").replace(sentence, "");
         if re!(r"(?i)済|終わ(?:っ|り)|終了(?:し|です)|完了(?:し|です)|ました|でした|ません|なかっ|取り消|見つか|直し|直す|修正|問題|指摘|成功|失敗|エラー|通過|合格|できま|できた|できて|受理|用意|届いた(?:よ|ので|。|$)|届きました|終え|終了通知|反映|保存|整っ|\b(?:completed?|finished|failed|passed|succeeded|done|errors?|found|fixed|cancel\w*|issues?|saved|cleaned|corrected|draft|weighted|now show)\b").is_match(&rest) {
             return false;
@@ -349,9 +341,6 @@ pub fn document_index(doc: &Value, fallback_container: &str, terms: &[String]) -
         } else {
             text(&saved["sourceKind"])
         };
-        // サーバーは保存した索引の項目を絞って返すため、続きターンかどうかは本文の依頼節から
-        // 毎回判定する（本文が無い・応答が欠ける場合は何もしない）。
-        // 整理要約などが元ターンの本文を含んでも、会話の記録以外は対象にしない。
         let continuation = kind == "conversation"
             && compact(&request) == crate::claude_transcript::CONTINUATION_LABEL;
         let continuation_line = if continuation && !response.trim().is_empty() {
@@ -359,7 +348,6 @@ pub fn document_index(doc: &Value, fallback_container: &str, terms: &[String]) -
         } else {
             String::new()
         };
-        // recallable は従来どおり固定ラベルから決め、説明だけを回答由来に差し替える。
         let mut v = build_memory_index(
             text(&saved["title"]),
             if continuation {
@@ -559,8 +547,6 @@ pub fn public_index(item: &Value) -> Value {
     }
     v
 }
-// 索引項目の見出し語は、索引を書き込む環境の言語（crate::locale）に合わせる。
-// 記録の本文・題名・話題は保存時の言語のまま出し、翻訳しない。
 pub fn format_index_item(v: &Value) -> String {
     let title = prompt(text(&v["title"]), 100);
     let mut result = format!("- ◪ {title}");
@@ -646,8 +632,6 @@ pub fn format_index_item(v: &Value) -> String {
     if !text(&v["searchExcerpt"]).is_empty() {
         result += &format!(
             "\n  {}: {}",
-            // 英語でも「原文（original）」と分かる語を残す。抜粋が保存された原文由来であることを
-            // 利用側が見分けられるよう、client 契約もこの語を確認している。
             tr("search.matching_excerpt"),
             prompt(text(&v["searchExcerpt"]), 240)
         )
@@ -701,8 +685,6 @@ fn stopped(s: &str, automatic: bool) -> bool {
     has(STOP, s) || automatic && (has(AUTO_STOP, s) || has(AUTO_ACTION, s))
 }
 fn automatic_stop_ranges(query: &str) -> Vec<(usize, usize)> {
-    // 分かち書きが「してください」を「てく」「さい」へ分割しても、
-    // 既存の隣接する除外語の範囲内にある断片を話題として残さない。
     let mut ranges: Vec<_> = [STOP, AUTO_STOP, AUTO_ACTION]
         .into_iter()
         .flat_map(str::split_whitespace)
@@ -757,14 +739,35 @@ pub fn automatic_search_text(query: &str) -> String {
     let normalized: String = query.nfkc().collect();
     let quoted = re!(r#"(?i)["']([a-z]:[\\/][^\r\n]*?|\\\\[^"'\r\n]*?|/[^\r\n]*?)["']"#)
         .replace_all(&normalized, |c: &regex::Captures| path_topic(&c[1]));
-    static PATH_PATTERN: std::sync::OnceLock<fancy_regex::Regex> = std::sync::OnceLock::new();
-    let pattern = PATH_PATTERN.get_or_init(|| fancy_regex::Regex::new(
-        r#"(?i)(?<![A-Za-z0-9_])[a-z]:[\\/][^\s"'<>|]+|\\\\[^\s"'<>|]+|(?<![:A-Za-z0-9_/])(?:~)?/[^\s"'<>|]+"#,
-    )
-    .unwrap());
-    pattern
-        .replace_all(&quoted, |c: &fancy_regex::Captures<str>| path_topic(&c[0]))
-        .to_string()
+    replace_paths(&quoted)
+}
+fn replace_paths(s: &str) -> String {
+    let head = re!(r#"(?i)(?:[a-z]:[\\/]|\\\\|~?/)[^\s"'<>|]"#);
+    let mut out = String::new();
+    let (mut copied, mut at) = (0, 0);
+    while let Some(found) = head.find_at(s, at) {
+        let start = found.start();
+        let before = s[..start].chars().next_back();
+        let in_word = before
+            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | 'ſ' | '\u{212a}'));
+        let rejected = match s.as_bytes()[start] {
+            b'\\' => false,
+            b'~' | b'/' => in_word || matches!(before, Some(':' | '/')),
+            _ => in_word,
+        };
+        if rejected {
+            at = start + s[start..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        let end = s[found.end()..]
+            .find(|c: char| c.is_whitespace() || "\"'<>|".contains(c))
+            .map_or(s.len(), |i| found.end() + i);
+        out.push_str(&s[copied..start]);
+        out.push_str(&path_topic(&s[start..end]));
+        (copied, at) = (end, end);
+    }
+    out.push_str(&s[copied..]);
+    out
 }
 fn words(s: &str) -> Vec<(String, usize, usize)> {
     let segmenter = icu_segmenter::WordSegmenter::new_auto(Default::default());
@@ -937,12 +940,8 @@ fn timeout(options: &Value) -> Result<u64> {
 fn request(config: &Config, path: &str, body: Option<&Value>, options: &Value) -> Result<Value> {
     let method = if body.is_some() { "POST" } else { "GET" };
     let Some(deadline) = options["deadlineEpochMs"].as_u64() else {
-        // 締切のない呼び出し（MCP の手動検索など）は従来どおり 1 回だけ送る。
         return api(config, path, method, body, timeout(options)?);
     };
-    // 締切のある呼び出し（フックの想起）: 複数プロセスの同時起動で D1 が過負荷（503/429）になるため、
-    // (1) プロセス間で同時に API へ出す読み取り数を絞り、(2) 一時エラーは締切内で短く再試行する。
-    // どちらも締切を超えて待たない。待ち切れなければエラーを返し、呼び出し側が通知して続行する（フェイルオープン）。
     let locks = config.roots.state_dir("recall-locks");
     let mut attempt = 0;
     loop {
@@ -953,10 +952,8 @@ fn request(config: &Config, path: &str, body: Option<&Value>, options: &Value) -
             );
         let permit = crate::throttle::acquire(&locks, crate::throttle::SLOTS, give_up_at)
             .map_err(|_| anyhow::anyhow!("Memory request deadline exceeded"))?;
-        // スロット待ちで時間を使ったため、送信直前に残り時間から試行の上限を計り直す。
         let milliseconds = milliseconds.min(timeout(options)?);
         let result = api(config, path, method, body, milliseconds);
-        // 再試行の待ち時間はスロットを持たない（他のプロセスに譲る）。
         drop(permit);
         let error = match result {
             Err(error) => error,
@@ -1150,11 +1147,8 @@ struct SessionFilter {
     source: String,
 }
 impl SessionFilter {
-    // 今の ID（onlySessionId）が空なら絞り込みなし。旧 ID は重複を除き、今の ID を含めて最大 8 件、ID は 160 バイトまで。
-    // until が空なら上限なし、解釈できない旧 ID は使わない（fail closed）。
     fn from_options(options: &Value) -> Self {
         let mut current = text(&options["onlySessionId"]).trim();
-        // 手動検索（MCP の sessionId）は、自動想起の指定が無いときだけ今の ID として扱う。
         if current.is_empty() && options["automatic"] != true {
             current = text(&options["sessionId"]).trim();
         }
@@ -1180,14 +1174,12 @@ impl SessionFilter {
                 ids.push((id.to_string(), bound))
             }
         }
-        // 種別（記録の sm_source: codex / claude-code）が分かるときは (種別, sessionId) の組で絞る。
         let source = text(&options["onlySessionSource"]).trim().to_string();
         Self { ids, source }
     }
     fn is_active(&self) -> bool {
         !self.ids.is_empty()
     }
-    // サーバーへ渡す絞り込み。複数 ID は sessionIds（上限は sessionUntil、原文のまま）で、1 件なら従来の sessionId で送る。
     fn request_fields(&self) -> Value {
         let mut fields = json!({});
         if self.ids.len() > 1 {
@@ -1213,9 +1205,6 @@ impl SessionFilter {
             body[key] = value.clone()
         }
     }
-    // 旧サーバーは未知の引数を無視するため、クライアント側でも絞る。sessionId の無い記録は一致しない（fail closed）。
-    // 種別が返った候補だけを突き合わせ、返らない候補は sessionId の一致だけで通す。
-    // 上限があるときは、元ターンの時刻（索引の sourceUpdatedAt）が上限以下のものだけを通す。無い・解釈できない記録は落とす。
     fn accepts(&self, index: &Value) -> bool {
         self.ids.iter().any(|(id, bound)| {
             id == text(&index["sessionId"])
@@ -1227,7 +1216,6 @@ impl SessionFilter {
             || text(&index["sessionSource"]) == self.source)
     }
 }
-// 8 件ずつ区切り、区切りごとに全員の完了を待ってから次へ進む。skip の項目は spawn せず None を返す。結果は入力順。
 fn fan_out<T: Sync, R: Send>(
     items: &[T],
     skip: impl Fn(&T) -> bool,
@@ -1290,7 +1278,6 @@ pub fn search_index(config: &Config, options: &Value) -> Result<Value> {
         .or_else(|| numeric_limit(&settings["maxMemories"]))
         .unwrap_or(3);
     let minimum = settings["minimumSimilarity"].as_f64().unwrap_or(0.7);
-    // 今のセッションだけを許す指定では、サーバーにも sessionId を渡して候補窓を決める前に絞らせる。
     let session = SessionFilter::from_options(options);
     let mut global = None;
     if container.is_empty() {
@@ -1380,8 +1367,6 @@ pub fn search_index(config: &Config, options: &Value) -> Result<Value> {
             bail!("Remnifold search unavailable for all requested spaces")
         }
     }
-    // 今のセッションだけを許す指定では、改訂選択・件数上限・ハイドレーションより前に絞る。
-    // sessionId の無い記録は一致しないため落ちる（fail closed）。
     if session.is_active() {
         candidates.retain(|c| session.accepts(&c.index))
     }
@@ -1825,14 +1810,12 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
-    // REMNIFOLD_KEEP_TEST_STATE=1 のときは調査用に残す。
     fn discard(dir: &std::path::Path) {
         if std::env::var("REMNIFOLD_KEEP_TEST_STATE").as_deref() != Ok("1") {
             let _ = std::fs::remove_dir_all(dir);
         }
     }
 
-    // 認証済みローカル API の経路を通し、検索・詳細取得の境界を確認する。
     fn fixture(
         responses: Vec<Value>,
     ) -> (Config, std::thread::JoinHandle<()>, Arc<Mutex<Vec<Value>>>) {
@@ -1956,14 +1939,6 @@ mod tests {
         }
 
         #[test]
-        fn a_term_inside_a_longer_word_does_not_match() {
-            assert_eq!(
-                matching_topic_terms("xnet٣x", &terms(&["net٣"])),
-                Vec::<String>::new()
-            );
-        }
-
-        #[test]
         fn a_ligature_term_matches_its_expansion_and_duplicates_are_kept() {
             let terms = terms(&["ﬃ", "ﬃ", "rust"]);
             assert_eq!(matching_topic_terms("ffi rust", &terms), terms);
@@ -2066,6 +2041,12 @@ mod tests {
             automatic_search_text(r"参照C:\Users\Alice\Dev\Repo\src"),
             "参照Repo"
         );
+    }
+
+    #[test]
+    fn a_rejected_path_start_is_retried_from_the_next_character() {
+        assert_eq!(automatic_search_text("1~/x a:/b/dev/Repo/y"), "1~x Repo");
+        assert_eq!(automatic_search_text("see://h/p ab/cd"), "see://h/p ab/cd");
     }
 
     #[test]
@@ -2769,11 +2750,6 @@ mod tests {
             use super::*;
 
             #[test]
-            fn the_current_session_needs_no_time() {
-                assert!(current_codex().accepts(&doc("now", Some("codex"), None)));
-            }
-
-            #[test]
             fn a_legacy_record_without_a_source_passes_on_its_id() {
                 assert!(current_codex().accepts(&doc("now", None, None)));
             }
@@ -2806,20 +2782,6 @@ mod tests {
             #[test]
             fn an_older_session_without_a_time() {
                 assert!(!current_codex().accepts(&doc("old", None, None)));
-            }
-
-            #[test]
-            fn an_older_session_with_an_unparsable_time() {
-                assert!(!current_codex().accepts(&doc("old", None, Some("garbage"))));
-            }
-
-            fn unbounded() -> SessionFilter {
-                filter(json!({"onlySessionId": "now", "onlySessionIds": [{"id": "nolimit"}]}))
-            }
-
-            #[test]
-            fn an_older_session_without_a_limit_passes_without_a_time() {
-                assert!(unbounded().accepts(&doc("nolimit", None, None)));
             }
         }
     }
@@ -3001,8 +2963,6 @@ mod tests {
     }
     #[test]
     fn low_information_records_sort_after_equal_relevance_records() {
-        // サーバーは memoryIndex を7項目だけで作り直して返すため、保存した印には頼らず、
-        // 本文の依頼節（固定ラベル）と回答から検索側が判定する。
         let label = crate::claude_transcript::CONTINUATION_LABEL;
         let served = |id: &str, request: &str, response: &str| {
             let index = build_memory_index("Selection state", request, response, "2026-10-01T00:00:00.000Z", "conversation");

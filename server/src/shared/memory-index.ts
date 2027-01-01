@@ -1,4 +1,3 @@
-// 保存時と読出時で同じ索引を作る。要約を新しい事実として生成せず、原文への入口だけを残す。
 import { truncateUtf16 } from "./unicode-text.ts";
 import { projectRequestText } from "./request-projection.ts";
 
@@ -22,7 +21,6 @@ type MemoryDocument = {
 const INDEX_VERSION = 1;
 const compact = (value: unknown) => typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
 
-// 保存本文は保ち、索引に使う利用者の依頼だけを表示用に投影する。
 export function indexRequestText(value: unknown) {
   return projectRequestText(value)
     .replace(/<in-app-browser-context\b(?=[^>]*\bsource\s*=\s*["']ambient-ui-state["'])[^>]*>[\s\S]*?<\/in-app-browser-context\s*>/gi, "\n")
@@ -31,7 +29,6 @@ export function indexRequestText(value: unknown) {
       try { replies = JSON.parse(body); } catch { return wrapper; }
       if (!Array.isArray(replies) || !replies.length || !replies.every((reply) => reply &&
         typeof reply.question === "string" && reply.question.trim() && typeof reply.answer === "string")) return wrapper;
-      // 長い質問でも、利用者が実際に選んだ回答を索引の先頭に残す。
       return replies.map((reply) => `回答: ${compact(reply.answer)}（質問: ${compact(reply.question)}）`).join(" / ");
     });
 }
@@ -51,7 +48,6 @@ export function matchingTopicTerms(text: string, terms: string[]) {
   return terms.filter((value) => {
     const term = normalize(value);
     if (!/^[a-z\d ]+$/u.test(term)) return topic.includes(term);
-    // 語の断片は除外し、バージョン未指定の .NET と .NET8 は対応させる。
     const after = /\d$/u.test(term) ? /[a-z\d]/u : /[a-z]/u;
     for (let position = topic.indexOf(term); position !== -1; position = topic.indexOf(term, position + 1)) {
       if (!/[a-z\d]/u.test(topic[position - 1] || "") && !after.test(topic[position + term.length] || "")) return true;

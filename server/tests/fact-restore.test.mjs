@@ -1,6 +1,3 @@
-// 版付きの経路（replaceFacts・addMemory・PATCH・retryEnrichment・忘却・ハード削除）の復帰は、
-// 消える自分の排他的な事実と同じ (container, subject_key, predicate_key) の組だけを見直す。
-// 全件版（restoreUnsupportedFacts）との差分、連鎖、乱択、例外注入、版不一致、実行計画をAPI経由で確かめる。
 import test, { assert } from "./support/test.mjs";
 import { fixture, output, embedding } from "./worker-fixture.mjs";
 
@@ -17,7 +14,6 @@ function prng(seed) {
 const pick = (random, values) => values[Math.floor(random() * values.length)];
 const at = (ms) => `2026-05-01T00:00:00.${String(ms).padStart(3, "0")}Z`;
 
-// 本文の目印から返す事実を決める AI。plan は { facts: [{ subject, predicate, object, exclusive }] }。
 function setup(f) {
   const plans = new Map();
   f.env.AI = { run: async (_model, input) => {
@@ -54,7 +50,6 @@ const states = (f, container) => f.db.prepare(
   "SELECT m.custom_id AS name, x.object, x.status FROM facts AS x JOIN memories AS m ON m.id = x.source_memory_id WHERE x.container_tag = ? ORDER BY m.custom_id, x.object",
 ).all(container).map((row) => `${row.name}:${row.object}:${row.status}`);
 
-// 生きた記録の supersedes 関係を1つも持たない superseded。
 const unsupported = (f) => f.db.prepare(
   `SELECT x.id, x.container_tag AS container, x.object FROM facts AS x
    WHERE x.status = 'superseded' AND NOT EXISTS (
@@ -63,7 +58,6 @@ const unsupported = (f) => f.db.prepare(
      WHERE r.to_fact_id = x.id AND r.relation = 'supersedes' AND m.is_forgotten = 0)`,
 ).all();
 
-// ---- 1. a<-b<-c の連鎖: 無関係な記録の保存・抽出で a は戻らない ----
 test("fact restore: an unrelated record does not revive the oldest fact of a chain a<-b<-c", async () => {
   const f = fixture();
   try {
@@ -78,7 +72,6 @@ test("fact restore: an unrelated record does not revive the oldest fact of a cha
     assert.deepEqual(chainOnly(), chain, "after saving an unrelated record");
     await enrich(f, unrelated);
     assert.deepEqual(chainOnly(), chain, "after extracting an unrelated record");
-    // 同じ組の非排他、subject だけ・predicate だけが同じ排他の記録。PATCH（消える事実を含む）しても a は戻らない。
     const near = [
       await save(f, plans, "chain", "n", [fact("n", false)], { ms: 5 }),
       await save(f, plans, "chain", "q", [fact("q", true, "S", "Q")], { ms: 6 }),
@@ -97,7 +90,6 @@ test("fact restore: an unrelated record does not revive the oldest fact of a cha
   } finally { await f.drain(); f.db.close(); }
 });
 
-// ---- 2. 旧の全件SQLとの差分 ----
 const FULL = `UPDATE facts SET status = 'active', updated_at = ?
   WHERE container_tag = ? AND status = 'superseded'
     AND NOT EXISTS (
@@ -113,8 +105,6 @@ const snapshot = (f) => f.db.prepare(
 const kindOf = (sql) => sql.includes("custom_id") ? "custom" : sql.includes("is_forgotten = 1") ? "forget"
   : sql.includes("topic_revision") ? "id" : "hard";
 
-// batch を、版付きの復帰を含めて（withScoped）または含めず旧の全件SQLを DELETE の後に足して（旧の順）実行し、
-// 事実の状態を返す。トランザクションは必ず巻き戻す。
 function simulate(f, ops, withScoped) {
   const scoped = ops.find(isScoped);
   const hard = ops.at(-1).sql.startsWith("DELETE FROM memories");
@@ -139,7 +129,6 @@ function observeBatches(f) {
   };
   return observed;
 }
-// 戻った行の差を、新・旧の全件版・消えた排他的事実の組で分ける。
 function compareRestore({ before, withScoped, full }) {
   const was = new Map(before.map((row) => [row.id, row.status]));
   const after = new Map(withScoped.map((row) => [row.id, row.status]));
@@ -157,7 +146,6 @@ function compareRestore({ before, withScoped, full }) {
   };
 }
 
-// 前提: 種に統合（checkpoint）の記憶を入れない（hardDelete の派生記憶の事実削除は、後続の全件見直しの対象で、この比較に含めない）。
 function seedRandom(f, plans, random, container) {
   const memories = [];
   return (async () => {
@@ -224,7 +212,6 @@ test("fact restore: the scoped statement only differs from the old full statemen
   } finally { await f.drain(); f.db.close(); }
 });
 
-// ---- 3. 乱択 ----
 test("fact restore: random enrich, edit, upsert and forget never leave a superseded fact without a live superseding record", { timeout: 600000 }, async () => {
   const f = fixture();
   try {
@@ -232,7 +219,6 @@ test("fact restore: random enrich, edit, upsert and forget never leave a superse
     const random = prng(20261127);
     const counts = { enrich: 0, patch: 0, upsert: 0, forget: 0, hard: 0 };
     let checks = 0, supersededSeen = 0;
-    // 件数は dev/src/server_tests.rs のHTTPタイムアウト（90秒）に収まる規模にしてある。増やさない。
     for (let n = 0; n < 20; n++) {
       const container = `r${n}`;
       const live = [];
@@ -269,7 +255,6 @@ test("fact restore: random enrich, edit, upsert and forget never leave a superse
   } finally { await f.drain(); f.db.close(); }
 });
 
-// ---- 4. 忘却・ハード削除の batch 直後の例外 ----
 async function replacedPair(f, plans, container) {
   const older = await save(f, plans, container, "old", [fact("a")], { ms: 0 });
   const newer = await save(f, plans, container, "new", [fact("b")], { ms: 5 });
@@ -314,7 +299,6 @@ test("fact restore: hard delete returns 404 and changes nothing when the record 
     const { newer } = await replacedPair(f, plans, "gone");
     const missing = await f.api("/v3/documents/no-such-record", undefined, "DELETE");
     assert.equal(missing.status, 404);
-    // 存在確認の後、batch の前に記録が消えた場合も 404 で、他の事実は変わらない。
     f.DB.hooks.batch = () => { f.DB.hooks.batch = undefined; f.db.prepare("DELETE FROM memories WHERE id = ?").run(newer.id); };
     const raced = await f.api(`/v3/documents/${newer.id}`, undefined, "DELETE");
     assert.equal(raced.status, 404);
@@ -322,7 +306,6 @@ test("fact restore: hard delete returns 404 and changes nothing when the record 
   } finally { await f.drain(); f.db.close(); }
 });
 
-// ---- 5. 版不一致なら0件 ----
 test("fact restore: a stale revision restores nothing", async () => {
   const f = fixture();
   try {
@@ -334,18 +317,15 @@ test("fact restore: a stale revision restores nothing", async () => {
     f.DB.hooks.batch = undefined;
     assert.equal(captured.length, 1);
     const { sql, values } = captured[0];
-    // 事実が置き換え済みの状態へ戻す（再抽出の結果は同じ）。
     assert.deepEqual(states(f, "stale"), ["new:b:active", "old:a:superseded"]);
     const stale = values.map((value, index) => index >= 3 && index % 2 === 1 ? "stale-revision" : value);
     assert.equal(f.db.prepare(sql).run(...stale).changes, 0);
     assert.deepEqual(states(f, "stale"), ["new:b:active", "old:a:superseded"]);
-    // 版が合えば、自分の事実を置き換え元として数えずに a を戻す（比較の基準）。
     assert.equal(f.db.prepare(sql).run(...values).changes, 1);
     assert.deepEqual(states(f, "stale"), ["new:b:active", "old:a:active"]);
   } finally { await f.drain(); f.db.close(); }
 });
 
-// ---- 6. 実行計画 ----
 test("fact restore: the four scoped statements plan idx_facts_identity and idx_facts_source without scanning facts", async () => {
   const f = fixture();
   try {

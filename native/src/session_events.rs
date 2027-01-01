@@ -3,8 +3,9 @@
 //! ターンの番号と本文ハッシュに触れないよう、`turns` には入れず、
 //! `claude-event-v1:{sessionId}:{kind}:{key}` の customId で1イベント1文書として保存する。
 use crate::capture::Candidate;
-use crate::common::{re, text, truncate_utf16};
+use crate::common::{re, text, truncate_utf16, utf16_len};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EventKind {
@@ -47,10 +48,6 @@ const COMPACTION_DESCRIPTION: &str =
     "Compaction checkpoint (AI-generated summary; verify before relying on it)";
 const MAX_CUSTOM_ID: usize = 255;
 
-fn utf16_len(s: &str) -> usize {
-    s.encode_utf16().count()
-}
-
 /// 上限を超えたら切り詰めて `[Truncated]` を付ける（上限は UTF-16 単位）。
 fn clip(s: &str, max: usize) -> String {
     if utf16_len(s) <= max {
@@ -89,7 +86,6 @@ fn redact_matches(
 
 /// 数字列・英数字・ハイフン連結の一部ではない（UUID・ID・日付の途中を伏せない）。
 fn standalone(before: Option<char>, after: Option<char>) -> bool {
-    // 日本語の文中（「電話は090-…です」）でも伏せるため、ASCII だけで判定する。
     let joined = |c: char| c.is_ascii_alphanumeric() || c == '-';
     !before.is_some_and(joined) && !after.is_some_and(joined)
 }
@@ -178,12 +174,23 @@ pub fn is_personal_question(question: &str, header: &str) -> bool {
         .is_match(&joined)
 }
 
-/// 回答が選択肢ラベルだけで成り立つか（複数選択は `, ` で分けた全要素がラベル）。
+/// 回答が選択肢ラベルだけで成り立つか（複数選択はラベルを `, ` でつないだもの）。
 fn is_choice_answer(answer: &str, labels: &[String]) -> bool {
-    !answer.is_empty()
-        && answer
-            .split(", ")
-            .all(|part| labels.iter().any(|l| l == part))
+    let mut starts = BTreeSet::from([0]);
+    while let Some(at) = starts.pop_first() {
+        for label in labels.iter().filter(|label| !label.is_empty()) {
+            let Some(rest) = answer[at..].strip_prefix(label.as_str()) else {
+                continue;
+            };
+            if rest.is_empty() {
+                return true;
+            }
+            if rest.starts_with(", ") {
+                starts.insert(answer.len() - rest.len() + 2);
+            }
+        }
+    }
+    false
 }
 
 fn answer_view(pair: &QaPair) -> String {
@@ -406,6 +413,17 @@ mod tests {
             "百姓一揆の資料",
         ] {
             assert!(!is_personal_question(tech, ""), "{tech}");
+        }
+    }
+
+    #[test]
+    fn labels_containing_the_separator_are_still_choices() {
+        let labels: Vec<String> = ["", "A", "A, B", "B, C"].map(String::from).into();
+        for answer in ["A", "A, B", "A, B, C", "B, C, A"] {
+            assert!(is_choice_answer(answer, &labels), "{answer}");
+        }
+        for answer in ["", "C", "A, 090-1234-5678", "A, ", "A, B, C, "] {
+            assert!(!is_choice_answer(answer, &labels), "{answer}");
         }
     }
 

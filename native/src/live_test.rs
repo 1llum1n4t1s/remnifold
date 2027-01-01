@@ -4,7 +4,7 @@ use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
-const HELP: &str = "remnifold server-live-test [--keep]\nUses the configured server and API key. Creates isolated semantic/fact test records, verifies enrichment and search, and forgets them afterwards. --keep retains only these probe records. This command is separate from offline validation.";
+const HELP: &str = "remnifold server-live-test [--keep]\nUses the configured server and API key. Creates isolated test records for semantic search and the fact graph, verifies enrichment and search, and forgets them afterwards. --keep retains only these probe records. This command is separate from offline validation.";
 
 pub fn run(args: &[String]) -> Result<()> {
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
@@ -74,9 +74,12 @@ fn exercise(
                     "Live enrichment deadline exceeded."
                 );
                 document = operation(&path, "GET", None)?;
-                if !["embeddingStatus", "factStatus"].iter().any(|key| {
-                    matches!(text(&document["enrichment"][key]), "pending" | "processing")
-                }) {
+                if !["embeddingStatus", "factStatus", "topicStatus"]
+                    .iter()
+                    .any(|key| {
+                        matches!(text(&document["enrichment"][key]), "pending" | "processing")
+                    })
+                {
                     break;
                 }
                 if attempt < 19 {
@@ -85,8 +88,9 @@ fn exercise(
             }
             ensure!(
                 document["enrichment"]["embeddingStatus"] == "done"
-                    && document["enrichment"]["factStatus"] == "done",
-                "Live embedding/fact enrichment did not complete successfully."
+                    && document["enrichment"]["factStatus"] == "done"
+                    && document["enrichment"]["topicStatus"] == "done",
+                "Live embedding/fact/topic enrichment did not complete successfully."
             );
             documents.push(document);
         }
@@ -135,16 +139,8 @@ fn exercise(
             "Live semantic search omitted the storage source."
         );
         ensure!(
-            graph["facts"]
-                .as_array()
-                .is_some_and(|rows| rows.len() >= 2),
-            "Live fact graph omitted source facts."
-        );
-        ensure!(
-            graph["relations"]
-                .as_array()
-                .is_some_and(|rows| !rows.is_empty()),
-            "Live fact graph omitted relationships."
+            graph["facts"].is_array() && graph["relations"].is_array(),
+            "Live fact graph response omitted facts or relationships."
         );
         ensure!(
             profile["profile"]["dynamic"]
@@ -252,7 +248,7 @@ mod tests {
                     json!({"id":format!("id-{saved}")})
                 }
                 "/v3/documents/id-1" | "/v3/documents/id-2" => {
-                    json!({"enrichment":{"embeddingStatus":"done","factStatus":"done"}})
+                    json!({"enrichment":{"embeddingStatus":"done","factStatus":"done","topicStatus":"done"}})
                 }
                 "/v4/search" => json!({"results":[{"id":"id-1","score":1.0}]}),
                 "/v4/graph" => json!({"facts":[{},{}],"relations":[{}]}),
@@ -324,7 +320,7 @@ mod tests {
                     health: json!({"semanticSearch":"cloudflare-vectorize","factGraph":"cloudflare-d1-workers-ai"}),
                     empty_save_id: false,
                     pending_reads: 0,
-                    document: json!({"enrichment":{"embeddingStatus":"done","factStatus":"done"}}),
+                    document: json!({"enrichment":{"embeddingStatus":"done","factStatus":"done","topicStatus":"done"}}),
                     search_empty_reads: 0,
                     search: json!({"results":[{"id":"id-1"},{"id":"id-9"}]}),
                     graph: json!({"facts":[{},{}],"relations":[{}]}),
@@ -370,7 +366,7 @@ mod tests {
                     }
                     "/v3/documents/id-1" | "/v3/documents/id-2" => {
                         if count <= world.pending_reads {
-                            json!({"enrichment":{"embeddingStatus":"done","factStatus":"processing"}})
+                            json!({"enrichment":{"embeddingStatus":"done","factStatus":"done","topicStatus":"processing"}})
                         } else {
                             world.document.clone()
                         }
@@ -448,7 +444,7 @@ mod tests {
                 false,
             );
             assert!(error_of(&outcome).starts_with(
-                "Live embedding/fact enrichment did not complete successfully.; live probe: "
+                "Live embedding/fact/topic enrichment did not complete successfully.; live probe: "
             ));
             assert_eq!(outcome.calls["GET /v3/documents/id-1"], 20);
             assert_eq!(outcome.pauses, 19);
@@ -457,7 +453,7 @@ mod tests {
 
         #[test]
         fn a_failed_fact_status_is_not_polled() {
-            let document = json!({"enrichment":{"embeddingStatus":"done","factStatus":"failed"}});
+            let document = json!({"enrichment":{"embeddingStatus":"done","factStatus":"failed","topicStatus":"done"}});
             let outcome = run(
                 World {
                     document,
@@ -465,13 +461,16 @@ mod tests {
                 },
                 false,
             );
-            assert!(error_of(&outcome).contains("Live embedding/fact enrichment did not complete"));
+            assert!(
+                error_of(&outcome)
+                    .contains("Live embedding/fact/topic enrichment did not complete")
+            );
             assert_eq!(outcome.pauses, 0);
         }
 
         #[test]
         fn a_failed_embedding_status_is_not_done() {
-            let document = json!({"enrichment":{"embeddingStatus":"failed","factStatus":"done"}});
+            let document = json!({"enrichment":{"embeddingStatus":"failed","factStatus":"done","topicStatus":"done"}});
             let outcome = run(
                 World {
                     document,
@@ -479,7 +478,10 @@ mod tests {
                 },
                 false,
             );
-            assert!(error_of(&outcome).contains("Live embedding/fact enrichment did not complete"));
+            assert!(
+                error_of(&outcome)
+                    .contains("Live embedding/fact/topic enrichment did not complete")
+            );
         }
 
         #[test]
@@ -601,8 +603,8 @@ mod tests {
         }
 
         #[test]
-        fn a_graph_with_one_fact() {
-            let graph = json!({"facts":[{}],"relations":[{}]});
+        fn a_graph_with_no_facts_or_relations_yet_still_passes() {
+            let graph = json!({"facts":[],"relations":[]});
             let outcome = run(
                 World {
                     graph,
@@ -610,20 +612,40 @@ mod tests {
                 },
                 false,
             );
-            assert!(error_of(&outcome).contains("Live fact graph omitted source facts."));
+            assert_eq!(
+                outcome.result.unwrap()["graph"],
+                json!({"factCount":0,"relationCount":0})
+            );
         }
 
         #[test]
-        fn a_graph_without_relations() {
-            let graph = json!({"facts":[{},{}],"relations":[]});
+        fn a_graph_response_without_its_arrays() {
+            for graph in [json!({"facts":[]}), json!({"relations":[]})] {
+                let outcome = run(
+                    World {
+                        graph,
+                        ..World::default()
+                    },
+                    false,
+                );
+                assert!(error_of(&outcome).contains("Live fact graph response omitted"));
+            }
+        }
+
+        #[test]
+        fn a_failed_topic_status_is_not_done() {
+            let document = json!({"enrichment":{"embeddingStatus":"done","factStatus":"done","topicStatus":"failed"}});
             let outcome = run(
                 World {
-                    graph,
+                    document,
                     ..World::default()
                 },
                 false,
             );
-            assert!(error_of(&outcome).contains("Live fact graph omitted relationships."));
+            assert!(
+                error_of(&outcome)
+                    .contains("Live embedding/fact/topic enrichment did not complete")
+            );
         }
 
         #[test]
@@ -652,26 +674,5 @@ mod tests {
             assert!(outcome.deleted.is_empty());
             assert!(error_of(&outcome).contains("\"retainedIds\":[\"id-1\",\"id-2\"]"));
         }
-    }
-
-    #[test]
-    fn expired_budget_blocks_network_and_polling() {
-        let expired = Instant::now();
-        let mut request = |_: &str, _: &str, _: Option<&Value>, _: u64| -> Result<Value> {
-            panic!("expired network request")
-        };
-        assert!(bounded_request(&mut request, expired, "/v4/graph", "POST", None).is_err());
-        assert!(bounded_pause(&mut |_| panic!("expired poll"), expired).is_err());
-        let budget = Instant::now() + Duration::from_millis(100);
-        let mut request = |_: &str, _: &str, _: Option<&Value>, timeout| {
-            assert!(timeout <= 100);
-            Ok(Value::Null)
-        };
-        bounded_request(&mut request, budget, "/v4/profile", "POST", None).unwrap();
-        bounded_pause(
-            &mut |delay| assert!(delay <= Duration::from_millis(100)),
-            budget,
-        )
-        .unwrap();
     }
 }

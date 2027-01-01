@@ -2,13 +2,10 @@
 use super::path_safety::no_links;
 #[cfg(target_os = "macos")]
 use super::process as acl_process;
-// bail は Windows の実装（mod windows）だけが使う。Unix のビルドで unused_imports にならないよう分ける。
 #[cfg(windows)]
 use anyhow::bail;
 use anyhow::{Result, ensure};
 use std::{fs, path::Path};
-// Windows 専用テスト（windows::tests の junction fixture）だけが使う複製なので、
-// Unix のテストビルドで dead_code 警告にならないよう Windows に限定する。
 #[cfg(all(test, windows))]
 #[path = "../test_links.rs"]
 mod test_links;
@@ -470,7 +467,6 @@ mod windows {
                         "PRIVATE_WORK_SECURITY_FAILED"
                     );
                     let header = &*ace.cast::<ACE_HEADER>();
-                    // 通常の allow/deny 以外は意味を推測せず拒否する。
                     ensure!(
                         header.AceType == 0 || header.AceType == 1,
                         "PRIVATE_WORK_ACL_UNSAFE"
@@ -578,7 +574,6 @@ mod windows {
                     }
                     Err(_) => bail!("PRIVATE_WORK_OPEN_FAILED"),
                 }
-                // LIST_DIRECTORY がある handle を DELETE 共有なしで保持する。
                 let access = FILE_LIST_DIRECTORY
                     | if path == work || delivery.is_some() {
                         READ_CONTROL
@@ -663,8 +658,6 @@ mod windows {
             text.encode_utf16().chain(Some(0)).collect()
         }
 
-        // 作成時に取った WRITE_DAC 付きのハンドルを通して DACL を差し替える。
-        // 差し替え後に自分が開けなくなる ACL でも、このハンドルでは検査と復元ができる。
         fn open_for_acl_edit(path: &Path) -> fs::File {
             fs::OpenOptions::new()
                 .access_mode(WRITE_DAC | READ_CONTROL | FILE_LIST_DIRECTORY)
@@ -757,7 +750,6 @@ mod windows {
             let handle = open_for_acl_edit(&dir);
             let unsafe_code = "PRIVATE_WORK_ACL_UNSAFE";
             let installer_full = format!("{BASE}(A;;FA;;;{INSTALLER_SID})");
-            // (DACL, 通常の検査の結果, 祖先の検査の結果)
             let cases: Vec<(String, &str, &str)> = vec![
                 (BASE.into(), "", ""),
                 (format!("{BASE}(A;;0x2;;;AU)"), unsafe_code, ""),
@@ -820,10 +812,6 @@ mod windows {
                 .unwrap();
             assert_eq!(error.to_string(), "INVALID_WORK_ROOT");
         }
-
-        // open_policy の delivery 分岐（祖先を祖先用の方針で検査）は、実在する祖先すべての ACL に
-        // 依存する（TEMP の祖先に他の SID の変更権限があると環境ごとに結果が変わる）ため、
-        // ここでは検査の中身（validate_policy の表）で確かめ、open_policy 自体は固定しない。
 
         #[test]
         fn receipt_acl_and_link_count_are_checked_without_repair() {
@@ -913,7 +901,6 @@ mod windows {
             fs::write(source.join("unchanged"), b"source").unwrap();
             let source_before = fs::read(source.join("unchanged")).unwrap();
             let source_acl = dacl_text(&source);
-            // 明示的に広い既存 ACL は、内容・子 ACL ごと保持して拒否する。
             unsafe {
                 let text: Vec<u16> = "D:P(A;OICI;FA;;;AU)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
                     .encode_utf16()
@@ -970,7 +957,6 @@ mod windows {
                 b"preserved"
             );
             let work = root.join("safe-existing");
-            // 通常の既定 owner（管理者 CI なら BA もあり得る）を維持する。
             fs::create_dir(&work).unwrap();
             fs::write(work.join("verified-receipt.json"), b"preserved").unwrap();
             let safe_acl = dacl_text(&work);

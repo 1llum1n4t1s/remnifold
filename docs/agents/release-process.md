@@ -12,6 +12,8 @@ Setup のパッケージングは `scripts/velopack/` の PowerShell/Bash と外
 
 Windows は署名済み `lib/app/remnifold.exe` をブートストラップとして取り出し、Authenticode の状態、署名者 CN、タイムスタンプを検証する。`publish-r2.ps1` は公開最大版より低い版を拒む（意図したロールバックだけ `-AllowOlderVersion`）。署名を `ci.yml` に移さない。
 
+`publish-r2.ps1` は一時的な失敗（通信失敗、結果不明の送信、5xx・408・429、送信後の照合の読み取り失敗）を 1 オブジェクトあたり最大 4 回まで試します。版付きの nupkg を R2 へ置いた後、再試行しても失敗が残った場合は、再ビルドでバイト列が変わるため同じ版では再開できません。patch を上げて出し直します。
+
 スクリプトの手動公開は外部への書き込みなので明示的な依頼が必要。R2 の信頼境界は [r2-publication-and-trust.md](r2-publication-and-trust.md) を読む。
 
 ジョブ名は `windows-installer`、`macos-installer`、`linux-installer`。スクリプトは全て `scripts/velopack/`、ワークフローは `.github/workflows/release-velopack.yml`。

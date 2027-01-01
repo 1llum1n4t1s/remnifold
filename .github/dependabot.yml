@@ -1,6 +1,3 @@
-# Rust の依存は1つの Cargo ワークスペースが持つ。ci.yml は許可リスト（dev/src/ci.rs）の Action だけを
-# 40 桁のコミット SHA で固定して使い、その SHA と版コメントは github-actions の更新で毎週追う。
-# major の更新は minor/patch のグループと分けたままにする。
 version: 2
 updates:
   - package-ecosystem: cargo
@@ -11,8 +8,6 @@ updates:
       time: '09:00'
       timezone: Asia/Tokyo
     open-pull-requests-limit: 5
-    # velopack の crate は vpk（梱包時に NuGet の最新安定版を解決）と版を揃える契約のため、自動で上げない（auto-merge させない）。
-    # vpk の最新安定版と crate の版がずれると梱包が止まるので、その時に手動で上げる。
     ignore:
       - dependency-name: velopack
     groups:

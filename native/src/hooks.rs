@@ -3,6 +3,7 @@ use crate::{
     capture,
     common::{
         Config, atomic_write, codex_home, load_config, read_settings, sha256, text, truncate_utf16,
+        utf16_len,
     },
     search,
 };
@@ -85,9 +86,6 @@ mod topic_probe {
         }
     }
 }
-fn units(s: &str) -> usize {
-    s.encode_utf16().count()
-}
 fn truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
@@ -123,11 +121,14 @@ pub fn recall_query(value: &str) -> String {
 /// Codex の rollout は `session_meta` 行で始まり、Claude Code の transcript は各行が文字列の `sessionId` を持つ。
 /// 読めない・どちらにも当たらない場合は None（呼び出し側は種別なしの sessionId 一致に倒す）。
 fn client_source(payload: &Value) -> Option<&'static str> {
-    use std::io::{BufRead, BufReader};
+    use std::io::BufReader;
     let path = payload["transcript_path"].as_str().filter(|s| !s.trim().is_empty())?;
     let reader = BufReader::new(File::open(path).ok()?.take(MIB));
-    for line in reader.lines().take(16) {
-        let Ok(row) = serde_json::from_str::<Value>(&line.ok()?) else {
+    for line in crate::common::utf8_lines(reader).take(16) {
+        let Some(line) = line.ok()? else {
+            continue;
+        };
+        let Ok(row) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
         if row["type"] == "session_meta" {
@@ -155,7 +156,6 @@ fn session_ids_with_resumed(path: &str, current: &str) -> Vec<(String, Option<St
     if File::open(path).and_then(|file| file.take(RESUME_BYTES).read_to_end(&mut bytes)).is_err() {
         return vec![(current.to_string(), None)];
     }
-    // (ID, 上限の時刻（ミリ秒）, 上限の時刻の原文)。後ろに現れた ID ほど末尾に置く。
     let mut seen: Vec<(String, i64, String)> = vec![];
     for line in bytes.split(|b| *b == 0x0a).take(RESUME_LINES).filter(|l| l.len() <= RECORD) {
         let Ok(row) = serde_json::from_slice::<Value>(line) else { continue };
@@ -246,8 +246,6 @@ fn previous_user_topic(payload: &Value, current: &str, deadline: u64) -> String 
         let size = meta.len();
         let mut header = vec![0; size.min(64 * 1024) as usize];
         file.read_exact(&mut header).ok()?;
-        // 不一致が見つからないだけでは所属を証明できない。完全なヘッダー行で
-        // 明示的一致を確認し、先頭行以外の session_meta も既存 reader 同様に許す。
         if !header_matches(&header, session) {
             return None;
         }
@@ -301,8 +299,6 @@ fn previous_user_topic(payload: &Value, current: &str, deadline: u64) -> String 
                             if mismatched(&row, session) {
                                 return None;
                             }
-                            // 最新の発言より前の所属行まで確認してから採用する。
-                            // 先に戻ると、ヘッダー窓より後で混在した別 session を見落とす。
                             if row["type"] == "session_meta" && recovered.is_some() {
                                 return recovered;
                             }
@@ -348,7 +344,6 @@ struct RecallState {
     path: PathBuf,
 }
 impl RecallState {
-    // 書込みは Remnifold 自身の状態フォルダ、読取りは旧来の Codex home 配下（旧名を含む）も見る。
     fn load(payload: &Value, config: &Config, event: &str) -> Option<Self> {
         let session = payload["session_id"]
             .as_str()
@@ -405,8 +400,6 @@ impl RecallState {
             .unwrap_or(0);
         for entry in buffer[..complete].split(|&b| b == b'\n') {
             if let Ok(row) = serde_json::from_slice::<Value>(entry) {
-                // Codex の圧縮行に加え、Claude Code の圧縮境界・要約行でも注入済み記録を忘れ、
-                // 圧縮で消えた索引を次の依頼で再注入できるようにする。
                 if row["type"] == "compacted"
                     || row["type"] == "event_msg" && row["payload"]["type"] == "context_compacted"
                     || row["type"] == "system" && row["subtype"] == "compact_boundary"
@@ -562,7 +555,6 @@ fn toolport_script_pretool(
     let Some(script) = input.get("script").and_then(Value::as_str) else {
         return json!({});
     };
-    // auto モードでは、判定なしの updatedInput は呼び出しを拒否させる。strict 指示は前置きで外れる。
     if payload["permission_mode"] == "auto" || starts_with_use_strict(script) {
         return json!({});
     }
@@ -601,21 +593,17 @@ fn toolport_script_pretool(
 
 pub fn run_hook(event: &str, payload: &Value, config: Option<&Config>) -> Result<Value> {
     if event == "PreToolUse" {
+        let server_ids = || {
+            crate::toolport::product_server_ids(
+                &crate::connect::TOOLPORT_PRODUCT,
+                &crate::toolport::Env::process(),
+            )
+        };
         if text(&payload["tool_name"]) == TOOLPORT_RUN_SCRIPT {
-            return Ok(toolport_script_pretool(event, payload, || {
-                crate::toolport::product_server_ids(
-                    &crate::connect::TOOLPORT_PRODUCT,
-                    &crate::toolport::Env::process(),
-                )
-            }));
+            return Ok(toolport_script_pretool(event, payload, server_ids));
         }
         if text(&payload["tool_name"]) == TOOLPORT_CALL_TOOL {
-            return Ok(toolport_pretool(event, payload, || {
-                crate::toolport::product_server_ids(
-                    &crate::connect::TOOLPORT_PRODUCT,
-                    &crate::toolport::Env::process(),
-                )
-            }));
+            return Ok(toolport_pretool(event, payload, server_ids));
         }
         let name = text(&payload["tool_name"])
             .strip_prefix("mcp__remnifold__")
@@ -635,9 +623,6 @@ pub fn run_hook(event: &str, payload: &Value, config: Option<&Config>) -> Result
     if !["SessionStart", "UserPromptSubmit", "Stop"].contains(&event) {
         return Ok(json!({}));
     }
-    // Claude Code の Code Mode では、バックグラウンドで動くコードの出力ごとに
-    // UserPromptSubmit が `source: "poll_event"` で呼ばれる。これはユーザーの依頼ではないため、
-    // 検索・索引の注入・注入済み状態の更新をせずに返す。
     if event == "UserPromptSubmit" && payload["source"] == "poll_event" {
         return Ok(json!({}));
     }
@@ -703,8 +688,6 @@ pub fn run_hook(event: &str, payload: &Value, config: Option<&Config>) -> Result
             )
         };
     }
-    // 既定の recallScope=session は今のセッションの記録だけを注入する。他セッションの記録を
-    // 返す「直近の作業」は呼ばず、トピック検索は同じ session_id の項目だけに絞る（空なら注入しない）。
     let session_only = settings["recallScope"] != "all";
     let session = text(&payload["session_id"]).trim().to_string();
     let limit = if session_only {
@@ -717,12 +700,10 @@ pub fn run_hook(event: &str, payload: &Value, config: Option<&Config>) -> Result
             let mut options = json!({"query":query,"automatic":true,"settings":settings,"deadlineEpochMs":deadline,"timeoutMs":4000});
             if session_only {
                 options["onlySessionId"] = json!(session);
-                // 同じ ID が別クライアントで衝突しないよう、種別が分かるときは (種別, sessionId) の組で絞る。
                 let source = client_source(payload);
                 if let Some(source) = source {
                     options["onlySessionSource"] = json!(source);
                 }
-                // Claude Code は再開でコピーされた旧 sessionId も同じ会話として含める。Codex は実挙動が未確認のため今の ID のままにする。
                 if source == Some("claude-code") {
                     if let Some(path) = payload["transcript_path"].as_str() {
                         let ids = session_ids_with_resumed(path, &session);
@@ -796,9 +777,6 @@ fn render_recall(
         return response;
     }
     let mut state = RecallState::load(payload, config, event);
-    // 索引の案内文・見出しは、索引を書き込む環境の言語（crate::locale）で出す。
-    // タグ名 <remnifold-index> は capture 側の除外判定が依存するため、言語によらず固定する。
-    // AI への指示文（案内文・末尾の注意）は日本語と英語だけを持ち、他の言語は英語のままにする。
     let prefix = format!(
         "<remnifold-index>\n{}",
         if session_only {
@@ -831,21 +809,21 @@ fn render_recall(
     suffix += "</remnifold-index>";
     let heading = tr("recall.recent_heading");
     let mut recent_entries = Vec::new();
-    let mut recent_length = units(heading);
+    let mut recent_length = utf16_len(heading);
     for item in recent {
         let formatted = search::format_recent_task(&item);
         if state
             .as_ref()
             .is_some_and(|s| s.has(&item, &formatted, "recent"))
-            || recent_length + units(&formatted) + 1 > 1000
+            || recent_length + utf16_len(&formatted) + 1 > 1000
         {
             continue;
         }
-        recent_length += units(&formatted) + 1;
+        recent_length += utf16_len(&formatted) + 1;
         recent_entries.push((item, formatted));
     }
-    let mut length = units(prefix)
-        + units(&suffix)
+    let mut length = utf16_len(prefix)
+        + utf16_len(&suffix)
         + if recent_entries.is_empty() {
             0
         } else {
@@ -858,15 +836,15 @@ fn render_recall(
         if state.as_ref().is_some_and(|s| s.has(&item, &formatted, "")) {
             continue;
         }
-        let entry = if units(&formatted) > 1800 {
+        let entry = if utf16_len(&formatted) > 1800 {
             format!("{}…", truncate_utf16(&formatted, 1799))
         } else {
             formatted.clone()
         };
-        if length + units(&entry) + 1 > 3000 {
+        if length + utf16_len(&entry) + 1 > 3000 {
             continue;
         }
-        length += units(&entry) + 1;
+        length += utf16_len(&entry) + 1;
         entries.push(entry);
         injected.insert(format!(
             "{}:{}",
@@ -946,7 +924,6 @@ mod tests {
             api_key: "fixture".into(),
             raw: json!({}),
             codex_home: home.to_path_buf(),
-            // 旧来の Codex home と同じ配置（REMNIFOLD_HOME で同じフォルダを指した場合）にする。
             roots: crate::paths::Roots {
                 config: home.to_path_buf(),
                 state: home.join("remnifold"),
@@ -993,7 +970,6 @@ mod tests {
             .clone()
     }
 
-    // ID が空・無いときと他のツールは "current" のまま返す（MCP が固定エラーにする）。
     #[test]
     fn a_blank_session_id_leaves_current_for_the_mcp_to_reject() {
         assert_eq!(
@@ -1041,7 +1017,6 @@ mod tests {
         )
     }
 
-    // name など arguments 以外は複製のまま、sessionId だけが解決される。
     #[test]
     fn a_toolport_search_memory_call_is_allowed_and_resolves_only_the_session_id() {
         let input = json!({"name":"remnifold__search_memory","arguments":{"query":"q","sessionId":"current"},"extra":{"k":1}});
@@ -1053,7 +1028,6 @@ mod tests {
         );
     }
 
-    // arguments が無くても許可し、tool_input をそのまま返す。
     #[test]
     fn a_toolport_call_without_arguments_is_returned_unchanged() {
         let bare = json!({"name":"remnifold__whoAmI"});
@@ -1063,7 +1037,6 @@ mod tests {
         );
     }
 
-    // 独自名の id でも、registry の id と一致すれば許可する。
     #[test]
     fn a_toolport_call_to_a_custom_server_id_is_allowed() {
         let custom = json!({"name":"my-memory__getDocument","arguments":{"id":"a"}});
@@ -1073,7 +1046,6 @@ mod tests {
         );
     }
 
-    // id に - などを含むときは、Toolport の前置き（英数字と _ 以外を _ にした形）で呼ばれる。
     #[test]
     fn a_toolport_call_uses_the_sanitised_server_prefix() {
         let dashed = json!({"name":"remnifold_dev__search_memory","arguments":{}});
@@ -1083,7 +1055,6 @@ mod tests {
         );
     }
 
-    // search_memory 以外の "current" は変えない。
     #[test]
     fn a_toolport_call_to_another_reader_keeps_current_unresolved() {
         let other = json!({"name":"remnifold__getDocument","arguments":{"sessionId":"current"}});
@@ -1098,17 +1069,14 @@ mod tests {
     fn toolport_calls_for_other_servers_write_tools_or_odd_input_are_not_allowed() {
         let none = json!({});
         for (input, ids) in [
-            // 別サーバーの同名ツール。
             (
                 json!({"name":"other__search_memory","arguments":{}}),
                 vec!["remnifold"],
             ),
-            // id の後ろにだけ一致する別の id。
             (
                 json!({"name":"xremnifold__search_memory"}),
                 vec!["remnifold"],
             ),
-            // 書込みツール。
             (
                 json!({"name":"remnifold__save_memory","arguments":{}}),
                 vec!["remnifold"],
@@ -1117,17 +1085,13 @@ mod tests {
                 json!({"name":"remnifold__deleteDocument"}),
                 vec!["remnifold"],
             ),
-            // registry が読めない（id が空）。
             (json!({"name":"remnifold__search_memory"}), vec![]),
-            // 変換前の id（- を含む）の前置きは Toolport が使わないので許可しない。
             (
                 json!({"name":"remnifold-dev__search_memory"}),
                 vec!["remnifold_dev"],
             ),
-            // 前置きが空。
             (json!({"name":"__search_memory"}), vec![""]),
             (json!({"name":"search_memory"}), vec!["remnifold"]),
-            // name が文字列でない・入力がオブジェクトでない。
             (json!({"name":1}), vec!["remnifold"]),
             (json!("remnifold__search_memory"), vec!["remnifold"]),
         ] {
@@ -1155,7 +1119,6 @@ mod tests {
     const SEARCH_SCRIPT: &str =
         "return toolport.call('remnifold__search_memory',{sessionId:'current'});";
 
-    // script だけが置き換わり、data・input は保たれる。セッション ID と名前は JSON としてエスケープされる。
     #[test]
     fn a_toolport_script_only_gets_an_escaped_one_line_prelude_without_a_permission_decision() {
         let out = through_script(json!({}), SEARCH_SCRIPT, &["remnifold", "a-b"]);
@@ -1285,7 +1248,6 @@ mod tests {
         assert!(!state_dir.exists() || fs::read_dir(state_dir).unwrap().next().is_none());
     }
 
-    // 保存した項目を返す。
     fn marked_state(root: &Path, payload: &Value) -> Value {
         append(payload, &user("日本語 😀 UTF-8"));
         let item = json!({"containerTag":"a","id":"b","updatedAt":"one"});
@@ -1423,7 +1385,6 @@ mod tests {
         let (_root, payload) = fixture();
         let transcript = text(&payload["transcript_path"]);
         let topic = "Repair Unicode transcript boundaries";
-        // 正常な発言があっても、履歴の所属を確認できなければ検索に使わない。
         for header in [
             String::new(),
             "{invalid}\n".into(),
@@ -1443,7 +1404,6 @@ mod tests {
             append(&payload, &user(topic));
             assert_eq!(previous_user_topic(&payload, "continue", now() + 9000), "");
         }
-        // session_meta の先頭行固定は既存 reader の契約にない。
         fs::write(transcript, user("/continue").repeat(12)).unwrap();
         append(
             &payload,
@@ -1454,7 +1414,6 @@ mod tests {
             previous_user_topic(&payload, "continue", now() + 9000),
             topic
         );
-        // 同一 session の所属行が再び現れても、まだ候補がなければ過去を探す。
         append(
             &payload,
             b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"session\"}}\n",
@@ -1464,13 +1423,11 @@ mod tests {
             previous_user_topic(&payload, "continue", now() + 9000),
             topic
         );
-        // 一致ヘッダーの後に別所属が現れた場合も採用しない。
         append(
             &payload,
             b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"other\"}}\n",
         );
         assert_eq!(previous_user_topic(&payload, "continue", now() + 9000), "");
-        // 読取り上限より後にある一致は、所属確認として使わない。
         fs::write(transcript, vec![b' '; 64 * 1024]).unwrap();
         append(
             &payload,
@@ -1478,7 +1435,6 @@ mod tests {
         );
         append(&payload, &user(topic));
         assert_eq!(previous_user_topic(&payload, "continue", now() + 9000), "");
-        // ヘッダー窓の外で別会話が混在しても、発言だけを先に採用しない。
         fs::write(
             transcript,
             b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"session\"}}\n",
@@ -1540,12 +1496,10 @@ mod tests {
         let (result, reads) = observed_history_recovery(Some(3), 2 * MIB);
         assert_eq!(result, "");
         assert_eq!(reads.len(), 3, "deadline must stop further reads");
-        // header と 2 chunk だけを読む。
         let bytes: usize = reads.iter().map(|(_, count)| count).sum();
         assert_eq!(bytes, 64 * 1024 + 2 * CHUNK);
     }
 
-    // 実ファイルのreadを観測し、headerと2chunkを読んだ直後だけ期限へ進める。
     fn observed_history_recovery(
         expire_after: Option<usize>,
         tool_bytes: u64,
@@ -1605,7 +1559,7 @@ mod tests {
         #[test]
         fn a_budgeted_render_marks_what_it_shows_and_adds_nothing_the_second_time() {
             let (first, again, recent_marked) = render_twice();
-            assert!(units(text(&first["hookSpecificOutput"]["additionalContext"])) <= 3000);
+            assert!(utf16_len(text(&first["hookSpecificOutput"]["additionalContext"])) <= 3000);
             assert!(recent_marked);
             assert_eq!(again.get("hookSpecificOutput"), None);
         }
@@ -1646,7 +1600,7 @@ mod tests {
         #[test]
         fn candidates_that_fit_the_unit_budget_are_injected_and_marked_as_shown() {
             let (context, skipped_marked, short_marked) = rendered();
-            assert!(units(&context) <= 3000);
+            assert!(utf16_len(&context) <= 3000);
             assert!(context.contains("id=first"));
             assert!(!context.contains("id=second"));
             assert!(context.contains("id=short"));
@@ -1721,6 +1675,17 @@ mod tests {
             let header = "{\"type\":\"session_meta\",\"payload\":{\"id\":1}}\n";
             assert!(!header_matches(header.as_bytes(), "session"));
         }
+    }
+
+    #[test]
+    fn the_client_is_still_detected_after_a_line_that_is_not_utf8() {
+        let (_root, payload) = fixture();
+        fs::write(
+            payload["transcript_path"].as_str().unwrap(),
+            b"\xff\n{\"sessionId\":\"session\"}\n",
+        )
+        .unwrap();
+        assert_eq!(client_source(&payload), Some("claude-code"));
     }
 
     mod starts_with_use_strict {
@@ -2199,7 +2164,6 @@ mod tests {
                 state.state,
                 json!({"version":1,"documents":{},"offset":size,"transcript":payload["transcript_path"]})
             );
-            // 状態ファイル名はセッション ID のハッシュ。
             assert_eq!(state.path, state_file(&config, "session"));
             cleanup(root);
         }
@@ -2211,7 +2175,6 @@ mod tests {
             seed_state(&config, &payload, &saved(&payload, json!(0)));
             let state = load(&payload, &config, "UserPromptSubmit").unwrap();
             assert_eq!(state.state["documents"], kept());
-            // 完全な行の末尾まで offset が進む。
             let size = fs::metadata(text(&payload["transcript_path"]))
                 .unwrap()
                 .len();

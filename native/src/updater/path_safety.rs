@@ -7,7 +7,6 @@ use std::{
 pub(crate) fn path_equal(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
     {
-        // GetFinalPathNameByHandle がUnicodeケース差や8.3名を実在パスへ正規化する。
         if let (Ok(left), Ok(right)) = (fs::canonicalize(a), fs::canonicalize(b)) {
             if left == right {
                 return true;
@@ -51,7 +50,6 @@ pub(crate) fn within(parent: &Path, child: &Path) -> bool {
         .ancestors()
         .any(|ancestor| path_equal(parent, ancestor))
 }
-// 未作成の末尾だけを保存し、存在する最長 prefix の実体を解決する。
 pub(crate) fn physical_path(path: &Path) -> Result<PathBuf> {
     let mut existing = path.to_path_buf();
     let mut missing = Vec::new();
@@ -77,7 +75,6 @@ pub(crate) fn physical_path(path: &Path) -> Result<PathBuf> {
         }
     }
 }
-// 開発ツール（dev）の公開処理とテストが使う。
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn isolated_physical_roots(source: &Path, work: &Path, codex_home: &Path) -> Result<()> {
     let source = physical_path(source)?;
@@ -111,7 +108,6 @@ pub(crate) fn no_links(path: &Path, missing: bool) -> Result<()> {
         current.push(component);
         #[cfg(windows)]
         if matches!(component, std::path::Component::Prefix(_)) {
-            // `\\?\C:` 単独は照会可能なディレクトリではない。RootDir 結合後に検査する。
             ensure!(
                 path.is_absolute()
                     && matches!(

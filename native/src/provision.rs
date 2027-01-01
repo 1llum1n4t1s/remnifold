@@ -146,6 +146,32 @@ fn failure(stage: &str) -> anyhow::Error {
         "Server setup failed while {stage}. No credentials were printed; rerun the same command to resume."
     )
 }
+/// Cloudflare API の応答を検査する。失敗には HTTP 状態と `errors[].code` の数値だけを足し、本文は出さない。
+fn cloudflare_reply(
+    response: reqwest::blocking::Response,
+    reading: &str,
+    executing: &str,
+) -> Result<Value> {
+    let status = response.status();
+    let code = status.as_u16();
+    let v: Value = response
+        .json()
+        .map_err(|_| failure(&format!("{reading} (HTTP {code})")))?;
+    if !status.is_success() || v["success"] != true {
+        let codes: String = v["errors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|error| error["code"].as_i64())
+            .take(3)
+            .map(|error| format!(", code {error}"))
+            .collect();
+        return Err(failure(&format!("{executing} (HTTP {code}{codes})")));
+    }
+    Ok(v)
+}
+/// Worker と D1 の SQL の送信は本体が大きいので、要求ごとの上限を長くする。
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 impl Transport for Http {
     fn api(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
         let mut r = self
@@ -159,14 +185,11 @@ impl Transport for Http {
             r = r.json(&body);
         }
         let r = r.send().map_err(|_| failure("contacting Cloudflare API"))?;
-        let status = r.status();
-        let v: Value = r
-            .json()
-            .map_err(|_| failure("reading Cloudflare API response"))?;
-        if !status.is_success() || v["success"] != true {
-            return Err(failure("executing Cloudflare API request"));
-        }
-        Ok(v)
+        cloudflare_reply(
+            r,
+            "reading Cloudflare API response",
+            "executing Cloudflare API request",
+        )
     }
     fn upload(&self, path: &str, metadata: Value) -> Result<()> {
         let form = multipart::Form::new()
@@ -188,15 +211,10 @@ impl Transport for Http {
             .put(format!("{API}{path}"))
             .bearer_auth(&self.token)
             .multipart(form)
+            .timeout(UPLOAD_TIMEOUT)
             .send()
             .map_err(|_| failure("uploading Worker"))?;
-        let status = response.status();
-        let v: Value = response
-            .json()
-            .map_err(|_| failure("reading Worker upload"))?;
-        if !status.is_success() || v["success"] != true {
-            return Err(failure("deploying Worker"));
-        }
+        cloudflare_reply(response, "reading Worker upload", "deploying Worker")?;
         Ok(())
     }
     fn sql_upload(&self, url: &str, sql: &str) -> Result<()> {
@@ -210,15 +228,18 @@ impl Transport for Http {
         {
             return Err(failure("validating D1 upload URL"));
         }
-        // Presigned R2 upload receives SQL only, never the account token or owner key.
         let r = self
             .client
             .put(url)
             .body(sql.to_owned())
+            .timeout(UPLOAD_TIMEOUT)
             .send()
             .map_err(|_| failure("uploading D1 migration"))?;
         if !r.status().is_success() {
-            return Err(failure("uploading D1 migration"));
+            return Err(failure(&format!(
+                "uploading D1 migration (HTTP {})",
+                r.status().as_u16()
+            )));
         }
         Ok(())
     }
@@ -373,8 +394,6 @@ fn migrate_table(t: &dyn Transport, prefix: &str, id: &str, table: &str) -> Resu
     if sql.is_empty() {
         return Ok(());
     }
-    // D1's bulk-import service commits the whole SQL file atomically. Do not split
-    // statements (triggers contain semicolons), or use REST query batch atomicity.
     let etag = crate::common::encode_hex(&Md5::digest(sql.as_bytes()));
     let path = format!("{prefix}/d1/database/{id}/import");
     let init = t.api("POST", &path, Some(json!({"action":"init","etag":etag})))?;
@@ -580,7 +599,6 @@ fn metadata_existing(
     }
     Ok(metadata)
 }
-// Remnifold が管理するバインディング名と秘密名。設定の同名の項目は衝突として拒否する。
 fn reserved_binding(name: &str) -> bool {
     matches!(name, "DB" | "MEMORY_VECTORS" | "AI" | "MEMORY_API_KEY")
 }
@@ -831,8 +849,6 @@ struct RoutePlan {
     changes: Vec<RouteChange>,
     public_endpoint: Option<String>,
 }
-// Checks the shape of one configured route without any request and returns its
-// pattern, hostname and whether it is a custom domain.
 fn route_target(route: &Value) -> Result<(&str, &str, bool)> {
     if !route.is_string() {
         let object = route
@@ -896,8 +912,6 @@ fn route_target(route: &Value) -> Result<(&str, &str, bool)> {
     }
     Ok((pattern, host, custom))
 }
-// Remote state that route planning compares against. Each listing is requested
-// only when a route first needs it.
 struct RouteLookup<'a> {
     t: &'a dyn Transport,
     prefix: &'a str,
@@ -907,7 +921,6 @@ struct RouteLookup<'a> {
     zone_routes: std::collections::HashMap<String, Vec<Value>>,
 }
 impl RouteLookup<'_> {
-    // The zone ID the route names, otherwise that of the longest matching zone.
     fn zone_id(&mut self, route: &Value, host: &str) -> Result<String> {
         if let Some(id) = route["zone_id"].as_str() {
             if !identifier(id) {
@@ -985,7 +998,6 @@ fn plan_routes(
     };
     let mut public_endpoint = None;
     for route in configured {
-        // Each route is checked right before its own lookups, not all up front.
         let (pattern, host, custom) = route_target(&route)?;
         let zone = lookup.zone_id(&route, host)?;
         if custom {
@@ -1078,7 +1090,6 @@ fn state_path(o: &Options) -> Result<PathBuf> {
     if let Some(p) = &o.state {
         return Ok(p.clone());
     }
-    // 既定は Remnifold 自身の設定フォルダ（crate::paths）。旧来の Codex home にだけある状態は一度だけ移す。
     crate::paths::server_state_file(
         &crate::paths::Roots::current(),
         &crate::common::codex_home(),
@@ -1086,7 +1097,6 @@ fn state_path(o: &Options) -> Result<PathBuf> {
     )
 }
 fn validate_state(path: &Path) -> Result<()> {
-    // State is user-owned, never the plugin source or cache. Reject links before writing.
     let absolute = path.is_absolute();
     if !absolute {
         bail!("Server state path must be absolute.");
@@ -1248,9 +1258,6 @@ fn explicit_base_url(o: &Options, config: &Value) -> Result<Option<String>> {
         Some("discovered") => return Ok(None),
         _ => (),
     }
-    // Old resume files did not record provenance. workers.dev and configured
-    // custom domains can be rediscovered. An explicitly supplied input file, or
-    // an external endpoint without configured routes, remains authoritative.
     if o.config.is_some() {
         return Ok(Some(base));
     }
@@ -1303,9 +1310,6 @@ fn merged_crons<'a>(config: &Value, extra: impl IntoIterator<Item = &'a str>) ->
     crons
 }
 
-// Reads a deployed Worker (secrets, settings, subdomain, schedules, in that order)
-// and carries its subdomain switches and crons into the configuration. Returns
-// whether it holds the owner key, and its settings.
 fn read_existing_worker(
     t: &dyn Transport,
     workerpath: &str,
@@ -1339,8 +1343,6 @@ fn read_existing_worker(
     Ok((has_key, existing))
 }
 
-// A failed response may follow successful creation. Rediscovery resolves it safely;
-// if the resource stays invisible, the creation error takes precedence.
 fn create_then_rediscover(
     t: &dyn Transport,
     path: &str,
@@ -1462,7 +1464,6 @@ fn execute(
             "MEMORY_API_KEY is not available on the Worker. Supply it using --api-key-env before applying."
         );
     }
-    // Validate configuration and state location before any remote mutation.
     validate_state(state)?;
     config["account_id"] = json!(account);
     config["name"] = json!(worker);
@@ -1495,7 +1496,6 @@ fn execute(
     primary_db["database_id"] = json!(id);
     primary_db["migrations_dir"] = json!("migrations");
     replace_binding(&mut config, "d1_databases", "DB", primary_db);
-    // Persist D1 immediately so a later Vectorize failure resumes the same database.
     write_state(state, &config)?;
     if v.is_none() {
         create_then_rediscover(
@@ -1516,8 +1516,6 @@ fn execute(
     write_state(state, &config)?;
     migrate_table(t, &prefix, &id, &migration_table)?;
     println!("D1 migrations: applied");
-    // Upload sets the supplied secret together with the first real Worker, avoiding
-    // an unauthenticated placeholder deployment. Existing unknown secrets survive.
     t.upload(
         &workerpath,
         metadata_existing(&config, &id, &vector, key, &existing)?,
@@ -1580,14 +1578,45 @@ fn execute(
     Ok(())
 }
 
-fn verify_endpoint(client: &Client, base: &str, key: Option<&str>) -> Result<()> {
-    let health = client
-        .get(format!("{base}/health"))
-        .send()
-        .map_err(|_| failure("verifying deployment health"))?;
-    if !health.status().is_success() {
-        return Err(failure("verifying deployment health"));
+/// 配備直後は入口がまだ届かないことがあるため、接続の失敗・404・5xx に限り `budget` の間は試し直す。
+fn wait_for_health(
+    client: &Client,
+    url: &str,
+    budget: Duration,
+    interval: Duration,
+) -> Result<reqwest::blocking::Response> {
+    let deadline = Instant::now() + budget;
+    let mut announced = false;
+    loop {
+        let response = client.get(url).send();
+        let pending = match &response {
+            Ok(response) => {
+                response.status() == reqwest::StatusCode::NOT_FOUND
+                    || response.status().is_server_error()
+            }
+            Err(error) => error.is_connect() && !error.is_timeout(),
+        };
+        if !pending || Instant::now() + interval >= deadline {
+            return response
+                .ok()
+                .filter(|response| response.status().is_success())
+                .ok_or_else(|| failure("verifying deployment health"));
+        }
+        if !announced {
+            println!("Deployment health: waiting for the endpoint");
+            announced = true;
+        }
+        std::thread::sleep(interval);
     }
+}
+
+fn verify_endpoint(client: &Client, base: &str, key: Option<&str>) -> Result<()> {
+    let health = wait_for_health(
+        client,
+        &format!("{base}/health"),
+        Duration::from_secs(60),
+        Duration::from_secs(2),
+    )?;
     health
         .bytes()
         .map_err(|_| failure("reading deployment health"))?;
@@ -2848,7 +2877,88 @@ mod tests {
         }
     }
 
-    // Direct tests for the decision logic. `Script` replays canned Cloudflare replies.
+    /// 要求ごとに次の応答を返すローカルの HTTP サーバー。
+    fn serve(replies: Vec<(u16, String)>) -> (String, std::thread::JoinHandle<()>) {
+        use std::{io::Write, net::TcpListener};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for (status, body) in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.read(&mut [0u8; 4096]);
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        (base, server)
+    }
+
+    #[test]
+    fn cloudflare_failures_name_status_and_codes_without_the_body() {
+        let secret = json!({"success":false,"errors":[
+            {"code":10000,"message":"owner-secret-1"},
+            {"code":7003,"message":"owner-secret-2"}
+        ]});
+        for (status, body, expected) in [
+            (
+                403,
+                secret.to_string(),
+                "running (HTTP 403, code 10000, code 7003)",
+            ),
+            (
+                200,
+                secret.to_string(),
+                "running (HTTP 200, code 10000, code 7003)",
+            ),
+            (
+                502,
+                "<html>owner-secret</html>".to_owned(),
+                "reading (HTTP 502)",
+            ),
+        ] {
+            let (base, server) = serve(vec![(status, body)]);
+            let response = Client::new().get(base).send().unwrap();
+            let error = message(cloudflare_reply(response, "reading", "running"));
+            assert_eq!(error, failed(expected));
+            assert!(!error.contains("owner-secret"));
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn the_first_health_check_waits_for_a_new_deployment() {
+        let (base, server) = serve(vec![
+            (404, String::new()),
+            (503, String::new()),
+            (200, String::new()),
+        ]);
+        wait_for_health(
+            &Client::new(),
+            &base,
+            Duration::from_secs(30),
+            Duration::from_millis(10),
+        )
+        .unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn an_unauthorized_health_check_is_not_retried() {
+        let (base, server) = serve(vec![(401, String::new())]);
+        let result = wait_for_health(
+            &Client::new(),
+            &base,
+            Duration::from_secs(30),
+            Duration::from_millis(10),
+        );
+        assert_eq!(message(result), failed("verifying deployment health"));
+        server.join().unwrap();
+    }
+
     fn message<T>(result: Result<T>) -> String {
         match result {
             Ok(_) => panic!("expected an error"),
@@ -3016,15 +3126,12 @@ mod tests {
             );
         }
         #[test]
-        fn the_longest_valid_name() {
+        fn names_at_the_edges_of_the_rule_are_accepted() {
             let name = "a".repeat(63);
             assert_eq!(
                 parsed(&["--worker-name", name.as_str()]).worker.as_deref(),
                 Some(name.as_str())
             );
-        }
-        #[test]
-        fn a_name_with_digits_and_inner_hyphens() {
             assert_eq!(
                 parsed(&["--database-name", "a-1-b"]).database.as_deref(),
                 Some("a-1-b")
@@ -3641,7 +3748,6 @@ mod tests {
         }
         #[test]
         fn a_reserved_var_name() {
-            // validate_binding_names rejects this first; the guard inside is a second line of defence.
             assert_eq!(
                 message(build(json!({"vars":{"DB":"x"}}), None, json!({}))),
                 "Configuration vars conflict with a required or configured binding; setup stopped before changes."

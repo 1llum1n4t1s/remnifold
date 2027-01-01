@@ -306,7 +306,6 @@ mod roots_context {
         let here = std::env::current_dir().unwrap();
         let uri = roots_uri(&here);
         let result = resolved_source(json!([{"uri":uri},{"uri":uri},{"name":"no uri"}]));
-        // 1 つに決まったので、プロジェクト ID を得て API（到達不能）まで進む。
         assert_eq!(error_text(&result), GENERIC);
     }
 }
@@ -467,7 +466,6 @@ fn real_mcp_transport_preserves_protocol_storage_and_roots() {
         identity["result"]["structuredContent"]["defaultStorageContainer"],
         "memories"
     );
-    // 未解決の "current" は固定エラーで、検索リクエストを送らない。
     let unresolved = mcp.exchange(
         12,
         "tools/call",
@@ -480,7 +478,6 @@ fn real_mcp_transport_preserves_protocol_storage_and_roots() {
             .unwrap()
             .contains("resolved only by the Remnifold Claude Code hook")
     );
-    // 既定ではコンテナー一覧を省き、sessionId で他セッションの行を除く。
     let search = mcp.exchange(
         13,
         "tools/call",
@@ -492,7 +489,6 @@ fn real_mcp_transport_preserves_protocol_storage_and_roots() {
     assert_eq!(structured["discoveredContainerCount"], 1);
     assert_eq!(structured["results"].as_array().unwrap().len(), 1);
     assert_eq!(structured["results"][0]["id"], "mine-doc");
-    // whoAmI の GET 2 件が先に積まれているので、検索リクエストまで読み飛ばす。
     let (_, body) = loop {
         let request = requests_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         if request.0.starts_with("POST /v4/search ") {
@@ -501,7 +497,6 @@ fn real_mcp_transport_preserves_protocol_storage_and_roots() {
     };
     assert_eq!(body["sessionId"], "mine");
     assert!(body.get("indexOnly").is_none());
-    // includeProfile:true ではコンテナー一覧を従来どおり返す。
     let profiled = mcp.exchange(
         14,
         "tools/call",

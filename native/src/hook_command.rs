@@ -1,5 +1,4 @@
 //! Windows の shell frontend に依存しない、固定 Git for Windows 起動文字列。
-// 開発ツール（dev）の Windows フック検証が使う。native 側では参照しない。
 #[cfg(windows)]
 #[allow(dead_code)]
 pub(crate) const WINDOWS_SH: &str = r"C:\Program Files\Git\usr\bin\sh.exe";
@@ -8,7 +7,6 @@ pub(crate) fn windows_script(event: &str) -> Option<String> {
     if !["PreToolUse", "SessionStart", "Stop", "UserPromptSubmit"].contains(&event) {
         return None;
     }
-    // パスはここへ埋めず、sh が環境変数を引用したデータとして読む。
     let script = format!("exec \"$PLUGIN_ROOT/bin/remnifold.exe\" hook {event}");
     let octal = script
         .bytes()
@@ -18,7 +16,6 @@ pub(crate) fn windows_script(event: &str) -> Option<String> {
 }
 
 pub(crate) fn windows_hook_command(event: &str) -> Option<String> {
-    // .exe を省略し、PowerShell の PATHEXT 不備は待たない起動ではなく失敗にする。
     Some(format!(
         r#"C:\"Program Files"\Git\usr\bin\sh -p -c "{}""#,
         windows_script(event)?

@@ -3,6 +3,7 @@
 //! 多プロセス型の Remnifold は、日中に適用すると他のセッションの MCP を強制終了してしまうため
 //! （Velopack の適用は導入先の自分以外の全プロセスを止める）、適用はログオン時だけに行う。
 //! その起動点をここで登録・解除する。
+//! 別の導入先を指すものでも、書かれた実行ファイルが無くなっていれば、移動前の自分の登録として扱う。
 //!
 //! - Windows: HKCU の Run キーに値を1つ置く。値名は packId に紐づけ（`<packId> Update`）、
 //!   別の導入先を指す同名の値は上書きも削除もしない（同じ packId の別の導入や、他の製品の値を壊さない）。
@@ -14,7 +15,7 @@
 //!   `com.kagayoi.<packId>.update.desktop` を置く。デスクトップ環境がログイン時に1回だけ
 //!   `<AppImage> update-apply` を起動する。起動するのは AppImage 本体（マウント先の実行ファイルは起動ごとに
 //!   消えるため）。他の OS と同じく、別の導入先を指す同名のファイルは上書きも削除もしない。
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// 登録の結果。
 #[derive(Debug, PartialEq, Eq)]
@@ -59,7 +60,37 @@ pub fn points_at(command: &str, executable: &Path) -> bool {
     command.to_ascii_lowercase().contains(&needle)
 }
 
-/// 登録する。値が無ければ作り、自分を指す値なら更新し、別の場所を指す値は触らない。
+/// 実体がもう無いと確かめられるパスか（確かめられないときは、あるものとして扱う）。
+pub fn is_gone(path: &Path) -> bool {
+    matches!(path.try_exists(), Ok(false))
+}
+
+/// 実体が無くなった登録先か。相対パスなど、場所を特定できない形は「ある」として扱う。
+fn vanished(path: &Path) -> bool {
+    path.is_absolute() && is_gone(path)
+}
+
+/// 既存の登録が自分のものか。今の実行ファイルを指すか、書かれた実行ファイルの実体が無いもの
+/// （登録名は packId 専用なので、同じ製品の移動前の登録とみなせる）。
+fn owns(
+    existing: &str,
+    executable: &Path,
+    points_at: impl Fn(&str, &Path) -> bool,
+    registered: impl Fn(&str) -> Option<PathBuf>,
+    gone: &dyn Fn(&Path) -> bool,
+) -> bool {
+    points_at(existing, executable) || registered(existing).is_some_and(|path| gone(&path))
+}
+
+/// Run の値から、`update-apply` の直前の引用されたパスを取り出す。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn registered_in_command(command: &str) -> Option<PathBuf> {
+    let quoted = command.strip_suffix(" update-apply")?.strip_suffix('"')?;
+    let (_, path) = quoted.rsplit_once('"')?;
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+/// 登録する。値が無ければ作り、自分のもの（[`owns`]）なら更新し、別の場所を指す値は触らない。
 pub fn register(app_id: &str, executable: &Path) -> std::io::Result<Registration> {
     #[cfg(windows)]
     {
@@ -68,15 +99,16 @@ pub fn register(app_id: &str, executable: &Path) -> std::io::Result<Registration
             windows::RUN_SUBKEY,
             app_id,
             executable,
+            &vanished,
         )
     }
     #[cfg(target_os = "macos")]
     {
-        macos::register_in(&macos::launch_agents_dir(), app_id, executable)
+        macos::register_in(&macos::launch_agents_dir(), app_id, executable, &vanished)
     }
     #[cfg(target_os = "linux")]
     {
-        xdg::register_in(&xdg::autostart_dir(), app_id, executable)
+        xdg::register_in(&xdg::autostart_dir(), app_id, executable, &vanished)
     }
 }
 
@@ -100,7 +132,7 @@ pub fn describe(app_id: &str) -> String {
     }
 }
 
-/// 解除する。自分の導入先を指す値だけを消し、消したかを返す。
+/// 解除する。自分のもの（[`owns`]）だけを消し、消したかを返す。
 pub fn unregister(app_id: &str, executable: &Path) -> std::io::Result<bool> {
     #[cfg(windows)]
     {
@@ -109,22 +141,20 @@ pub fn unregister(app_id: &str, executable: &Path) -> std::io::Result<bool> {
             windows::RUN_SUBKEY,
             app_id,
             executable,
+            &vanished,
         )
     }
     #[cfg(target_os = "macos")]
     {
         let dir = macos::launch_agents_dir();
-        if macos::points_at_file(&dir, app_id, executable) {
-            // 読み込み済みのジョブを外す（未読み込みなら失敗するが、それで構わない）。plist を消すだけでは、
-            // ログアウトまで launchd に定義が残るため。
+        if macos::owns_file(&dir, app_id, executable, &vanished) {
             macos::bootout(app_id);
         }
-        macos::unregister_in(&dir, app_id, executable)
+        macos::unregister_in(&dir, app_id, executable, &vanished)
     }
     #[cfg(target_os = "linux")]
     {
-        // autostart は次のログインで読まれるだけで、常駐の定義は無い（launchctl のような後始末は要らない）。
-        xdg::unregister_in(&xdg::autostart_dir(), app_id, executable)
+        xdg::unregister_in(&xdg::autostart_dir(), app_id, executable, &vanished)
     }
 }
 
@@ -279,7 +309,22 @@ mod xdg {
         body.lines().any(|candidate| candidate == line)
     }
 
-    pub fn register_in(dir: &Path, app_id: &str, executable: &Path) -> io::Result<Registration> {
+    /// 専用キーの行から実行ファイルを取り出す（[`string_value`] の逆）。
+    pub fn registered(body: &str) -> Option<PathBuf> {
+        let value = body
+            .lines()
+            .find_map(|line| line.strip_prefix("X-Remnifold-Executable="))?;
+        let path = value.replace("\\\\", "\\");
+        (!path.is_empty() && string_value(&path).as_deref() == Some(value))
+            .then(|| PathBuf::from(path))
+    }
+
+    pub fn register_in(
+        dir: &Path,
+        app_id: &str,
+        executable: &Path,
+        gone: &dyn Fn(&Path) -> bool,
+    ) -> io::Result<Registration> {
         let path = desktop_path(dir, app_id);
         let home = std::env::var_os("REMNIFOLD_HOME")
             .map(PathBuf::from)
@@ -290,20 +335,24 @@ mod xdg {
                 "the AppImage path cannot be written to a desktop entry",
             )
         })?;
-        // 自分の AppImage を指すファイルだけを最新の定義へ書き直す。
         reconcile(
             read_existing(&path)?.as_deref(),
             &desired,
-            |existing| points_at(existing, executable),
+            |existing| owns(existing, executable, points_at, registered, gone),
             |body| write_file(&path, body),
         )
     }
 
-    pub fn unregister_in(dir: &Path, app_id: &str, executable: &Path) -> io::Result<bool> {
+    pub fn unregister_in(
+        dir: &Path,
+        app_id: &str,
+        executable: &Path,
+        gone: &dyn Fn(&Path) -> bool,
+    ) -> io::Result<bool> {
         let path = desktop_path(dir, app_id);
         remove_own(
             read_existing(&path)?.as_deref(),
-            |existing| points_at(existing, executable),
+            |existing| owns(existing, executable, points_at, registered, gone),
             || std::fs::remove_file(&path),
         )
     }
@@ -318,18 +367,16 @@ mod xdg {
 
         #[test]
         fn entry_is_created_updated_and_removed_only_for_the_own_appimage() {
-            // 置き場のフォルダーが無くても作る（新しい利用者環境には autostart が無いことがある）。
             let dir = scratch();
             let mine = Path::new("/home/a b/Apps/RemnifoldApp.AppImage");
             let other = Path::new("/opt/RemnifoldApp.AppImage");
             assert_eq!(
-                register_in(&dir, "TestApp", mine).unwrap(),
+                register_in(&dir, "TestApp", mine, &|_| false).unwrap(),
                 Registration::Created
             );
-            // 他の製品のファイルは、登録・解除のどちらでも変わらない。
             std::fs::write(dir.join("other.desktop"), "other").unwrap();
             assert_eq!(
-                register_in(&dir, "TestApp", mine).unwrap(),
+                register_in(&dir, "TestApp", mine, &|_| false).unwrap(),
                 Registration::Unchanged
             );
             let path = desktop_path(&dir, "TestApp");
@@ -344,17 +391,14 @@ mod xdg {
             ] {
                 assert!(body.lines().any(|line| line == needed), "{needed}");
             }
-            // テストの実行環境に REMNIFOLD_HOME があれば env 経由になるため、末尾だけを確かめる。
             assert!(body.lines().any(|line| line.starts_with("Exec=")
                 && line.ends_with("\"/home/a b/Apps/RemnifoldApp.AppImage\" update-apply")));
-            // 別の導入先からの登録・解除は、既存のファイルを変えない。
             assert_eq!(
-                register_in(&dir, "TestApp", other).unwrap(),
+                register_in(&dir, "TestApp", other, &|_| false).unwrap(),
                 Registration::ForeignKept
             );
-            assert!(!unregister_in(&dir, "TestApp", other).unwrap());
+            assert!(!unregister_in(&dir, "TestApp", other, &|_| false).unwrap());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
-            // 古い定義でも、自分を指していれば書き直す。
             std::fs::write(
                 &path,
                 format!(
@@ -364,12 +408,12 @@ mod xdg {
             )
             .unwrap();
             assert_eq!(
-                register_in(&dir, "TestApp", mine).unwrap(),
+                register_in(&dir, "TestApp", mine, &|_| false).unwrap(),
                 Registration::Updated
             );
-            assert!(unregister_in(&dir, "TestApp", mine).unwrap());
+            assert!(unregister_in(&dir, "TestApp", mine, &|_| false).unwrap());
             assert!(!path.exists());
-            assert!(!unregister_in(&dir, "TestApp", mine).unwrap());
+            assert!(!unregister_in(&dir, "TestApp", mine, &|_| false).unwrap());
             assert_eq!(
                 std::fs::read_to_string(dir.join("other.desktop")).unwrap(),
                 "other"
@@ -380,7 +424,6 @@ mod xdg {
         #[test]
         fn exec_quotes_reserved_characters_and_carries_home() {
             let exe = Path::new(r#"/tmp/a"b$c`d\e%f/R.AppImage"#);
-            // 引数の引用（\ " $ ` を \ で前置）→ 文字列値として \ を重ねる → % を重ねる。
             assert_eq!(
                 exec_line(exe, None).unwrap(),
                 r#""/tmp/a\\"b\\$c\\`d\\\\e%%f/R.AppImage" update-apply"#
@@ -390,13 +433,11 @@ mod xdg {
                 with_home,
                 r#"/usr/bin/env "REMNIFOLD_HOME=/h o" "/x/R.AppImage" update-apply"#
             );
-            // 改行を含むパスは表せないので登録しない。
             assert!(desktop_body("TestApp", Path::new("/tmp/a\nb"), None).is_none());
             assert!(!points_at(
                 "X-Remnifold-Executable=/tmp/a",
                 Path::new("/tmp/a\nb")
             ));
-            // 専用キーの行の完全一致だけを見る（前方一致する別のパスは違う）。
             let body = desktop_body("TestApp", Path::new("/x/R.AppImage"), None).unwrap();
             assert!(points_at(&body, Path::new("/x/R.AppImage")));
             assert!(!points_at(&body, Path::new("/x/R.App")));
@@ -412,10 +453,10 @@ mod xdg {
             std::os::unix::fs::symlink(&target, desktop_path(&dir, "TestApp")).unwrap();
             let exe = Path::new("/x/R.AppImage");
             assert_eq!(
-                register_in(&dir, "TestApp", exe).unwrap(),
+                register_in(&dir, "TestApp", exe, &|_| false).unwrap(),
                 Registration::ForeignKept
             );
-            assert!(!unregister_in(&dir, "TestApp", exe).unwrap());
+            assert!(!unregister_in(&dir, "TestApp", exe, &|_| false).unwrap());
             assert_eq!(std::fs::read_to_string(&target).unwrap(), "x");
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -433,7 +474,7 @@ mod xdg {
 ///   これが無いと入れ替えの途中で UpdateMac が止められてしまう。
 /// - 呼び出し元に `REMNIFOLD_HOME` があれば（設定・状態の置き場の上書き）、ログイン時にも同じ場所を使うよう
 ///   `EnvironmentVariables` に引き継ぐ。
-#[cfg(target_os = "macos")]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod macos {
     use super::*;
     use std::{io, path::PathBuf};
@@ -487,42 +528,72 @@ mod macos {
         ))
     }
 
-    pub fn points_at_file(dir: &Path, app_id: &str, executable: &Path) -> bool {
+    /// ProgramArguments の最初の文字列を取り出す（[`escape`] の逆）。
+    pub fn registered(body: &str) -> Option<PathBuf> {
+        let (_, arguments) = body.split_once("<key>ProgramArguments</key>")?;
+        let array = arguments.trim_start().strip_prefix("<array>")?;
+        let value = array.trim_start().strip_prefix("<string>")?;
+        let (value, _) = value.split_once("</string>")?;
+        let path = value
+            .replace("&quot;", "\"")
+            .replace("&gt;", ">")
+            .replace("&lt;", "<")
+            .replace("&amp;", "&");
+        (!path.is_empty() && escape(&path) == value).then(|| PathBuf::from(path))
+    }
+
+    pub fn owns_file(
+        dir: &Path,
+        app_id: &str,
+        executable: &Path,
+        gone: &dyn Fn(&Path) -> bool,
+    ) -> bool {
         read_existing(&plist_path(dir, app_id))
             .ok()
             .flatten()
-            .is_some_and(|body| points_at(&body, executable))
+            .is_some_and(|body| owns(&body, executable, points_at, registered, gone))
     }
 
-    pub fn register_in(dir: &Path, app_id: &str, executable: &Path) -> io::Result<Registration> {
+    pub fn register_in(
+        dir: &Path,
+        app_id: &str,
+        executable: &Path,
+        gone: &dyn Fn(&Path) -> bool,
+    ) -> io::Result<Registration> {
         let path = plist_path(dir, app_id);
         let home = std::env::var_os("REMNIFOLD_HOME")
             .map(PathBuf::from)
             .filter(|home| home.is_absolute());
         let desired = plist_body(app_id, executable, home.as_deref());
-        // 自分の導入先を指す plist だけを最新の定義へ書き直す。
         reconcile(
             read_existing(&path)?.as_deref(),
             &desired,
-            |existing| points_at(existing, executable),
+            |existing| owns(existing, executable, points_at, registered, gone),
             |body| write_file(&path, body),
         )
     }
 
-    pub fn unregister_in(dir: &Path, app_id: &str, executable: &Path) -> io::Result<bool> {
+    pub fn unregister_in(
+        dir: &Path,
+        app_id: &str,
+        executable: &Path,
+        gone: &dyn Fn(&Path) -> bool,
+    ) -> io::Result<bool> {
         let path = plist_path(dir, app_id);
         remove_own(
             read_existing(&path)?.as_deref(),
-            |existing| points_at(existing, executable),
+            |existing| owns(existing, executable, points_at, registered, gone),
             || std::fs::remove_file(&path),
         )
     }
 
+    #[cfg(target_os = "macos")]
     unsafe extern "C" {
         fn getuid() -> u32;
     }
 
     /// ログイン中の利用者の GUI ドメインから、このジョブを外す。失敗（未読み込みなど）は無視する。
+    #[cfg(target_os = "macos")]
     pub fn bootout(app_id: &str) {
         // SAFETY: getuid は引数を取らず、失敗しない。
         let uid = unsafe { getuid() };
@@ -551,15 +622,14 @@ mod macos {
             let dir = scratch();
             let mine = Path::new("/Users/a b/Apps/Remnifold.app/Contents/MacOS/remnifold");
             let other = Path::new("/Applications/Remnifold.app/Contents/MacOS/remnifold");
-            // 他の製品の plist は、登録・解除のどちらでも変わらない。
             std::fs::write(dir.join("com.example.other.plist"), "other").unwrap();
 
             assert_eq!(
-                register_in(&dir, "TestApp", mine).unwrap(),
+                register_in(&dir, "TestApp", mine, &|_| false).unwrap(),
                 Registration::Created
             );
             assert_eq!(
-                register_in(&dir, "TestApp", mine).unwrap(),
+                register_in(&dir, "TestApp", mine, &|_| false).unwrap(),
                 Registration::Unchanged
             );
             let path = plist_path(&dir, "TestApp");
@@ -575,22 +645,20 @@ mod macos {
                 assert!(body.contains(needed), "{needed}");
             }
             assert!(!body.contains("KeepAlive"));
-            // 別の導入先からの登録・解除は、既存の plist を変えない。
             assert_eq!(
-                register_in(&dir, "TestApp", other).unwrap(),
+                register_in(&dir, "TestApp", other, &|_| false).unwrap(),
                 Registration::ForeignKept
             );
-            assert!(!unregister_in(&dir, "TestApp", other).unwrap());
+            assert!(!unregister_in(&dir, "TestApp", other, &|_| false).unwrap());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
-            // 古い定義でも、自分を指していれば書き直す。
             std::fs::write(&path, format!("<string>{}</string>", mine.display())).unwrap();
             assert_eq!(
-                register_in(&dir, "TestApp", mine).unwrap(),
+                register_in(&dir, "TestApp", mine, &|_| false).unwrap(),
                 Registration::Updated
             );
-            assert!(unregister_in(&dir, "TestApp", mine).unwrap());
+            assert!(unregister_in(&dir, "TestApp", mine, &|_| false).unwrap());
             assert!(!path.exists());
-            assert!(!unregister_in(&dir, "TestApp", mine).unwrap());
+            assert!(!unregister_in(&dir, "TestApp", mine, &|_| false).unwrap());
             assert_eq!(
                 std::fs::read_to_string(dir.join("com.example.other.plist")).unwrap(),
                 "other"
@@ -608,6 +676,7 @@ mod macos {
             assert!(!plist_body("TestApp", exe, None).contains("EnvironmentVariables"));
         }
 
+        #[cfg(unix)]
         #[test]
         fn a_linked_plist_is_treated_as_foreign() {
             let dir = scratch();
@@ -616,10 +685,10 @@ mod macos {
             std::os::unix::fs::symlink(&target, plist_path(&dir, "TestApp")).unwrap();
             let exe = Path::new("/x/remnifold");
             assert_eq!(
-                register_in(&dir, "TestApp", exe).unwrap(),
+                register_in(&dir, "TestApp", exe, &|_| false).unwrap(),
                 Registration::ForeignKept
             );
-            assert!(!unregister_in(&dir, "TestApp", exe).unwrap());
+            assert!(!unregister_in(&dir, "TestApp", exe, &|_| false).unwrap());
             assert_eq!(std::fs::read_to_string(&target).unwrap(), "x");
         }
     }
@@ -800,15 +869,15 @@ mod windows {
         subkey: &str,
         app_id: &str,
         executable: &Path,
+        gone: &dyn Fn(&Path) -> bool,
     ) -> io::Result<Registration> {
         let key = root.create_subkey(subkey)?;
         let name = value_name(app_id);
         let desired = run_command(executable);
-        // 自分の導入先を指す値だけを最新の定義へ張り直す。
         reconcile(
             key.query_string(&name)?.as_deref(),
             &desired,
-            |existing| points_at(existing, executable),
+            |existing| owns(existing, executable, points_at, registered_in_command, gone),
             |value| key.set_string(&name, value),
         )
     }
@@ -818,12 +887,13 @@ mod windows {
         subkey: &str,
         app_id: &str,
         executable: &Path,
+        gone: &dyn Fn(&Path) -> bool,
     ) -> io::Result<bool> {
         let key = root.create_subkey(subkey)?;
         let name = value_name(app_id);
         remove_own(
             key.query_string(&name)?.as_deref(),
-            |existing| points_at(existing, executable),
+            |existing| owns(existing, executable, points_at, registered_in_command, gone),
             || key.delete_value(&name),
         )
     }
@@ -843,45 +913,41 @@ mod windows {
             let hive = scratch_hive();
             let mine = Path::new(r"C:\Apps\Remnifold\current\remnifold.exe");
             let other = Path::new(r"D:\Elsewhere\current\remnifold.exe");
-            // 他の製品の値は、登録・解除のどちらでも変わらない。
             let key = hive.create_subkey(RUN_SUBKEY).unwrap();
             key.set_string("Other", "other.exe").unwrap();
 
             assert_eq!(
-                register_in(&hive, RUN_SUBKEY, "TestApp", mine).unwrap(),
+                register_in(&hive, RUN_SUBKEY, "TestApp", mine, &|_| false).unwrap(),
                 Registration::Created
             );
             assert_eq!(
-                register_in(&hive, RUN_SUBKEY, "TestApp", mine).unwrap(),
+                register_in(&hive, RUN_SUBKEY, "TestApp", mine, &|_| false).unwrap(),
                 Registration::Unchanged
             );
-            // 別の導入先からの登録は、既存の値を上書きしない。
             assert_eq!(
-                register_in(&hive, RUN_SUBKEY, "TestApp", other).unwrap(),
+                register_in(&hive, RUN_SUBKEY, "TestApp", other, &|_| false).unwrap(),
                 Registration::ForeignKept
             );
-            assert!(!unregister_in(&hive, RUN_SUBKEY, "TestApp", other).unwrap());
+            assert!(!unregister_in(&hive, RUN_SUBKEY, "TestApp", other, &|_| false).unwrap());
             let value = key.query_string("TestApp Update").unwrap().unwrap();
             assert!(points_at(&value, mine) && !points_at(&value, other));
             assert!(value.ends_with("update-apply"));
-            // 古い定義（コマンドの形が違う）でも、自分を指していれば張り直す。
             key.set_string(
                 "TestApp Update",
                 &format!("\"{}\" update-apply", mine.display()),
             )
             .unwrap();
             assert_eq!(
-                register_in(&hive, RUN_SUBKEY, "TestApp", mine).unwrap(),
+                register_in(&hive, RUN_SUBKEY, "TestApp", mine, &|_| false).unwrap(),
                 Registration::Updated
             );
-            assert!(unregister_in(&hive, RUN_SUBKEY, "TestApp", mine).unwrap());
+            assert!(unregister_in(&hive, RUN_SUBKEY, "TestApp", mine, &|_| false).unwrap());
             assert!(key.query_string("TestApp Update").unwrap().is_none());
             assert_eq!(
                 key.query_string("Other").unwrap().as_deref(),
                 Some("other.exe")
             );
-            // 無い値の解除は何もしない。
-            assert!(!unregister_in(&hive, RUN_SUBKEY, "TestApp", mine).unwrap());
+            assert!(!unregister_in(&hive, RUN_SUBKEY, "TestApp", mine, &|_| false).unwrap());
         }
     }
 }
@@ -889,6 +955,59 @@ mod windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_entry_form_gives_back_the_path_it_was_written_with() {
+        let exe = Path::new(r"/opt/a & <b> \日本語 'c'/remnifold");
+        let body = xdg::desktop_body("TestApp", exe, None).unwrap();
+        assert_eq!(xdg::registered(&body).as_deref(), Some(exe));
+        let body = macos::plist_body("TestApp", exe, None);
+        assert_eq!(macos::registered(&body).as_deref(), Some(exe));
+        assert_eq!(
+            registered_in_command(&run_command(exe)).as_deref(),
+            Some(exe)
+        );
+        for unreadable in ["", "other.exe", "<string>/x</string>"] {
+            assert_eq!(xdg::registered(unreadable), None);
+            assert_eq!(macos::registered(unreadable), None);
+            assert_eq!(registered_in_command(unreadable), None);
+        }
+    }
+
+    #[test]
+    fn an_entry_is_ours_when_it_names_this_file_or_a_vanished_one() {
+        let now = Path::new("/new/remnifold");
+        let points = |existing: &str, path: &Path| Path::new(existing) == path;
+        let registered = |existing: &str| (!existing.is_empty()).then(|| PathBuf::from(existing));
+        let ours = |existing: &str, gone: bool| owns(existing, now, points, registered, &|_| gone);
+        assert!(ours("/new/remnifold", false));
+        assert!(ours("/old/remnifold", true));
+        assert!(!ours("/old/remnifold", false));
+        assert!(!ours("", true));
+        assert!(!vanished(Path::new("remnifold.exe")));
+        let file = std::env::temp_dir().join(format!("remnifold-gone-{}", uuid::Uuid::new_v4()));
+        assert!(vanished(&file));
+        std::fs::write(&file, "x").unwrap();
+        assert!(!vanished(&file));
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    /// 旧版で移動し、状態に以前のパスが残っていない利用者（登録は実体の無い元のパスのまま）。
+    #[test]
+    fn an_entry_left_at_a_vanished_path_is_taken_over() {
+        let dir = std::env::temp_dir().join(format!("remnifold-moved-{}", uuid::Uuid::new_v4()));
+        let (old, new) = (dir.join("old.AppImage"), dir.join("new.AppImage"));
+        assert_eq!(
+            xdg::register_in(&dir, "TestApp", &old, &vanished).unwrap(),
+            Registration::Created
+        );
+        assert_eq!(
+            xdg::register_in(&dir, "TestApp", &new, &vanished).unwrap(),
+            Registration::Updated
+        );
+        assert!(xdg::unregister_in(&dir, "TestApp", &new, &vanished).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn command_quotes_the_path_and_names_the_subcommand() {

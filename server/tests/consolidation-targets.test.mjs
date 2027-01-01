@@ -1,12 +1,3 @@
-// 統合対象の集計（consolidationTargets）の変更が、結果（順序・値・件数）を変えないことを確かめる。
-// - 旧文はこのテストに固定した版（memories 全走査の WITH raw / unconsolidated）。新文は製品コード（server/src/index.ts）が
-//   実際に発行した文をフックで捕まえたものを使う。projectKey 指定時の文は旧文と空白を畳んで一致すること、束縛は [projectKey]。
-//   指定なしの文は射影から始まり、束縛なし。
-// - 同値: 同じ DB・同じ乱択の操作列（recallable 0/1・型違い metadata・sm_consolidation・topic_revision NULL・forget/復元・
-//   versions・sources の有無と版違い・複数 container・project 有無）で、新旧の全行を順序込みで比べる。
-//   スキーマは 0018 まで（旧索引・新索引なし）と 0019 まで（新索引）の両方。
-// - 計画: 0019 では anti-join が新しい被覆索引を使い、旧索引は消えて本数は変わらないこと。時間は測らない。
-// - 1 ケースにつき fixture は1つだけ。変種ごとにケースを分ける。
 import test, { assert } from './support/test.mjs';
 import { fixture } from './worker-fixture.mjs';
 import worker from '../src/index.ts';
@@ -57,7 +48,6 @@ function capture(f) {
 }
 const targetsOf = (log) => log.filter((e) => /^WITH (raw|candidate) AS/u.test(e.sql));
 
-// 製品の発行文を捕まえる。指定なしは定期実行、指定ありは手動 consolidate（unconsolidatedTarget）から。
 async function productAll(f) {
   f.env.AI_ENRICHMENT_MODE = 'on';
   const log = capture(f);
@@ -137,7 +127,6 @@ function mutate(f, world, rng) {
   }
 }
 
-// 統合元の登録（現在の版・古い版・無し、active/superseded/invalid の統合）。
 function settle(f, world, rng) {
   const run = (sql, ...args) => f.db.prepare(sql).run(...args);
   for (const id of world.memories) {
@@ -193,7 +182,6 @@ for (const schema of ['0018', '0019']) {
       const stats = compare(f, world, hit.sql, [oldSql(true)]);
       assert.equal(stats.mismatches, 0, JSON.stringify(stats));
       assertCovered(stats);
-      // 検出力: recallable の条件を外した文は食い違う。
       const loose = compare(f, world, hit.sql.replace('WHERE p.recallable = 1', 'WHERE 1'), [oldSql(true)], { rounds: 12, seed: 9 });
       assert.ok(loose.mismatches > 0, `recallable sensitivity ${JSON.stringify(loose)}`);
     } finally { f.db.close(); }

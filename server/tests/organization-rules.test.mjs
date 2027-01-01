@@ -10,8 +10,6 @@ const bad = (message) => failure(400, message);
 const base64url = (text) => btoa(text).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 const token = (value) => base64url(JSON.stringify(value));
 
-// ---- boundary ----
-
 test("boundary: a window that ends before the content", () => {
   assert.equal(boundary("abcdef", 1, 3), 4);
 });
@@ -40,13 +38,9 @@ test("boundary: a window that ends exactly at the content end", () => {
   assert.equal(boundary("a\u{1F600}", 0, 3), 3);
 });
 
-// ---- canonical ----
-
 test("canonical: object keys are sorted at every depth", () => {
   assert.equal(canonical({ b: 1, a: [{ d: null, c: "x" }] }), '{"a":[{"c":"x","d":null}],"b":1}');
 });
-
-// ---- fingerprint ----
 
 const SPACE_MANUAL = "8d70577782e546d55e0830e8a417ae7c6be67c8bae7c4c5a2e68272ba0fa9dbf";
 const SPACE_AUTOMATIC = "955da78cc3bad7ce67d0dee8a205d52f4863cd12587d449723e4fc50376e98ab";
@@ -79,8 +73,6 @@ test("fingerprint: the manual-only mark on a source that is not generated", asyn
 test("fingerprint: another container tag", async () => {
   assert.notEqual(await fingerprint("other", {}, "plain"), SPACE_MANUAL);
 });
-
-// ---- projectedMetadata ----
 
 test("projectedMetadata: an empty object", () => {
   assert.deepEqual(projectedMetadata({}), {});
@@ -119,8 +111,6 @@ test("projectedMetadata: topics that are not an array", () => {
   assert.deepEqual(projectedMetadata({ topics: "a" }), {});
 });
 
-// ---- evidenceDates ----
-
 const NO_DATES = { createdAt: null, updatedAt: null, sourceTimestamp: null, sourceUpdatedAt: null, completedAt: null, memoryIndexSourceUpdatedAt: null };
 
 test("evidenceDates: no dates at all", () => {
@@ -155,8 +145,6 @@ test("evidenceDates: a memory index that is not an object", () => {
 test("evidenceDates: a null memory index", () => {
   assert.deepEqual(evidenceDates({}, { memoryIndex: null }), NO_DATES);
 });
-
-// ---- summaryIndex ----
 
 test("summaryIndex: headings, bullets, quotes and links are reduced to text", () => {
   const content = "# Heading\n- first point\n> quoted [link](http://x) `code`\n\n1. numbered\n---\nfirst point\nfifth";
@@ -194,8 +182,6 @@ test("summaryIndex: a content without any displayable line", () => {
 test("summaryIndex: an empty content", () => {
   assert.throws(() => summaryIndex("T", ""), bad("A summary must contain a displayable conclusion or reason"));
 });
-
-// ---- verifiedCaptureVariant ----
 
 const BODY = "Body text";
 const BODY_HASH = "751f5ed0ea11344a2dc5444c7832fc8cd1d7d7eca20330ae8ee5ee7bb4afe98e";
@@ -238,8 +224,6 @@ for (const [name, overrides] of [
   assert.equal(await verifiedCaptureVariant(CURRENT, capture(overrides)), undefined);
 });
 
-// ---- encodeRangeCursor / decodeRangeCursor ----
-
 const ISO_CURSOR = "WyIyMDI2LTAxLTAyVDAzOjA0OjA1LjAwMFoiLCJpZC0xIl0";
 const UNICODE_CURSOR = "WyLoqJjmhrYiLCJ-fn4_Pz8iXQ";
 
@@ -280,8 +264,6 @@ for (const [name, value] of [
 ]) test(`decodeRangeCursor: ${name}`, () => {
   assert.throws(() => decodeRangeCursor(value), bad("Invalid rangeCursor"));
 });
-
-// ---- prepareRequest ----
 
 const UNSET = { requested: undefined, days: undefined, rangeStart: undefined };
 
@@ -348,8 +330,6 @@ test("prepareRequest: days with a broken range cursor", () => {
   assert.throws(() => prepareRequest({ days: 7, rangeCursor: "!" }), bad("Invalid rangeCursor"));
 });
 
-// ---- captureGroupPrefix ----
-
 const groupMeta = (overrides = {}) => ({ sessionId: "s", turn: 3, part: 2, parts: 3, captureKey: "s:3:abc:2:hash", ...overrides });
 const UNSUPPORTED = failure(409, "Capture identity is unsupported; keep this source visible");
 const DISAGREES = failure(409, "Capture identity disagrees with its session, turn or part; keep this source visible");
@@ -392,8 +372,6 @@ for (const [name, overrides] of [
   assert.throws(() => captureGroupPrefix(groupMeta(overrides)), DISAGREES);
 });
 
-// ---- capturePartDisagrees ----
-
 const partMeta = (overrides = {}) => ({ part: 2, parts: 3, ...overrides });
 
 test("capturePartDisagrees: a matching part", () => {
@@ -414,8 +392,6 @@ for (const [name, metadata, key] of [
 ]) test(`capturePartDisagrees: ${name}`, () => {
   assert.equal(capturePartDisagrees(metadata, key, 3), true);
 });
-
-// ---- captureContinuation ----
 
 const nativeMeta = (overrides = {}) => ({ sessionId: "s", turn: 3, part: 1, parts: 2, captureKey: "s:3:abc:1:hash", ...overrides });
 
@@ -455,8 +431,6 @@ test("captureContinuation: a part count that is not an integer", () => {
 test("captureContinuation: 10001 parts", () => {
   assert.deepEqual(captureContinuation(nativeMeta({ parts: 10001 })), { completeCapture: false });
 });
-
-// ---- sourceDeferReason ----
 
 const NONE = { unsafe: false, ambiguous: false, checkpointConflict: false, coarseConflict: false, verified: false, enrichmentOn: false, hasEmbedding: false, recall: "automatic" };
 const EXCLUDED = { enrichmentOn: true, hasEmbedding: true, recall: "excluded" };
@@ -513,8 +487,6 @@ test("sourceDeferReason: a coarse conflict wins over the embedding rule", () => 
   assert.equal(sourceDeferReason({ ...NONE, ...EXCLUDED, coarseConflict: true }), "capture-hash-unverifiable");
 });
 
-// ---- trimToByteBound ----
-
 const LIMIT = 1024 * 1024;
 const big = (size) => "x".repeat(size);
 
@@ -534,8 +506,6 @@ test("trimToByteBound: a single source that is over the bound", () => {
   const sources = [big(LIMIT)];
   assert.throws(() => trimToByteBound({ sources }, [], sources), failure(413, "Prepared organization response exceeds its safe byte bound"));
 });
-
-// ---- groupProgress ----
 
 const progressBody = (overrides = {}) => ({ groupProgress: { status: "partial", memo: "m" }, summaries: [], coverage: [], ...overrides });
 
@@ -599,8 +569,6 @@ test("groupProgress: summaries that are not an array", () => {
   assert.throws(() => groupProgress("reading", progressBody({ summaries: undefined })), bad("Invalid array field"));
 });
 
-// ---- summaryTopic ----
-
 test("summaryTopic: a plain topic", () => {
   assert.equal(summaryTopic("billing"), "billing");
 });
@@ -637,8 +605,6 @@ for (const [name, character] of [["NUL", "\u0000"], ["unit separator", "\u001f"]
 test("summaryTopic: the reserved unclassified name in any case", () => {
   assert.throws(() => summaryTopic("__Unclassified__"), bad("Invalid summary topic"));
 });
-
-// ---- readOrganizationBody ----
 
 const post = (body) => new Request("https://example.test/organization", { method: "POST", body });
 const chunked = (parts) => {
@@ -690,5 +656,5 @@ test("readOrganizationBody: JSON that is not an object", async () => {
 });
 
 test("readOrganizationBody: bytes that are not UTF-8", async () => {
-  await assert.rejects(readOrganizationBody(post(new Uint8Array([0xff]))), TypeError);
+  await assert.rejects(readOrganizationBody(post(new Uint8Array([0xff]))), bad("Invalid organization JSON"));
 });

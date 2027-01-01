@@ -1,11 +1,9 @@
-// Stateless MCP adapter の判定のうち、入力だけから決まるもの。I/O を持たず、mcp.ts が結果に従って動く。
 export type Json = Record<string, unknown>;
 export type ApiCall = { path: string; method?: string; body?: Json };
 export type RpcFailure = { code: number; message: string; status: number };
 export type ToolDefinition = { inputSchema: { properties: Json; required: string[] } };
 
 export const versions = ["2025-11-25", "2025-06-18", "2025-03-26"];
-// RESTと同じく、最大長のUnicode本文とJSONエスケープを収容する。
 export const maxBody = 2 * 1024 * 1024;
 
 export function object(value: unknown): value is Json { return typeof value === "object" && value !== null && !Array.isArray(value); }
@@ -23,8 +21,6 @@ export function validateToolArguments(definition: ToolDefinition, args: Json): v
   for (const key of definition.inputSchema.required) if (!(key in args)) throw new Error(`Missing ${key}`);
 }
 
-// Provenance and space names are stored verbatim; reject secret-bearing identifiers
-// rather than silently changing the target space or project.
 export function assertPlainIdentifiers(args: Json, sanitize: (input: string) => string): void {
   for (const key of ["containerTag", "projectId"]) {
     const value = args[key];
@@ -32,7 +28,6 @@ export function assertPlainIdentifiers(args: Json, sanitize: (input: string) => 
   }
 }
 
-// 読み取り系ツールが呼ぶ内部 API。書き込み系（add_memory）は null。
 export function readToolRequest(name: string, args: Json): ApiCall | null {
   if (name === "search_memory") return { path: "/v4/search", method: "POST", body: { q: args.query, indexOnly: true, manualContext: true, limit: args.limit ?? 8, ...(args.containerTag ? { containerTag: args.containerTag } : { allContainers: true }) } };
   if (name === "getDocument") return { path: `/v3/documents/${encodeURIComponent(args.documentId as string)}${args.sourceCursor ? `?sourceCursor=${encodeURIComponent(args.sourceCursor as string)}` : ""}` };

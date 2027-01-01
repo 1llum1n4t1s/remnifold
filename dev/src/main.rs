@@ -7,12 +7,9 @@ mod client_e2e;
 mod fake_cli;
 mod package;
 mod r2;
-// native と同じ配布形式の実装を共有する。native 側でだけ使う項目（R2 updater 用の設定解析など）は
-// xtask では未使用になるため、このモジュールに限り未使用警告を抑える。
 #[allow(dead_code)]
 #[path = "../../native/src/release_manifest.rs"]
 mod release_manifest;
-// native と同じ保存場所の解決を使い、updater fixture の作業ルートがそれと重ならないことを確かめる。
 #[allow(dead_code)]
 #[path = "../../native/src/paths.rs"]
 mod paths;
@@ -51,6 +48,10 @@ fn run() -> Result<()> {
     }
     ensure_known_command(&command)?;
     let options = parse_options(&mut args)?;
+    anyhow::ensure!(
+        command == "updater-test" || !options.contains_key("--focus"),
+        "--focus is only accepted by updater-test"
+    );
     let target = options
         .get("--target")
         .map(String::as_str)
@@ -88,7 +89,7 @@ fn run() -> Result<()> {
     .dispatch(&command)
 }
 
-const HELP: &str = "cargo xtask <prepare|type-check|native-test|server-test|client-test|updater-test|bootstrap-test|package|verify|check>\n\nOptions: --tool-root <absolute-cache> --work-root <absolute-output>\nPackage: --target <Rust target> --binary <executable> --output <archive>\nSource: --source-mode commit|checkout (package/verify default: commit)\nVerify/update tests: --archive <archive> [--previous-archive <old-native-package>]";
+const HELP: &str = "cargo xtask <prepare|type-check|native-test|server-test|client-test|updater-test|bootstrap-test|package|verify|check>\n\nOptions: --tool-root <absolute-cache> --work-root <absolute-output>\nPackage: --target <Rust target> --binary <executable> --output <archive>\nSource: --source-mode commit|checkout (package/verify default: commit)\nVerify/update tests: --archive <archive> [--previous-archive <old-native-package>]\nDiagnostics (updater-test only): --focus <R2 scenario name>";
 const COMMANDS: [&str; 10] = [
     "prepare",
     "type-check",
@@ -101,7 +102,8 @@ const COMMANDS: [&str; 10] = [
     "verify",
     "check",
 ];
-const OPTIONS: [&str; 9] = [
+const OPTIONS: [&str; 10] = [
+    "--focus",
     "--tool-root",
     "--work-root",
     "--target",
@@ -254,6 +256,7 @@ impl Job<'_> {
             self.binary,
             &archive,
             self.previous_archive().as_deref(),
+            self.options.get("--focus").map(String::as_str),
         )
     }
     fn package(&self) -> Result<()> {
@@ -291,7 +294,6 @@ impl Job<'_> {
         native_tests(repo, configured, work)?;
         server_tests::run(repo, configured, &work.join("server"))?;
         build_native(repo, configured, None, false)?;
-        // `--binary` の指定がなければ build_native が作る既定の実行ファイル（self.binary と同じ解決）。
         let native = self.binary;
         client_e2e::run(repo, configured, &work.join("client"), native)?;
         let output = work
@@ -306,6 +308,7 @@ impl Job<'_> {
             native,
             &archive,
             self.previous_archive().as_deref(),
+            None,
         )?;
         run_command(
             Command::new("git")
@@ -379,9 +382,6 @@ fn run_command(command: &mut Command, stage: &str) -> Result<()> {
     }
     Ok(())
 }
-// `cargo xtask`（cargo run）が xtask へ渡す、パッケージ固有の環境変数。入れ子の cargo がそのまま引き継ぐと、
-// ring などの build.rs（rerun-if-env-changed）の指紋が外側と入れ子で交互に変わり、ring から remnifold まで
-// 毎回再ビルドされる。CARGO_HOME・CARGO_TARGET_DIR・設定系の CARGO_* は残す。
 fn nested_cargo() -> Command {
     let mut command = Command::new(env!("CARGO"));
     for (key, _) in std::env::vars_os() {
@@ -421,8 +421,6 @@ fn build_native(
     }
     run_command(&mut command, "native build")
 }
-// 検証出力の既定は OS の一時フォルダ。特定のドライブやフォルダ構成を前提にしない。
-// Windows は canonicalize すると `\\?\` 付きになり後段のパス検査と相性が悪いため、temp_dir をそのまま使う。
 fn default_work() -> Result<PathBuf> {
     let temp = std::env::temp_dir();
     Ok(if cfg!(windows) {
@@ -458,7 +456,6 @@ fn native_tests(repo: &Path, tools: &tools::Toolchain, work: &Path) -> Result<()
         .env("REMNIFOLD_ESBUILD", &tools.esbuild)
         .env("REMNIFOLD_VALIDATION_DIR", &isolated)
         .env("CODEX_HOME", isolated.join("codex"))
-        // テストが Remnifold 自身の設定フォルダ（OS 標準の場所）へ書かないよう隔離する。
         .env("REMNIFOLD_HOME", isolated.join("remnifold-home"))
         .env("NO_PROXY", "127.0.0.1,localhost,::1")
         .env("TEMP", &temporary)

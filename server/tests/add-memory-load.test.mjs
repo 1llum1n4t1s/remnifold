@@ -1,12 +1,6 @@
-// customId 付き保存の D1 往復を確認する。
-// - 生成要約・生成チェックポイントの事前確認は1文にまとめ、要約の拒否を優先する。
-// - 保存行の ID と無効化したチェックポイントは書込み batch 末尾の SELECT で読み、batch 後に別の文を出さない。
-// - 既存 customId の更新では、従来どおり最初に作られた行の ID を返す。
 import test, {assert} from './support/test.mjs';
 import {fixture, scenarioWithLogs as scenario} from './worker-fixture.mjs';
 
-// batch 末尾の SELECT で読んだ無効化チェックポイントに対して、派生記憶の後片付けが1回だけ走ることを確認する。
-// 末尾 SELECT が空を返すと、この後片付け（facts/topics 削除と未支持 facts の復元）が黙って抜けるため直接数える。
 scenario('custom-id upsert cleans up the checkpoint it invalidated from the write batch', async (f) => {
   await f.seed();
   const consolidated = await f.consolidate();
@@ -37,7 +31,6 @@ test('custom-id saves read generated guards once and resolve the stored row insi
     const save = (content) => f.api('/v3/documents', { containerTag: 'memories', customId: 'load-custom', content, metadata: { type: 'note' } });
     const first = await save('最初の内容');
     assert.equal(first.status, 201, JSON.stringify(first.body));
-    // 応答までに出た文だけを数える（補強処理は応答後の waitUntil で動く）。
     assert.equal(statements.filter((sql) => sql.includes('AS summary') && sql.includes('AS checkpoint')).length, 1, statements.join('\n---\n'));
     assert.equal(statements.filter((sql) => /memory_organization_versions|memory_consolidations/.test(sql)).length, 1, statements.join('\n---\n'));
     assert.equal(statements.some((sql) => sql.trim() === 'SELECT id FROM memories WHERE container_tag = ? AND custom_id = ?'), false);

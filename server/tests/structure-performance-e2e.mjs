@@ -1,7 +1,3 @@
-// 失敗条件: 公開JSON/キー順・AI/Vectorize入力・DB更新順・revisionガード・診断順が変わる、
-// 再調整の探索/digestや検索のexcerpt/pattern/小文字化が減らない、index投影が本文を評価する。
-// 実行: cargo xtask server-test
-// 実Workerの公開JSON・SQL/AI/Vectorizeの順序を固定期待へ照合し、現在の処理回数も確認する。
 import test, { assert, recordMetrics } from "./support/test.mjs";
 import { DatabaseSync } from "./support/sqlite.mjs";
 import observed from "./support/observed.mjs";
@@ -144,7 +140,6 @@ for (const indexOnly of [false, true]) scenario(`search ${indexOnly ? "index" : 
   const { timing: _timing, ...body } = result.body;
   return { public: { status: result.status, body, events: f.events }, counts: module.counts() };
 }, (current) => {
-  // 同一requestのFTS順位・indexedMemoriesで成功したpatternを共有する。
   assert.equal(current.counts.indexQueryPatterns, 1);
   assert.equal(current.counts.excerpt, indexOnly ? 0 : 3);
   assert.equal(current.counts.candidateLower, 12);

@@ -53,7 +53,6 @@ function scenario(name, run) { test(`organization: ${name}`, async () => {
   try { await run({ ...f, save, prepare, payload,cleanup:callback=>cleanup.push(callback) }); } finally { for(const callback of cleanup)callback();await f.drain(); f.db.close(); }
 }); }
 
-// 会話の元記録を1件整理して公開する。pending は公開前のスナップショット。
 async function publishedConversation(f) {
   const id = await f.save(undefined, { type: 'conversation', sessionId: 'old-task' });
   const batch = await f.prepare(); const body = f.payload(batch);
@@ -165,7 +164,6 @@ scenario('two required summaries: the original stays readable after forgetting o
   assert.equal((await f.api(`/v3/documents/${id}`, undefined, 'GET')).status, 200);
 });
 
-// 元記録を1件整理して公開し、その後に変更を1つ加える。
 async function mutatedAfterPublication(f, mutation) {
   const id = await f.save(); const result = await f.api('/v4/organize/commit', f.payload(await f.prepare()));
   assert.equal(result.status, 200); const summary = result.body.summaries[0];
@@ -190,7 +188,6 @@ for (const mutation of ['forget', 'delete']) scenario(`${mutation} does not revi
   assert.equal((await f.api(`/v3/documents/${id}`, undefined, 'GET')).status, 404);
 });
 
-// 公開前に失敗する3つの経路。どれも要約と非表示印を残さない。
 scenario('a commit after a late mutation answers 409', async f => {
   const id = await f.save(); const body = f.payload(await f.prepare());
   await f.api(`/v3/documents/${id}`, { content: 'New revision' }, 'PATCH');
@@ -297,8 +294,6 @@ async function replacedSummary(f) {
   const firstId = await f.save('First evidence');
   const first = await f.api('/v4/organize/commit', f.payload(await f.prepare())); assert.equal(first.status, 200);
   const secondId = await f.save('Second evidence'); let next;
-  // 生成summaryだけのID windowでは、対象sourceがあっても空の結果を返せる。
-  // この3レコードでは空windowの次にcursorが折り返すため、prepareは最大2回で足りる。
   for (let attempt = 0; attempt < 2; attempt++) {
     next = await f.prepare();
     if (next.sources.some(source => source.id === secondId)) break;
@@ -360,8 +355,6 @@ async function checkpointProvenance(f, recursive) {
   const batch = await f.prepare(); assert.ok(batch.sources.find(s => s.id === old.memoryId));
   assert.equal((await f.api('/v4/organize/commit', f.payload(batch))).status, 200);
   await f.drain();
-  // This fixture represents confirmed vector visibility; dedicated semantic
-  // scenarios below exercise the actual reconciliation path.
   f.db.prepare("UPDATE memories SET vector_status='indexed' WHERE embedding_status='done' AND embedding_json IS NOT NULL").run();
   const hiddenBefore = f.db.prepare('SELECT COUNT(*) n FROM memory_organization_hidden').get().n;
   await f.api(`/v3/documents/${ids[0]}`, undefined, 'DELETE');
@@ -423,7 +416,6 @@ scenario('large checkpoint membership stays normalized and can be deferred indep
   f.DB.hooks.execute = undefined;
   assert.equal(f.db.prepare('SELECT COUNT(*) n FROM memory_organization_hidden WHERE memory_id=?').get('000-organization-checkpoint').n, 0);
   assert.equal(f.db.prepare('SELECT COUNT(*) n FROM memory_organization_dependencies').get().n, 19);
-  // Make the deferred checkpoint eligible again without changing user memory.
   f.db.prepare("UPDATE memory_organization_progress SET next_attempt='2000-01-01' WHERE memory_id='000-organization-checkpoint'").run();
   const next = await f.prepare(); const body = f.payload(next);
   assert.ok(next.sources.some(s => s.id === '000-organization-checkpoint'));
@@ -600,7 +592,6 @@ scenario('AI-off organization preserves over 200 original vectors for immediate 
     ids.push(id);vector.seedEmbedding(id,n===200?0:1);
   }
   for(let n=0;n<40;n++){
-    // An empty bounded ID window is not proof that discovery is complete.
     const batch=await f.prepare();if(!batch.sources.length)continue;
     assert.equal((await f.api('/v4/organize/commit',f.payload(batch))).status,200);
   }
@@ -610,7 +601,6 @@ scenario('AI-off organization preserves over 200 original vectors for immediate 
   f.env.AI_ENRICHMENT_MODE='on';vector.control.hits=[ids[200]];
   const result=await f.api('/v4/search',{q:'SemanticallyDistinctQuery',allContainers:true});
   assert.equal(result.status,200);assert.ok(result.body.results.some(item=>item.id===ids[200]),'Retained original vector must support immediate AI-on semantic search');
-  // Once replacements are semantically ready, remove all covered originals in bounded cron pages.
   for(let n=0;n<6;n++)await tick(f);
   assert.equal(f.db.prepare('SELECT COUNT(*) n FROM memory_organization_hidden').get().n,201);
   for(let n=0;n<3;n++)await tick(f);
@@ -627,7 +617,6 @@ scenario('AI-off organization preserves over 200 original vectors for immediate 
   vector.control.onUpsert=async()=>{failures++;throw Error('temporary reappearance upsert failure')};
   await tick(f);assert.ok(failures>0,'Reappearance reconciliation must attempt vector registration');
   vector.control.onUpsert=null;
-  // Move the failed attempts past the existing retry delay without sleeping.
   f.db.prepare("UPDATE memories SET vector_attempted_at='2000-01-01' WHERE vector_status='failed' AND is_forgotten=0").run();
   for(let n=0;n<6;n++)await tick(f);
   assert.ok(ids.every(id=>vector.vectors.has(id)),'Bounded reconciliation retries must restore every original vector');assert.equal(vector.ai.length,aiBefore);
@@ -661,7 +650,6 @@ scenario('summary embeddings preserve semantic-only search and hidden-vector cro
   const vector=semanticFixture(f);vector.seedEmbedding(original);vector.seedEmbedding(other);vector.control.hits=[original];
   f.env.AI_ENRICHMENT_MODE='on';
   const batch=await f.prepare();const body=f.payload(batch);
-  // Keep the unrelated record independent from the organized source.
   body.summaries[0].sources=[original];body.coverage.find(item=>item.id===other).status='deferred';body.coverage.find(item=>item.id===other).summaries=[];
   const result=await f.api('/v4/organize/commit',body);assert.equal(result.status,200);const summary=result.body.summaries[0].memoryId;
   await f.drain();assert.ok(vector.ai.length);assert.ok(vector.ai.every(input=>input.text));
@@ -686,7 +674,6 @@ scenario('AI disabled or failed summary embedding keeps semantic originals visib
   assert.equal((await f.prepare()).sources.length,0);
   f.env.AI_ENRICHMENT_MODE='on';vector.control.failEmbedding=true;
   const on=await f.api('/v4/search',{q:'',allContainers:true});assert.ok(on.body.results.some(item=>item.id===original));assert.equal((await f.prepare()).sources.length,0);
-  // Existing enrichment records failed stages without rejecting the cron.
   await tick(f);
   assert.equal(f.db.prepare('SELECT embedding_status FROM memories WHERE id=?').get(summary).embedding_status,'failed');
   assert.equal(f.db.prepare('SELECT COUNT(*) n FROM memory_organization_hidden').get().n,0);
@@ -696,7 +683,6 @@ scenario('AI disabled or failed summary embedding keeps semantic originals visib
   assert.ok(vector.ai.every(input=>input.text));
 });
 
-// 埋め込みが止まっている間に、cron・commit の再送・手動の再試行を同時に走らせる。
 async function concurrentClaim(f) {
   await f.save('# ClaimOriginal\nReasons',{title:'ClaimOriginal'});const vector=semanticFixture(f);f.env.AI_ENRICHMENT_MODE='on';
   let release,entered;const blocked=new Promise(resolve=>{release=resolve});f.cleanup(()=>release());const started=new Promise(resolve=>{entered=resolve});
@@ -712,7 +698,6 @@ scenario('concurrent cron, commit replay and manual retry call the embedding AI 
 scenario('concurrent cron, commit replay and manual retry keep the live claim token', async f => { const r=await concurrentClaim(f);assert.equal(r.tokenAfter,r.claim); });
 scenario('concurrent cron, commit replay and manual retry end with the embedding done', async f => { assert.equal((await concurrentClaim(f)).finalStatus,'done'); });
 
-// 期限切れの古い埋め込み試行が止まっている間に、後継の試行が走る。
 async function expiredAttempt(f,failOld) {
   await f.save('# StaleClaim\nReasons',{title:'StaleClaim'});const vector=semanticFixture(f);f.env.AI_ENRICHMENT_MODE='on';
   let release,entered;const blocked=new Promise(resolve=>{release=resolve});f.cleanup(()=>release());const started=new Promise(resolve=>{entered=resolve});let count=0;
@@ -735,7 +720,6 @@ for(const failOld of [false,true]){
   scenario(`expired embedding attempt (${label}): the vector carries the successor claim token`,async f=>{const r=await expiredAttempt(f,failOld);assert.equal(r.vectorAttempt,r.current);});
 }
 
-// 古い試行のベクトル書き込みが止まっている間に、後継が走る。
 async function staleUpsert(f) {
   await f.save('# LateClaimVector\nReasons',{title:'LateClaimVector'});const vector=semanticFixture(f);f.env.AI_ENRICHMENT_MODE='on';
   let release,entered,next;const blocked=new Promise(resolve=>{release=resolve});f.cleanup(()=>release());const started=new Promise(resolve=>{entered=resolve});const successor=new Promise(resolve=>{next=resolve});let writes=0;
@@ -784,7 +768,6 @@ scenario('deletion racing with reappearance repairs the current vector even with
   assert.equal(f.db.prepare('SELECT COUNT(*) n FROM memory_organization_hidden').get().n,0);assert.ok(vector.vectors.has(original));
 });
 
-// 明示除外・旧手動のみ・自動の3種類の元記録を、種類ごとの要約として公開する。
 async function classedSummaries(f) {
   await f.save('ClassNeedle explicit excluded',{memoryIndex:{version:1,title:'ClassNeedle',description:'ClassNeedle excluded',recallable:false}});
   await f.save('ClassNeedle legacy text');
@@ -844,10 +827,8 @@ scenario('class summaries: every embedding call carries text only', async f => {
   assert.ok(vector.ai.every(input=>input.text));
 });
 
-// 登録済み要約を getDocument が読む途中で、別の要求が要約を差し替える。
 async function replacedDuringGetDocument(f) {
   const source=await f.save();const first=await f.api('/v4/organize/commit',f.payload(await f.prepare()));assert.equal(first.status,200);const summary=first.body.summaries[0];
-  // Keep this race fixture inside the next bounded keyset window.
   f.db.prepare(`INSERT INTO memories(id,custom_id,container_tag,content,metadata_json,topic_revision,created_at,updated_at)
     VALUES('zz-get-document-race','zz-get-document-race','memories','Additional evidence','{}','get-document-race-revision',strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'))`).run();
   const next=await f.prepare();const update=f.payload(next);assert.ok(update.summaries.length);Object.assign(update.summaries[0],{id:summary.id,revision:summary.revision});
@@ -915,8 +896,6 @@ scenario('ordinary metadata markers do not impersonate generated organization st
   assert.ok(previews.some(source=>source.id===original));
 });
 
-// 照合済みでベクトル削除済みの非表示行は topK を占有しないので、D1 の semantic fallback は未索引状態の行だけを探す。
-// 非表示行のベクトルが残り得る間（queued/pending、または未照合）は、従来どおり indexed 行も候補に戻す。
 scenario('semantic fallback ignores reconciled hidden rows but keeps indexed candidates while hidden vectors may remain', async f => {
   const original=await f.save('# FallbackOriginal\nVerified source evidence',{title:'FallbackOriginal'});
   const other=await f.save('# FallbackIndexed\nAnother indexed fact',{title:'FallbackIndexed'});
@@ -925,7 +904,6 @@ scenario('semantic fallback ignores reconciled hidden rows but keeps indexed can
   const body=f.payload(await f.prepare());
   body.summaries[0].sources=[original];body.coverage.find(item=>item.id===other).status='deferred';body.coverage.find(item=>item.id===other).summaries=[];
   assert.equal((await f.api('/v4/organize/commit',body)).status,200);await f.drain();
-  // 削除と照合の完了（vector_status='disabled'）まで cron を進める。
   for(let n=0;n<8&&f.db.prepare('SELECT vector_status FROM memories WHERE id=?').get(original).vector_status!=='disabled';n++)await tick(f);
   assert.equal(f.db.prepare('SELECT COUNT(*) n FROM memory_organization_hidden WHERE memory_id=?').get(original).n,1);
   assert.ok(!vector.vectors.has(original),'hidden vector must be deleted by reconciliation');
@@ -945,12 +923,10 @@ scenario('semantic fallback ignores reconciled hidden rows but keeps indexed can
       return {statements,rowsRead,fallbackRows,ids:result.body.results.map(item=>item.id)};
     }finally{f.DB.hooks.all=undefined;f.DB.hooks.first=undefined}
   };
-  // (a) 照合済みで削除済みなら、fallback は状態で絞られ indexed 行の embedding_json を返さない。
   const small=await probe();
   assert.equal(small.statements.filter(item=>item.kind==='check').length,1);
   assert.match(small.statements.find(item=>item.kind==='fallback').sql,/vector_status IN \('pending','queued','failed','disabled'\)/);
   assert.deepEqual(small.fallbackRows,[]);assert.ok(small.ids.includes(other));
-  // 読み取り行数（判定文と本体の合計）はコーパスの行数に比例しない。
   const fillerEmbedding=JSON.stringify(Array.from({length:1024},(_,index)=>index===2?1:0));
   f.env.AI_ENRICHMENT_MODE='off';
   for(let n=0;n<100;n++)await f.save(`# Filler ${n}
@@ -961,12 +937,10 @@ Bulk indexed row`,{title:`Filler ${n}`});
   assert.deepEqual(large.fallbackRows,[]);
   assert.ok(large.rowsRead<=small.rowsRead+10,`rowsRead small=${small.rowsRead} large=${large.rowsRead}`);
   assert.ok(large.rowsRead<100,`rowsRead large=${large.rowsRead}`);
-  // (b) 非表示行が queued/pending、または未照合（vector_attempted_at IS NULL）なら従来どおり indexed 行も候補に戻る。
   for(const [status,attempted] of [['queued','2000-01-01'],['pending','2000-01-01'],['disabled',null]]){
     f.db.prepare('UPDATE memories SET vector_status=?,vector_attempted_at=? WHERE id=?').run(status,attempted,original);
     const widened=await probe();
     assert.doesNotMatch(widened.statements.find(item=>item.kind==='fallback').sql,/vector_status IN/,`${status}/${attempted}`);
     assert.ok(widened.fallbackRows.includes(other),`${status}/${attempted}`);
   }
-  // group_members 側の非表示行でも同じ判定になることは、判定文が両表を UNION ALL で見ることで担保する。
 });

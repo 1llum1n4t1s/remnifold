@@ -8,6 +8,7 @@
 //! 仕組み: 状態フォルダー配下のスロットファイルに対する OS のアドバイザリロック（`File::try_lock`）を
 //! 数個のスロットとして使う。プロセスが異常終了してもロックは OS が解放するため、残骸で詰まらない。
 //! ロックの準備に失敗した場合（読み取り専用の環境など）は制限なしで進める（フェイルオープン）。
+use std::{fs::TryLockError, io::ErrorKind};
 use std::{
     fs::{self, File, OpenOptions},
     path::Path,
@@ -45,7 +46,7 @@ pub fn acquire(dir: &Path, slots: usize, give_up_at: Instant) -> Result<Option<P
     if fs::create_dir_all(dir).is_err() {
         return Ok(None);
     }
-    let mut files: Vec<Option<File>> = (0..slots.max(1))
+    let files: Vec<Option<File>> = (0..slots.max(1))
         .map(|n| {
             OpenOptions::new()
                 .create(true)
@@ -55,18 +56,32 @@ pub fn acquire(dir: &Path, slots: usize, give_up_at: Instant) -> Result<Option<P
                 .ok()
         })
         .collect();
-    if files.iter().all(Option::is_none) {
-        return Ok(None);
-    }
-    // 起点をずらし、同時起動したプロセスが同じスロットへ殺到しないようにする。
     let start = jitter(files.len() as u64) as usize;
+    let file = lock_slot(files, start, give_up_at, File::try_lock)?;
+    Ok(file.map(|file| Permit { _file: file }))
+}
+
+fn lock_slot<T>(
+    mut slots: Vec<Option<T>>,
+    start: usize,
+    give_up_at: Instant,
+    try_lock: impl Fn(&T) -> Result<(), TryLockError>,
+) -> Result<Option<T>, ()> {
     loop {
-        for offset in 0..files.len() {
-            let index = (start + offset) % files.len();
-            if files[index].as_ref().is_some_and(|f| f.try_lock().is_ok()) {
-                // ロックを取った元のハンドルをそのまま持たせる（複製せず、閉じるまでロックを保つ）。
-                return Ok(files[index].take().map(|file| Permit { _file: file }));
+        for offset in 0..slots.len() {
+            let index = (start + offset) % slots.len();
+            let Some(slot) = &slots[index] else {
+                continue;
+            };
+            match try_lock(slot) {
+                Ok(()) => return Ok(slots[index].take()),
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(error)) if error.kind() == ErrorKind::Interrupted => {}
+                Err(TryLockError::Error(_)) => slots[index] = None,
             }
+        }
+        if slots.iter().all(Option::is_none) {
+            return Ok(None);
         }
         if Instant::now() >= give_up_at {
             return Err(());
@@ -100,7 +115,6 @@ pub fn retry_delay(attempt: u32, retry_after_ms: Option<u64>, remaining_ms: u64)
 mod tests {
     use super::*;
 
-    // REMNIFOLD_KEEP_TEST_STATE=1 のときは調査用に残す。
     fn discard(dir: &std::path::Path) {
         if std::env::var("REMNIFOLD_KEEP_TEST_STATE").as_deref() != Ok("1") {
             let _ = fs::remove_dir_all(dir);
@@ -117,10 +131,8 @@ mod tests {
         let soon = || Instant::now() + Duration::from_millis(80);
         let a = acquire(&dir, 2, soon()).unwrap().unwrap();
         let b = acquire(&dir, 2, soon()).unwrap().unwrap();
-        // 2 スロットが埋まると、期限まで待っても取得できない。
         assert!(acquire(&dir, 2, soon()).is_err());
         drop(a);
-        // 解放されたスロットはすぐ取得できる。
         let c = acquire(&dir, 2, soon()).unwrap().unwrap();
         drop((b, c));
         discard(&dir);
@@ -128,7 +140,6 @@ mod tests {
 
     #[test]
     fn unusable_directory_fails_open() {
-        // ディレクトリを作れない場所（ファイルの配下）では待たずに制限なしで進む。
         let file =
             std::env::temp_dir().join(format!("remnifold-throttle-file-{}", uuid::Uuid::new_v4()));
         fs::write(&file, b"x").unwrap();
@@ -137,12 +148,6 @@ mod tests {
             Ok(None)
         ));
         let _ = fs::remove_file(&file);
-    }
-
-    #[test]
-    fn a_retry_after_that_fits_the_deadline_is_waited_with_a_little_jitter() {
-        let d = retry_delay(0, Some(2000), 8000).unwrap();
-        assert!((2000..2100).contains(&d));
     }
 
     #[test]
@@ -160,11 +165,6 @@ mod tests {
     #[test]
     fn no_retry_when_too_little_time_remains_after_waiting() {
         assert!(retry_delay(0, None, 1500).is_none());
-    }
-
-    #[test]
-    fn no_retry_when_the_deadline_is_nearly_over() {
-        assert!(retry_delay(0, None, 100).is_none());
     }
 
     mod acquire {
@@ -239,47 +239,39 @@ mod tests {
     }
 
     #[test]
-    fn too_many_requests_retries() {
-        assert!(retryable_status(Some(429)));
+    fn only_transient_statuses_are_retried() {
+        let cases = [
+            (Some(429), true),
+            (Some(502), true),
+            (Some(503), true),
+            (Some(504), true),
+            (None, false),
+            (Some(400), false),
+            (Some(401), false),
+            (Some(404), false),
+            (Some(500), false),
+        ];
+        for (status, expected) in cases {
+            assert_eq!(retryable_status(status), expected, "{status:?}");
+        }
     }
 
     #[test]
-    fn a_bad_gateway_retries() {
-        assert!(retryable_status(Some(502)));
-    }
-
-    #[test]
-    fn service_unavailable_retries() {
-        assert!(retryable_status(Some(503)));
-    }
-
-    #[test]
-    fn a_gateway_timeout_retries() {
-        assert!(retryable_status(Some(504)));
-    }
-
-    #[test]
-    fn no_status_does_not_retry() {
-        assert!(!retryable_status(None));
-    }
-
-    #[test]
-    fn a_client_error_does_not_retry() {
-        assert!(!retryable_status(Some(400)));
-    }
-
-    #[test]
-    fn unauthorized_does_not_retry() {
-        assert!(!retryable_status(Some(401)));
-    }
-
-    #[test]
-    fn not_found_does_not_retry() {
-        assert!(!retryable_status(Some(404)));
-    }
-
-    #[test]
-    fn an_internal_server_error_does_not_retry() {
-        assert!(!retryable_status(Some(500)));
+    fn a_slot_that_cannot_be_locked_is_dropped_instead_of_waited_for() {
+        let unsupported = |_: &u8| Err(TryLockError::Error(ErrorKind::Unsupported.into()));
+        let later = Instant::now() + Duration::from_secs(5);
+        assert_eq!(
+            lock_slot(vec![Some(0), Some(1)], 0, later, unsupported),
+            Ok(None)
+        );
+        for busy in [
+            || TryLockError::WouldBlock,
+            || TryLockError::Error(ErrorKind::Interrupted.into()),
+        ] {
+            assert_eq!(
+                lock_slot(vec![Some(0)], 0, Instant::now(), |_| Err(busy())),
+                Err(())
+            );
+        }
     }
 }

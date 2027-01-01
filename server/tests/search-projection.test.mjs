@@ -1,19 +1,7 @@
-// 検索用の射影テーブル memory_search_projection（migration 0014）が、変更前の検索文と同じ値・同じ結果を保つことを確かめる。
-// - (a) 値の一致: 境界データ（型の揺れ・不正な日付・古い改訂の分類など）を入れた状態で、生きている全行について
-//   射影の各列と「変更前の本番コードの式」の値・型が一致し、射影の欠落と忘却行の残存が0件であること。
-//   埋め戻しは 0014 を適用する前にデータを入れてから適用して確かめる。
-// - (b) 保守: 書込み経路を1つ実行するたびに、射影テーブルとビュー memory_search_projection_source の差分が両方向で0行であること。
-// - (c) 文面の固定: 派生式の唯一の定義であるビューの文面と、比較の基準に使う変更前の式の文面をハッシュで固定する。
-// - 読み取り側: 変更前の本番 SQL（このファイルに固定）を同じ束縛値で直接実行し、id の並びと件数が完全に一致すること、
-//   D1 の読み取り行数（Durable Object SQLite の rowsRead）が変更前以下で、分類数・検索語数に比例して増えないこと、
-//   実行計画で memories を全走査しないこと。時間は測らない。
 import test, { assert } from './support/test.mjs';
 import { fixture, migrations } from './worker-fixture.mjs';
 import { buildMemoryIndex } from '../src/shared/memory-index.ts';
 
-// ---- 変更前の本番コードの式（比較の基準。本番コードからは削除済みで、ここだけに残す） ----
-// 文面を変えると (c) のハッシュが変わる。基準を変える必要があるのは、ビューの式を変える新しいマイグレーションを
-// 追加するとき（ビューを作り直して全行を再度埋め戻す）だけで、そのときは新旧の式を両方ここで比べてから更新する。
 export const BEFORE_V1 = (column) => `(json_type(${column}, '$.memoryIndex.version') = 'integer' AND
            json_extract(${column}, '$.memoryIndex.version') = 1)`;
 export const BEFORE_HAYSTACK = (alias) => `replace(lower(COALESCE(json_extract(${alias}.metadata_json, '$.memoryIndex.title'), '') || ' ' ||
@@ -51,7 +39,6 @@ export const BEFORE_TASK = {
       julianday(m.created_at))`,
 };
 
-// 射影の各列に対応する、変更前の式（別名 m の memories から計算）。
 const REFERENCE = {
   memory_id: 'm.id',
   container_tag: 'm.container_tag',
@@ -72,8 +59,6 @@ const REFERENCE = {
 };
 export const PROJECTION_COLUMNS = ['memory_rowid', ...Object.keys(REFERENCE)];
 
-// ---- 変更前の検索文（server/src/index.ts の変更前の版を固定したもの） ----
-// 新しい文の文面から検索条件の有無を読み取り、同じ条件の変更前の文を組み立てる。束縛値の順序は新旧で同じ。
 export function beforeFlags(sql) {
   const indexOnly = sql.includes('p.recallable = 1');
   return { container: sql.includes('p.container_tag = ?') || sql.includes('m.container_tag = ?'), scope: sql.includes('p.sm_scope = ?'), indexOnly,
@@ -92,7 +77,6 @@ const beforePriority = (v1, text, count) => `CASE WHEN NOT ${v1}${Array.from({ l
 const beforePriorityColumns = (alias) => `${BEFORE_V1(`${alias}.metadata_json`)} AS index_v1,
                     CASE WHEN ${BEFORE_V1(`${alias}.metadata_json`)} IS NOT 0 THEN ${BEFORE_HAYSTACK(alias)} END AS index_text`;
 
-// 新しい文を分類し、同じ束縛値で実行できる変更前の文を返す。対象外の文は null。
 export function beforeStatement(sql) {
   const globs = (sql.match(/ GLOB \?/g) ?? []).length;
   if (sql.includes(') AS ranked') && sql.includes('memory_search_projection')) {
@@ -139,7 +123,6 @@ export function beforeStatement(sql) {
   return null;
 }
 
-// 直近作業の変更前の文。exclude は除外セッションの有無（束縛値は新旧で同じ順序: [除外セッション], 上限, 位置）。
 const BEFORE_RECENT_COLUMNS = `m.id, m.container_tag, m.metadata_json, m.status, m.created_at, m.updated_at,
        substr(m.content, 1, 300) AS content_preview`;
 export function beforeRecentStatement(sql) {
@@ -170,7 +153,6 @@ export function beforeRecentStatement(sql) {
   return null;
 }
 
-// ---- 射影の検査 ----
 const exec = (db, sql, ...values) => db.storage.sql.exec(sql, ...values);
 export function projectionMismatches(db) {
   const checks = Object.entries(REFERENCE).map(([column, expression]) =>
@@ -195,7 +177,6 @@ export function assertProjection(db, label) {
   assert.equal(exec(db, 'SELECT COUNT(*) AS n FROM memory_search_projection').one().n, live, `${label}: projection row count`);
 }
 
-// ---- 境界データ ----
 const BOUNDARY_METADATA = [
   '{}',
   '{"title":42,"memoryIndex":{"version":1,"title":["A","b"],"description":null,"sections":{"Head":"Line1\\nLINE2"}}}',
@@ -222,7 +203,6 @@ const BOUNDARY_METADATA = [
   '{"type":"conversation","sessionId":"edge-f","sm_organization_manual_only":true}',
   '{"sm_organization_manual_only":1,"memoryIndex":{"version":1,"title":"Manual marker"}}',
 ];
-// 作成日時のフォールバックに不正な値・タイムゾーン付きの値も混ぜる。
 const BOUNDARY_CREATED = ['2026-10-01T00:00:00.000Z', 'not-a-date', '2026-10-02T09:00:00+09:00', '2026-10-03T00:00:00.000Z'];
 
 export function insertBoundary(db, prefix = 'edge') {
@@ -231,12 +211,10 @@ export function insertBoundary(db, prefix = 'edge') {
   BOUNDARY_METADATA.forEach((metadata, index) => {
     const id = `${prefix}-${String(index).padStart(3, '0')}`;
     const created = BOUNDARY_CREATED[index % BOUNDARY_CREATED.length];
-    // topic_revision は NULL の行も作る（分類の改訂一致は NULL では成立しない）。
     exec(db, `INSERT INTO memories (id, custom_id, container_tag, content, metadata_json, created_at, updated_at, topic_revision, is_forgotten)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, id, index % 2 ? 'edge' : 'edge-2', `Edge body ${index} 東京 evidence`, metadata,
       created, index % 3 ? created : '2026-11-01T00:00:00.000Z', index % 7 === 6 ? null : `rev-${index % 3}`, index % 11 === 10 ? 1 : 0);
     ids.push(id);
-    // 現行改訂と古い改訂の分類を混在させる。大文字・İ・非ASCII大文字も入れる。
     exec(db, 'INSERT INTO memory_topics (memory_id, source_revision, topic, topic_key, created_at) VALUES (?, ?, ?, ?, ?)',
       id, `rev-${index % 3}`, ['Validation', 'ÉCOLE 分類', 'İstanbul Topic', 'Line\nBreak'][index % 4], `k-${index % 4}`, '2026-10-01');
     exec(db, 'INSERT INTO memory_topics (memory_id, source_revision, topic, topic_key, created_at) VALUES (?, ?, ?, ?, ?)',
@@ -248,10 +226,6 @@ export function insertBoundary(db, prefix = 'edge') {
 const sha256 = async (text) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))]
   .map((byte) => byte.toString(16).padStart(2, '0')).join('');
 
-// (c) ビューの文面（派生式の唯一の定義）と、比較の基準に使う変更前の式の文面を固定する。
-// これが変わったら、0014 を書き換えたか基準の式を変えたことになる。適用済みのデータベースには反映されないため、
-// 式を変えるときは 0014 を戻し、「ビューを作り直して全行を再度埋め戻す」新しいマイグレーションを追加してから、
-// 新しいビューの文面と基準の式で値の一致 (a) を確かめ、ここのハッシュを更新する。
 const VIEW_SQL_SHA256 = '6123db8518d5070150a7913aa09df777461f553de14479a5e8e75eba0eb31793';
 const REFERENCE_SQL_SHA256 = 'f9bf4c38cc10ca6698eba9a74ceb6250e79a50af95bc0457f5b87c18482691d9';
 
@@ -264,12 +238,9 @@ test('search projection: 0014 backfills boundary data with values equal to the p
     await f.drain();
     for (const migration of migrations) if (migration.name >= '0014_') f.db.exec(migration.sql);
     assertProjection(f.db, 'backfill');
-    // 忘却行は射影に入らない（境界データの index%11==10 の行）。
     assert.equal(exec(f.db, "SELECT COUNT(*) AS n FROM memory_search_projection WHERE memory_id = 'edge-010'").one().n, 0);
-    // 長い照合対象を前方の列だけの走査で読まないよう、index_text は最後の列に置く。
     const columns = exec(f.db, "SELECT name FROM pragma_table_info('memory_search_projection') ORDER BY cid").toArray().map((row) => row.name);
     assert.deepEqual(columns, PROJECTION_COLUMNS.filter((name) => name !== 'index_text').concat('index_text'));
-    // (c) 文面のハッシュ。
     const viewSql = exec(f.db, "SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'memory_search_projection_source'").one().sql;
     const referenceSql = JSON.stringify(REFERENCE);
     assert.deepEqual({ view: await sha256(viewSql), reference: await sha256(referenceSql) }, { view: VIEW_SQL_SHA256, reference: REFERENCE_SQL_SHA256 },
@@ -295,7 +266,6 @@ test('search projection: every write path keeps the table equal to the view', { 
     const enriched = await f.api('/v4/enrich', { id }); assert.ok(enriched.status < 300, JSON.stringify(enriched.body)); await f.drain();
     assert.ok(exec(f.db, 'SELECT COUNT(*) AS n FROM memory_topics WHERE memory_id = ?', id).one().n > 0, 'enrichment stored topics');
     check('enrich');
-    // 分類が空で返ると failTopics が現行改訂の分類を消す。
     const ai = f.env.AI.run;
     f.env.AI.run = async (model, input) => input.text ? ai(model, input) : { choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ facts: [], topics: [] }) } }] };
     await f.api('/v4/enrich', { id }); await f.drain();
@@ -312,10 +282,8 @@ test('search projection: every write path keeps the table equal to the view', { 
     assert.equal((await f.api(`/v3/documents/${removable}`, undefined, 'DELETE')).status, 204); await f.drain();
     assert.equal(exec(f.db, 'SELECT COUNT(*) AS n FROM memory_search_projection WHERE memory_id = ?', removable).one().n, 0);
     check('hard delete');
-    // コンテナ削除の外部キー連鎖（記憶と分類の両方が連鎖で消える）。
     exec(f.db, "DELETE FROM container_tags WHERE tag = 'edge-2'");
     check('container cascade');
-    // チェックポイントの公開と supersede。
     const sources = await f.seed(2); await f.drain();
     assert.equal((await f.consolidate()).status, 200); await f.drain();
     check('consolidate publish');
@@ -323,7 +291,6 @@ test('search projection: every write path keeps the table equal to the view', { 
     await f.api(`/v3/documents/${sources[0]}`, { content: 'Verified source 0 changed' }, 'PATCH'); await f.drain();
     assert.equal((await f.consolidate()).status, 200); await f.drain();
     check('consolidate supersede');
-    // 整理の commit と、原本の編集で 0009 のトリガーが要約を入れ子で忘却・分類削除する経路。
     f.env.AI_ENRICHMENT_MODE = 'off';
     const original = await save({ containerTag: 'organize', content: 'Original conclusion and its reasons 😀', metadata: { type: 'conversation', sessionId: 'organize-session' } });
     const batch = (await f.api('/v4/organize/prepare', { sourceIds: [original] })).body;
@@ -342,7 +309,6 @@ test('search projection: every write path keeps the table equal to the view', { 
     assert.equal((await f.api(`/v3/documents/${original}`, { content: 'Original conclusion edited' }, 'PATCH')).status, 200); await f.drain();
     assert.equal(exec(f.db, 'SELECT is_forgotten FROM memories WHERE id = ?', summary).one().is_forgotten, 1, 'nested 0009 trigger forgot the summary');
     check('source edit invalidates summary');
-    // 直接 SQL による各列の変更。
     exec(f.db, `UPDATE memories SET metadata_json = json_set(metadata_json, '$.title', 'Direct TITLE', '$.sm_scope', 'direct') WHERE id = 'edge-001'`);
     check('direct metadata');
     exec(f.db, "UPDATE memories SET topic_revision = 'stale-revision' WHERE id = 'edge-003'");
@@ -357,7 +323,6 @@ test('search projection: every write path keeps the table equal to the view', { 
     check('direct forget');
     exec(f.db, "UPDATE memories SET is_forgotten = 0 WHERE id = 'edge-013'");
     check('direct restore');
-    // 分類行の追加・更新・削除（現行改訂と古い改訂の両方）。
     exec(f.db, "INSERT INTO memory_topics (memory_id, source_revision, topic, topic_key, created_at) SELECT id, topic_revision, 'Added TOPIC', 'k-added', '2026-10-01' FROM memories WHERE id = 'edge-005'");
     check('topic insert');
     exec(f.db, "INSERT INTO memory_topics (memory_id, source_revision, topic, topic_key, created_at) VALUES ('edge-005', 'other-revision', 'Other', 'k-other', '2026-10-01')");
@@ -370,7 +335,6 @@ test('search projection: every write path keeps the table equal to the view', { 
     check('topic moved between memories');
     exec(f.db, "DELETE FROM memory_topics WHERE memory_id = 'edge-005'");
     check('topic delete');
-    // ベクトル・埋め込み・enrichment 状態だけの更新ではトリガーが走らない（射影行を目印で汚しても残る）。
     exec(f.db, "UPDATE memory_search_projection SET index_text = 'sentinel' WHERE memory_id = 'edge-001'");
     exec(f.db, "UPDATE memories SET vector_status = 'indexed', vector_attempted_at = '2026-10-01', embedding_status = 'done', embedding_json = '[1]', enrichment_error = 'x', topic_status = 'done' WHERE id = 'edge-001'");
     assert.equal(exec(f.db, "SELECT index_text FROM memory_search_projection WHERE memory_id = 'edge-001'").one().index_text, 'sentinel');
@@ -381,8 +345,6 @@ test('search projection: every write path keeps the table equal to the view', { 
   } finally { await f.drain(); }
 });
 
-// FTS の同点（同じ本文で bm25 が等しい行）と本文部分一致の同点（同じ updated_at）が、変更前と同じ並びになること。
-// 新しい文は row_order（rowid）を最後の並べ替えキーにしており、変更前の「走査順のまま」と一致する前提を確かめる。
 test('search projection: ties keep the pre-0014 order for FTS, instr and indexed statements', async () => {
   const f = fixture();
   try {
@@ -397,7 +359,6 @@ test('search projection: ties keep the pre-0014 order for FTS, instr and indexed
     }
     await f.drain();
     exec(f.db, "UPDATE memories SET updated_at = '2026-10-02T00:00:00.000Z', topic_revision = 'r1'");
-    // 分類の一致だけで優先される行と、一致しない分類だけを持つ行を混ぜる。
     ids.forEach((id, i) => { if (i % 3 === 1) exec(f.db, "INSERT INTO memory_topics (memory_id, source_revision, topic, topic_key, created_at) VALUES (?, 'r1', ?, 'k', '2026-10-01')", id, i % 2 ? 'Alphabet topic' : 'Unrelated'); });
     const captured = [];
     f.DB.hooks.all = (sql, values) => { if (beforeStatement(sql)) captured.push({ sql, values }); };
@@ -415,7 +376,6 @@ test('search projection: ties keep the pre-0014 order for FTS, instr and indexed
         if (before.kind === 'fts') assert.ok(new Set(current.map((row) => row.rank)).size < current.length, 'bm25 ties exist');
       }
     }
-    // どの文でも、同点を含む複数行の結果を比べたこと。
     assert.deepEqual(Object.keys(tied).sort(), ['fts', 'indexed', 'instr']);
     assert.ok(Object.values(tied).every((rows) => rows > 3), JSON.stringify(tied));
   } finally { f.DB.hooks.all = undefined; await f.drain(); }
@@ -424,8 +384,6 @@ test('search projection: ties keep the pre-0014 order for FTS, instr and indexed
 const LONG_PROMPT = '検索APIでD1の負荷が高い原因を調査して、記憶整理コマンドと東京の設計メモ、Orion transport の検証手順、CAFÉ evidence と İstanbul の分類も確認して最適化して';
 const plan = (db, sql, values) => exec(db, `EXPLAIN QUERY PLAN ${sql}`, ...values).toArray().map((row) => row.detail);
 
-// 読み取り行数と実行計画。分類数（0件と6件）や検索語数（短い問いと長い依頼文）を変えても、
-// 新しい文の読み取り行数はほぼ変わらない（照合対象は保存済みで、分類を読まない）。
 test('search projection: rows read stay bounded across topic counts and query lengths, with no memories scan', { timeout: 120_000 }, async () => {
   const f = fixture();
   try {
@@ -451,28 +409,21 @@ test('search projection: rows read stay bounded across topic counts and query le
         const before = beforeStatement(sql);
         const current = exec(f.db, sql, ...values); current.toArray();
         const old = exec(f.db, before.sql, ...values); old.toArray();
-        // 上限は「変更前 + 選んだ候補数（上限 MAX_LIMIT = 50）」。理由は下の assert 側のコメントを参照。
         if (current.rowsRead > old.rowsRead + 50) violations.push(`${before.kind} ${body.q.slice(0, 12)} rows ${current.rowsRead} > ${old.rowsRead} + 50`);
         result[before.kind] = { current: current.rowsRead, before: old.rowsRead, plan: plan(f.db, sql, values) };
       }
       return result;
     };
     const bodies = [{ q: '負荷 evidence', limit: 40, indexOnly: true, allContainers: true }, { q: LONG_PROMPT, limit: 40, indexOnly: true, allContainers: true }];
-    // フックを差し替えて文を捕まえるため、1件ずつ順に測る。
     const without = [];
     for (const body of bodies) without.push(await measure(body));
-    // 一致しない分類を各行に6件ずつ足す（照合結果は変えず、変更前の文では分類の読み取りが増える）。
     ids.forEach((id) => { for (let k = 0; k < 6; k++) exec(f.db, "INSERT INTO memory_topics (memory_id, source_revision, topic, topic_key, created_at) VALUES (?, 'r1', ?, ?, '2026-10-01')", id, `unrelated ${k}`, `u-${k}`); });
     const withTopics = [];
     for (const body of bodies) withTopics.push(await measure(body));
     const summary = { live, without: without.map((r) => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, [v.current, v.before]]))),
       withTopics: withTopics.map((r) => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, [v.current, v.before]]))) };
     console.log(JSON.stringify({ event: 'projection_rows_read', ...summary, plans: Object.fromEntries(Object.entries(withTopics[1]).map(([k, v]) => [k, v.plan])) }));
-    // 新しい文は、一致行ごとに射影を1行読み、選んだ候補（上限 50）だけ memories を読み直す。
-    // 変更前は、一致行ごとに memories を1行と分類を読んでいた。射影を読む代わりに memories と分類の読みが減る構造なので、
-    // 分類が少ないデータ（0件）では差が最大でも「選んだ候補数」（+50）に収まり、分類が多いデータでは変更前を下回る。
     assert.deepEqual(violations, [], 'rows read must not exceed the pre-0014 statements plus the selected candidates (MAX_LIMIT 50)');
-    // 分類が各行6件のデータ（本番の平均は約4件/行）では、どの文も変更前より厳密に少ないこと。
     withTopics.forEach((r, index) => {
       for (const kind of Object.keys(r)) assert.ok(r[kind].current < r[kind].before, `${kind} must read fewer rows than before with 6 topics per row (case ${index}) ${JSON.stringify(summary)}`);
     });
@@ -480,15 +431,11 @@ test('search projection: rows read stay bounded across topic counts and query le
       bodies.forEach((_, index) => {
         const zero = without[index][kind]?.current, six = withTopics[index][kind]?.current;
         assert.ok(zero !== undefined && six !== undefined, `${kind} measured for every case ${JSON.stringify(summary)}`);
-        // 同じ問い合わせなら、分類が0件でも6件でも読み取り行数はほぼ同じ（照合対象は保存済みで分類を読まない）。
         assert.ok(Math.abs(six - zero) <= 10, `${kind} rows read depend on topic count ${JSON.stringify(summary)}`);
       });
-      // 検索語数（短い問いと長い依頼文）による差は、一致行を rowid で読み直す数（上限 50 行）以内に収まる。
-      // 照合対象の読み取りは語数に比例しない。
       for (const set of [without, withTopics]) assert.ok(Math.abs(set[1][kind].current - set[0][kind].current) <= 50, `${kind} rows read depend on query length ${JSON.stringify(summary)}`);
     }
     for (const r of [...without, ...withTopics]) {
-      // 索引一致は生きている行数＋上限の定数倍以内（射影の走査1回と、上限内の行の読み直し）。
       assert.ok(r.indexed.current <= live + 3 * 50, `indexed rows ${r.indexed.current} live ${live}`);
       for (const kind of ['indexed', 'fts']) {
         const details = r[kind].plan;

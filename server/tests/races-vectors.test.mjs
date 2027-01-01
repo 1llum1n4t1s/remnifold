@@ -12,7 +12,6 @@ function memoryRow(database, id, columns) {
   return plain(database.prepare(`SELECT ${columns} FROM memories WHERE id = ?`).get(id));
 }
 
-// 忘却の削除が止まっている間に同じ文書を保存し直す。
 async function forgetThenRecreate() {
   return withDatabase(async ({ database, DB }) => {
     const deleteStarted = deferred();
@@ -137,7 +136,6 @@ test("a second forget during the repair upsert deletes the repaired vector", asy
   });
 });
 
-// 修復の upsert が失敗した後、cron が再 upsert するまで。
 async function failedRepairThenReconcile() {
   return withDatabase(async ({ database, DB }) => {
     const deleteStarted = deferred();
@@ -191,7 +189,6 @@ test("a failed repair upsert after forget cleanup leaves the document live and r
   assert.deepEqual({ upserts, vectorStatus }, { upserts: 3, vectorStatus: "queued" });
 });
 
-// 忘却の後に、止まっていた enrichment の upsert が通る。
 async function upsertAcceptedAfterForget() {
   return withDatabase(async ({ database, DB }) => {
     const upsertStarted = deferred();
@@ -239,7 +236,6 @@ test("an enrichment upsert accepted after forget cleanup stays pending until rec
   assert.deepEqual({ deleteCalls, storedVector }, { deleteCalls: 3, storedVector: undefined });
 });
 
-// AI が無効の環境で、ベクターの削除が失敗した後に cron が再試行する。
 async function disabledForgetWithFailingDelete() {
   return withDatabase(async ({ DB }) => {
     let deleteCalls = 0;
@@ -273,7 +269,6 @@ test("AI-disabled forget: a failed vector deletion is retried by reconciliation"
   assert.deepEqual({ deleteCalls, storedVector }, { deleteCalls: 2, storedVector: undefined });
 });
 
-// Vectorize が受け付けた削除が、3 回目の確認で見えるようになる。
 async function asynchronousDelete() {
   return withDatabase(async ({ DB }) => {
     let deleteCalls = 0;
@@ -307,7 +302,6 @@ test("forgotten reconciliation rechecks an accepted asynchronous delete until th
   assert.deepEqual({ deleteCalls, storedVector }, { deleteCalls: 3, storedVector: undefined });
 });
 
-// 忘れた文書の cron 走査が検索した後、一括削除の前に同じ文書が保存し直される。
 async function restoredBetweenLookupAndDelete() {
   return withDatabase(async ({ database, DB }) => {
     const { id } = await save(baseEnvironment(DB), idle, { containerTag: "forgotten-scan-restore", customId: "canonical", content: "Original memory." });
@@ -388,7 +382,6 @@ test("AI-disabled hard delete still submits vector deletion", async () => {
   });
 });
 
-// 検索が古いリビジョンのベクターを無視し、cron が現在のリビジョンへ置き換える。
 async function staleVectorRevision() {
   return withDatabase(async ({ database, DB }) => {
     const { id } = await save(baseEnvironment(DB), idle, { containerTag: "vector-revision", customId: "semantic", content: "Unrelated stored text." });
@@ -440,7 +433,6 @@ test("semantic search ignores a stale vector revision until reconciliation repla
   assert.deepEqual(currentSearch, { similarity: 0.99, semanticSimilarity: 0.99 });
 });
 
-// 45 件の queued 記録と、取得した ID の束を記録する Vectorize。
 function batchedVectors(database, DB) {
   database.prepare("INSERT INTO container_tags(tag, name, created_at, updated_at) VALUES (?, ?, ?, ?)").run("vector-batches", "Vector batches", "2026-01-01", "2026-01-01");
   const insert = database.prepare(
@@ -618,7 +610,6 @@ test("reconciliation repairs a stale upsert when the active revision changes", a
   });
 });
 
-// 201 件の旧ベクター（メタデータなし）を持つ空間。
 function legacyVectorSpace(database, DB) {
   const containerTag = "legacy-vectors";
   database.prepare("INSERT INTO container_tags(tag, name, created_at, updated_at) VALUES (?, ?, ?, ?)").run(containerTag, "Legacy vectors", "2026-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z");
@@ -687,7 +678,6 @@ test("indexed legacy vectors migrate to revision metadata over repeated reconcil
   });
 });
 
-// 古い revision の upsert が止まっている間に、内容の patch が新しい revision を作る。
 async function lateOldUpsert() {
   return withDatabase(async ({ database, DB }) => {
     const oldUpsertStarted = deferred();

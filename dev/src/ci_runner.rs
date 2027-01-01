@@ -145,7 +145,6 @@ mod tests {
     fn directory_boundaries() {
         let root = root();
         assert!(safe_directory(Path::new("relative")).is_err());
-        // Windows verbatim PathBuf::join normalizes '..'; construct the literal input instead.
         let unnormalized = PathBuf::from(format!(
             "{}{}..{}escape",
             root.display(),
@@ -187,7 +186,6 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_junction_ancestors_rejected_and_report_target_not_followed() {
-        // Win32 junction fixture uses the ordinary DOS path supplied by the invocation's TEMP.
         let root = env::temp_dir().join(format!(
             "remnifold-ci-junction-{}-{}",
             std::process::id(),
@@ -215,7 +213,6 @@ mod tests {
             linked(&fs::symlink_metadata(&junction).unwrap()),
             "fixture must be a real Windows reparse point"
         );
-        // A readable target and a successful ordinary-path control rule out access-denied failures.
         assert_eq!(
             fs::read(junction.join("external-validation.json")).unwrap(),
             b"junction-target-report"

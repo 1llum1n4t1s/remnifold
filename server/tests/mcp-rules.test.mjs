@@ -16,8 +16,6 @@ const MAX_BODY = 2 * 1024 * 1024;
 const headers = (extra = {}) => new Headers({ "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...extra });
 const rejection = (status, message) => ({ code: -32600, message, status });
 
-// ---- validateToolArguments ----
-
 test("validateToolArguments: valid arguments", () => {
   assert.equal(validateToolArguments(definition, { q: "ab", n: 10, mode: "a" }), undefined);
 });
@@ -90,8 +88,6 @@ test("validateToolArguments: a value outside the enumeration", () => {
   assert.throws(() => validateToolArguments(definition, { q: "a", mode: "c" }), { message: "Invalid mode" });
 });
 
-// ---- readToolRequest ----
-
 test("readToolRequest: search_memory across all spaces with the default limit", () => {
   assert.deepEqual(readToolRequest("search_memory", { query: "q" }), { path: "/v4/search", method: "POST", body: { q: "q", indexOnly: true, manualContext: true, limit: 8, allContainers: true } });
 });
@@ -144,8 +140,6 @@ test("readToolRequest: an unknown tool", () => {
   assert.equal(readToolRequest("nope", {}), null);
 });
 
-// ---- forgetRequest ----
-
 test("forgetRequest: by document id in the default space", () => {
   assert.deepEqual(forgetRequest({ documentId: "d" }), { path: "/v4/memories", method: "DELETE", body: { containerTag: "memories", documentId: "d" } });
 });
@@ -169,8 +163,6 @@ test("forgetRequest: a project id", () => {
 test("forgetRequest: an idempotency key", () => {
   assert.throws(() => forgetRequest({ documentId: "d", idempotencyKey: "k" }), { message: "Forget requires content or documentId and does not accept projectId or idempotencyKey" });
 });
-
-// ---- transportFailure ----
 
 test("transportFailure: acceptable headers", () => {
   assert.equal(transportFailure(headers()), null);
@@ -225,8 +217,6 @@ test("transportFailure: a body one byte over the size limit", () => {
 test("transportFailure: a content length that is not a number", () => {
   assert.equal(transportFailure(headers({ "Content-Length": "abc" })), null);
 });
-
-// ---- publicToolError ----
 
 test("publicToolError: an unexpected-argument message is shown", () => {
   assert.equal(publicToolError(new Error("Unexpected argument: x")), "Unexpected argument: x");

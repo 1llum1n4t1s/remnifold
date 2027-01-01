@@ -1,6 +1,4 @@
 import {utf16Prefix} from './expected.mjs';
-// Only strings equal to independent fixture inputs are compacted. A changed/empty value
-// remains a different literal and cannot be hidden by the golden normalization.
 export function normalizeFixtureResult(value,seeds,embedding){
  const known=new Map();
  const add=(text,label)=>{if(typeof text==='string'&&text.length>80&&!known.has(text))known.set(text,label)};

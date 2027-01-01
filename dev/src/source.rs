@@ -13,7 +13,6 @@ use std::{
 const MAX_ARCHIVE: u64 = 256 * 1024 * 1024;
 const MAX_CONTENT: u64 = 512 * 1024 * 1024;
 
-// 現版の配布ソース。旧版の読み取り契約はnative updater側に残す。
 fn native_source(name: &str) -> bool {
     !excluded_source(name) && listed_source(name)
 }
@@ -145,8 +144,6 @@ pub fn verify_checkout(repo: &Path, commit: &str) -> Result<()> {
         git(repo, &["ls-files", "--others", "--exclude-standard", "-z"])?.is_empty(),
         "Untracked source prevents commit verification"
     );
-    // Git diff normalizes filters/EOLs and may trust index stat flags. Raw blob checks
-    // also cover build inputs, generated-hook templates, and root version metadata.
     for (name, expected) in tree(repo, commit)? {
         let path = repo.join(name);
         crate::package::safe_path(&path)?;
@@ -225,7 +222,6 @@ pub fn verify(repo: &Path, archive: &Path, commit: &str) -> Result<()> {
         actual == expected,
         "Archive source paths or Git blob hashes differ from commit"
     );
-    // Recheck in case inputs changed while the archive was read.
     verify_checkout(repo, commit)
 }
 
@@ -323,7 +319,6 @@ mod tests {
         assert!(verify(&repo, &package, &commit).is_err());
         git(&repo, &["add", "untracked.ts"])?;
         assert!(verify(&repo, &package, &commit).is_err());
-        // Separate fixture state keeps every failure's data without deleting anything.
         let clean = root.join("clean");
         git(
             &root,

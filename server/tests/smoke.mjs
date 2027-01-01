@@ -307,7 +307,6 @@ test('authenticated Worker API smoke, source capacity and remote MCP', {timeout:
   });
   assert.equal((await afterForget.json()).results.length, 0);
 
-  // 最大長の旧・現行文書が同じ検索に集まっても、実workerdで索引応答を作れることを確認する。
   const capacitySuffix = "\nCapacityNeedle source ending";
   const longSource = `${"漢".repeat(200_000 - capacitySuffix.length)}${capacitySuffix}`;
   for (let index = 0; index < 50; index += 1) {
@@ -329,7 +328,6 @@ test('authenticated Worker API smoke, source capacity and remote MCP', {timeout:
   assert.equal(capacityBody.results.length, 50);
   assert.ok(capacityBody.results.every((record) => !record.content && !record.memory && record.metadata.memoryIndex.version === 1));
   assert.ok(utf8Bytes(capacityText) < 100_000);
-  // リモートMCPも実workerdと認証付きHTTPを通し、旧記憶と同じD1へ接続する。
   let rpcId = 0;
   const rpc = async (method, params = {}) => {
     const id = ++rpcId;

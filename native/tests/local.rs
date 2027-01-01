@@ -29,7 +29,6 @@ fn client(home: &Fixture) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_remnifold"));
     support::isolate(&mut cmd);
     cmd.env("CODEX_HOME", &home.0);
-    // Remnifold 自身の設定も同じフォルダに隔離する（実環境の設定フォルダへ書かない）。
     cmd.env("REMNIFOLD_HOME", &home.0);
     for name in [
         "REMNIFOLD_API_URL",
@@ -87,7 +86,6 @@ fn setup_legacy_state_and_secret_safe_output() {
         serde_json::to_vec(&prior).unwrap(),
     )
     .unwrap();
-    // HTTP header credentials are ASCII. The old value remains intact until verification succeeds.
     let key = "fixture-owner-private-key";
     let output = support::run(
         client(&home).args(["setup", "--base-url", &endpoint, "--api-key-stdin"]),
@@ -273,8 +271,6 @@ mod setup_arguments {
         stderr_of(&output)
     }
 
-    // 引数の検証の各ケース（値の欠落・上限・不正値）は native/src/local.rs の
-    // parse_setup_args の単体テストにある。ここは、拒否した実行が何も出力・保存しないことを1件で確かめる。
     #[test]
     fn an_unknown_option() {
         assert_eq!(
@@ -464,8 +460,6 @@ mod setup_saved_connection {
         );
     }
 
-    // 保存する設定の組み立て（既存設定の保持）と、キーの選び方（stdin・環境変数の順・
-    // 保存済みキー）は native/src/local.rs の connection_document / choose_api_key の単体テストにある。
     #[test]
     fn a_stdin_key_is_trimmed() {
         let home = Fixture::new();
@@ -669,7 +663,7 @@ mod cli_dispatch {
         assert!(output.status.success());
         assert_eq!(
             stdout_of(&output),
-            "remnifold server-live-test [--keep]\nUses the configured server and API key. Creates isolated semantic/fact test records, verifies enrichment and search, and forgets them afterwards. --keep retains only these probe records. This command is separate from offline validation.\n"
+            "remnifold server-live-test [--keep]\nUses the configured server and API key. Creates isolated test records for semantic search and the fact graph, verifies enrichment and search, and forgets them afterwards. --keep retains only these probe records. This command is separate from offline validation.\n"
         );
     }
 

@@ -1,4 +1,3 @@
-// organization-sources.ts から取り出した、DB を持たない規則（カーソル・ページ幅・source の組み立て）。
 export type Kind = 'summary' | 'checkpoint';
 export type Phase = 'direct' | 'group' | 'checkpoint';
 export type Position = { phase: Phase; group: string; after: string };
@@ -8,8 +7,6 @@ export type Source = { id: string; containerTag: string; createdAt: string; upda
 
 export type CursorResult = { position: Position } | { rejection: 'invalid' | 'restart' };
 
-// 位置トークン [2, documentId, kind, rootId, revision, phase, group, after] を検証する。
-// 形が壊れていれば invalid、対象が変わっていれば restart。
 export function parseSourceCursor(cursor: string, documentId: string, kind: Kind, rootId: string, revision: string): CursorResult {
   if (cursor.length > 2048) return { rejection: 'invalid' };
   try {
@@ -24,12 +21,6 @@ export function parseSourceCursor(cursor: string, documentId: string, kind: Kind
   } catch { return { rejection: 'invalid' }; }
 }
 
-// 1ページの件数。有限でない値は50、それ以外は1〜50に丸める。
-export function pageSize(limit: number): number {
-  return Number.isFinite(limit) ? Math.max(1, Math.min(50, Math.floor(limit))) : 50;
-}
-
-// 生成物でない member が、いま読める状態でないか（改訂の不一致、またはグループの読み残し）。
 export function memberStale(row: Row, member: Member, phase: Phase): boolean {
   return row.revision !== member.source_revision || phase === 'group' && (member.total === null || member.total === undefined || member.read_offset! < member.total);
 }

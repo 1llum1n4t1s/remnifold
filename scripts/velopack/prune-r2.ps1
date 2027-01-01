@@ -1,20 +1,3 @@
-# R2 の velopack/ から旧版の成果物を清掃する（保持するのは現行版と直前の 1 版まで）。
-#
-# publish-r2.ps1 が配信（releases.<channel>.json の配置）を終えた後に呼ぶ。単独でも使える（-DryRun は削除計画の表示だけ）。
-# 安全側の設計: 次のいずれかなら何も削除せず失敗する（呼び出し側の publish-r2.ps1 は警告にとどめ、配信は成功のまま）。
-# - 一覧の取得に失敗した、velopack/ に manifest（releases.<channel>.json）が 1 つも無い。
-# - manifest・assets.<channel>.json・RELEASES* の取得または形式の検査に失敗した、
-#   それらが参照するファイルが一覧に無い。
-# 削除しないもの:
-# - 版番号（x.y.z）を含まない固定名（Setup・AppImage・Portable・manifest など。毎回上書きされる最新の入口）。
-# - 全チャネルの manifest・assets・RELEASES が参照するファイル（ある OS だけ配信が遅れていても、その版は残る）。
-# - 一覧にある版のうち新しい 2 世代（現行版と直前の 1 版）の成果物。
-# - 直近 24 時間（-RecentHours）以内に書かれた、または更新時刻が分からないオブジェクト（並行する別の配信が、
-#   nupkg を置いてから manifest を置くまでの途中でも、その nupkg を消さない）。
-# -CurrentVersion を渡すと、その版が新しい 2 世代に入らない場合は何も削除せず失敗する。
-# - 凍結した strict 経路の署名済み bootstrap（版が 1.0.32 以下。docs/agents/standalone-app-installation.md）。
-# velopack/ の外（厳格な install 用の releases/ など）には触れない。
-# 認証と接続先は publish-r2.ps1 と同じ（R2 の S3 互換 API。API トークンなら同じ導出で S3 の鍵になる）。値は出力しない。
 [CmdletBinding()]
 param(
     [string] $AccountId = $(if ($env:CLOUDFLARE_ACCOUNT_ID) { $env:CLOUDFLARE_ACCOUNT_ID } else { '10901bfadbf1005164774a7350082985' }),
@@ -23,11 +6,8 @@ param(
     [string] $AccessKeyId = $env:R2_RELEASE_ACCESS_KEY_ID,
     [string] $SecretAccessKey = $env:R2_RELEASE_SECRET_ACCESS_KEY,
     [string] $ApiToken = $env:CLOUDFLARE_API_TOKEN,
-    # 今回配信した版（x.y.z）。指定した場合、新しい 2 世代に入らなければ何も削除せず失敗する（古い版の配信による誤清掃を防ぐ）。
     [string] $CurrentVersion,
-    # この時間以内に書かれたオブジェクトは削除しない（並行する別の配信の途中状態を守る）。
     [int] $RecentHours = 24,
-    # 削除計画の表示だけを行い、削除しない。
     [switch] $DryRun
 )
 
@@ -44,14 +24,11 @@ function Get-NameVersion([string] $Name) {
     return $null
 }
 
-# 旧版として削除するファイル名を返す。$Names は prefix 直下のファイル名、$Referenced は manifest などが参照する名前。
 function Get-KeepVersion([string[]] $Names) {
     return @($Names | ForEach-Object { Get-NameVersion $_ } | Where-Object { $null -ne $_ } |
         Sort-Object -Unique -Descending | Select-Object -First $KeepVersionCount)
 }
 
-# $Recent は、直近に書かれた（または更新時刻が分からない）ため削除しない名前。別の版の配信が並行して進んでいても、
-# manifest を置く前の新しい nupkg を消さないための保護（版と manifest の参照だけでは、その途中の状態を守れない）。
 function Select-StaleName([string[]] $Names, [string[]] $Referenced, [string[]] $Recent = @()) {
     $versions = Get-KeepVersion $Names
     $stale = foreach ($name in $Names) {
@@ -102,7 +79,6 @@ function Invoke-R2Text($Client, [Net.Http.HttpRequestMessage] $Request, [string]
     } finally { $Request.Dispose() }
 }
 
-# velopack/ 直下の全オブジェクト（キーの prefix を除いた名前とサイズ）を返す。
 function Get-PrefixObject($Client, [hashtable] $Credentials) {
     $objects = [Collections.Generic.List[object]]::new()
     $token = ''
@@ -115,7 +91,6 @@ function Get-PrefixObject($Client, [hashtable] $Credentials) {
         $listing = $document.ListBucketResult
         foreach ($entry in @($listing.Contents)) {
             if ($null -eq $entry) { continue }
-            # 更新時刻が無い・解釈できないものは $null（削除しない側に倒す）。
             $modified = $null
             try {
                 $parsed = [DateTimeOffset]::MinValue
@@ -142,7 +117,6 @@ function Assert-SafeName($Name, [string] $Source) {
     if ($Name -isnot [string] -or $Name -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { throw "$Source references an unexpected file name." }
 }
 
-# 全チャネルの manifest・assets・RELEASES が参照するファイル名を集める。形式が想定外なら失敗する。
 function Get-ReferencedName($Client, [hashtable] $Credentials, [string[]] $Names) {
     $manifests = @($Names | Where-Object { $_ -match '^releases\.[a-z0-9-]+\.json$' })
     if ($manifests.Count -eq 0) { throw "No releases.<channel>.json under $Prefix/." }
@@ -194,7 +168,6 @@ $client = New-R2DistributionClient
 try {
     $credentials = Get-R2DistributionCredentials -Client $client -AccountId $AccountId -ApiToken $ApiToken -AccessKeyId $AccessKeyId -SecretAccessKey $SecretAccessKey
     $objects = @(Get-PrefixObject $client $credentials)
-    # prefix 直下の名前だけを対象にする（入れ子のキーは触らない）。
     $names = @($objects | Where-Object { $_.Name -and $_.Name -notmatch '/' } | ForEach-Object { $_.Name })
     if ($CurrentVersion) {
         if ($CurrentVersion -notmatch '^\d+\.\d+\.\d+$') { throw "Unexpected current version: $CurrentVersion" }

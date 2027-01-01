@@ -1,4 +1,3 @@
-// MCP OAuth の判定のうち、入力だけから決まるもの。I/O を持たず、mcp-oauth.ts が結果に従って動く。
 export function base64(bytes: Uint8Array): string {
   let value = "";
   for (const byte of bytes) value += String.fromCharCode(byte);
@@ -17,19 +16,15 @@ export function validRedirect(input: string): boolean {
     const loopback = host === "localhost" || host === "127.0.0.1" || host === "[::1]";
     if (u.protocol === "http:") return loopback;
     if (u.protocol !== "https:") return false;
-    // Refuse IP literals and local hostnames other than the explicit loopbacks.
     return loopback || (!host.includes(":") && !/^\d+(?:\.\d+)*$/.test(host) && host.includes(".") && !host.endsWith(".local") && !host.endsWith(".localhost") && !host.endsWith(".internal"));
   } catch { return false; }
 }
 
 export function bearerToken(header: string | null): string { return /^Bearer ([A-Za-z0-9_-]{43})$/i.exec(header ?? "")?.[1] ?? ""; }
 
-// 認可コード・更新トークン・PKCE challenge は 32 バイトの base64url（43 文字）。
 export function isTokenShape(value: string): boolean { return /^[A-Za-z0-9_-]{43}$/.test(value); }
 export function isVerifierShape(value: string): boolean { return /^[A-Za-z0-9._~-]{43,128}$/.test(value); }
 
-// Cloudflare supplies this header; never persist the address itself. Missing or
-// malformed addresses share one fallback bucket rather than bypassing limits.
 export function registrationIdentity(address: string): string {
   return address && address.length <= 64 && /^[0-9a-fA-F:.]+$/.test(address) ? address.toLowerCase() : "unknown";
 }

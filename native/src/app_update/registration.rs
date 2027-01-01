@@ -1,6 +1,6 @@
 //! Setup 版の登録（Claude Code・Codex と、ログイン時の適用）を、必要なときだけ行う（全 OS 共通）。
 //!
-//! Windows では Velopack のフック（install では状態を忘れてから、updated ではそのまま）からも呼ぶ。フックは
+//! Windows では Velopack のフック（install では前回の登録を忘れてから、updated ではそのまま）からも呼ぶ。フックは
 //! CLI 1回を3秒で打ち切るため、終わらなかった CLI は `done` に入らず、ログオン時の `update-apply`・引数なしの
 //! 起動・`mcp` の起動で（30秒の上限で）やり直す。MCP の登録が消えると Claude Code は `mcp` を起動しないので、
 //! ログオン時の `update-apply` が確実な再試行の機会になる。
@@ -57,7 +57,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -83,6 +83,8 @@ pub struct State {
     /// 直接登録を省いた CLI と理由（`"toolport"`: Toolport ゲートウェイが既に提供している、`"toolport-foreign"`: Toolport が
     /// 別の実行ファイルで提供している、`"off"`: `mcpRegistration` が off）。`done` とは別で、`done`（直接登録済み）の意味は変えない。古い状態ファイルでは空。
     pub skipped: BTreeMap<String, String>,
+    /// Claude Code のフックをまだ置き換えていない可能性のある、以前の実行ファイル。古い状態ファイルでは空。
+    pub former: BTreeSet<String>,
 }
 
 /// 何をするか。
@@ -118,10 +120,8 @@ pub fn parse(bytes: &[u8]) -> State {
     let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
         return State::default();
     };
-    State {
-        executable: value["executable"].as_str().map(str::to_owned),
-        version: value["version"].as_str().map(str::to_owned),
-        done: value["done"]
+    let strings = |key: &str| {
+        value[key]
             .as_array()
             .map(|items| {
                 items
@@ -130,7 +130,13 @@ pub fn parse(bytes: &[u8]) -> State {
                     .map(str::to_owned)
                     .collect()
             })
-            .unwrap_or_default(),
+            .unwrap_or_default()
+    };
+    State {
+        executable: value["executable"].as_str().map(str::to_owned),
+        version: value["version"].as_str().map(str::to_owned),
+        done: strings("done"),
+        former: strings("former"),
         logon: value["logon"].as_bool().unwrap_or(false),
         recall: value["recall"].as_bool(),
         skipped: value["skipped"]
@@ -171,6 +177,7 @@ fn save(state_dir: &Path, state: &State) -> anyhow::Result<()> {
         "logon": state.logon,
         "recall": state.recall,
         "skipped": state.skipped,
+        "former": state.former,
     });
     crate::common::atomic_write(
         &state_dir.join(STATE_FILE),
@@ -185,6 +192,75 @@ pub fn forget(state_dir: &Path) -> std::io::Result<bool> {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
+    }
+}
+
+/// 解除の後の状態。すべて外せたら消す。残ったものがあれば、再実行で判定できるよう外せなかった CLI の
+/// `done` と以前のパスを残す。`executable`（登録が有効なパス）は空にするので、次の起動は新規と同じに扱う。
+pub fn forget_except(state_dir: &Path, failed: &[&str], logon_failed: bool) -> anyhow::Result<()> {
+    if failed.is_empty() && !logon_failed {
+        forget(state_dir)?;
+        return Ok(());
+    }
+    let mut state = retired(load(state_dir));
+    state.done.retain(|tool| failed.contains(&tool.as_str()));
+    save(state_dir, &state)
+}
+
+/// 有効な登録が無くなった状態。`executable` は以前のパスへ移し、次の起動は新規と同じに扱う。
+fn retired(mut state: State) -> State {
+    state.former.extend(state.executable.take());
+    State {
+        done: state.done,
+        former: state.former,
+        ..State::default()
+    }
+}
+
+/// インストール直後の初期化。前回の登録は忘れるが、以前のパスは覚えておく。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn reset(state_dir: &Path) -> anyhow::Result<()> {
+    let mut state = retired(load(state_dir));
+    state.done.clear();
+    save(state_dir, &state)
+}
+
+/// 今の実行ファイル（`current`）とは違う、過去に登録したパス。片付いたかどうかは問わない。
+pub fn former_paths(state: &State, current: &str) -> Vec<PathBuf> {
+    state
+        .former
+        .iter()
+        .chain(&state.executable)
+        .filter(|path| *path != current)
+        .map(PathBuf::from)
+        .collect()
+}
+
+fn gone_paths(state: &State, current: &str) -> Vec<PathBuf> {
+    former_paths(state, current)
+        .into_iter()
+        .filter(|path| logon::is_gone(path))
+        .collect()
+}
+
+/// フックを置き換えたら、その対象にした以前のパス（`gone`）だけを忘れる。
+fn settle_former(state: &mut State, gone: &[PathBuf], hooks_replaced: bool) {
+    if hooks_replaced {
+        state
+            .former
+            .retain(|path| !gone.iter().any(|gone| gone == Path::new(path)));
+    }
+}
+
+/// 作り直すとき（パスの変更）も、以前の実行ファイルを覚えておく。
+fn fresh_state(previous: &State, executable: &str) -> State {
+    let mut former = previous.former.clone();
+    former.extend(previous.executable.clone());
+    former.remove(executable);
+    State {
+        executable: Some(executable.to_owned()),
+        former,
+        ..State::default()
     }
 }
 
@@ -228,7 +304,6 @@ pub fn plan_with_hooks_target(
     let mut plan = plan_unchecked(state, executable, version, recall, mode, available, detect)?;
     if !claude_hooks_target {
         plan.skips.retain(|(tool, _)| *tool != "claude");
-        // 統合先が無いままでは、他に仕事の無い起動で毎回やり直さない。
         if !plan.fresh
             && !plan.logon
             && plan.tools.is_empty()
@@ -250,14 +325,12 @@ fn plan_unchecked(
     available: impl Fn(&str) -> bool,
     detect: impl Fn(&str) -> Detection,
 ) -> Option<Plan> {
-    // 判定から、省く理由（Toolport が提供している）を決める。省かず直接登録するなら None。
     let judge = |tool: &str| match detect(tool) {
         Detection::Served { .. } => Some(SKIP_TOOLPORT),
         Detection::ServedElsewhere { .. } => Some(SKIP_TOOLPORT_FOREIGN),
         _ => None,
     };
     if state.executable.as_deref() != Some(executable) {
-        // 新規インストール・パス変更: 状態を作り直し、クライアントごとに決める。
         let mut tools = Vec::new();
         let mut skips = Vec::new();
         for tool in connect::SETUP_TOOLS {
@@ -288,23 +361,17 @@ fn plan_unchecked(
         let reason = state.skipped.get(tool).map(String::as_str);
         let retry_hooks = |tool: &str| tool == "claude" && state.recall.is_none();
         match (mode, reason) {
-            // off は自動の追加・修復を止める。
-            // ただし、省くと決めたのにフックの統合に失敗した Claude（recall が None のまま）は、フックだけやり直す。
             (connect::McpMode::Off, Some(reason)) => {
                 if retry_hooks(tool) {
                     skips.push((tool, skip_reason(reason)));
                 }
             }
-            // 登録も省略もまだの CLI（前回 CLI が無かった・失敗した）は、省く理由を覚える。
             (connect::McpMode::Off, None) => skips.push((tool, SKIP_OFF)),
-            // direct は、未登録のものも省いたものも直接登録する。
             (connect::McpMode::Direct, _) => {
                 if available(tool) {
                     tools.push(tool);
                 }
             }
-            // 省いた理由が toolport / toolport-foreign: CLI の有無に関係なく毎回判定する。理由が変わるときだけ記録し直し
-            // （同じ理由なら、フックの再試行以外は何もしない）、Toolport が消えた（NotConnected）ときだけ直接登録へ戻す。
             (connect::McpMode::Auto, Some(previous))
                 if previous == SKIP_TOOLPORT || previous == SKIP_TOOLPORT_FOREIGN =>
             {
@@ -328,8 +395,6 @@ fn plan_unchecked(
                     }
                 }
             }
-            // 省いた理由が off（方針が off から auto へ変わった）や、まだ登録も省略もしていない CLI:
-            // CLI があるときだけ、新規と同じく判定する。
             (connect::McpMode::Auto, _) => {
                 if available(tool) {
                     match judge(tool) {
@@ -341,11 +406,12 @@ fn plan_unchecked(
         }
     }
     let logon = updated || !state.logon;
-    // 想起の切り替え（と古い状態ファイルからの移行）は、Claude の登録が `done` に無くても張り直す。
-    // 張り直しはこの実行ファイルを指す Remnifold のフックがある場合だけ書き込むので、未登録なら何も変わらない。
-    // 版の更新では、直接登録済み（done）だけでなく、Toolport・off で省いた（skipped）Claude のフックも張り直す。
     let hooks_known = state.done.contains("claude") || state.skipped.contains_key("claude");
-    let refresh_hooks = (updated && hooks_known) || state.recall != Some(recall);
+    let former_gone = state
+        .former
+        .iter()
+        .any(|path| logon::is_gone(Path::new(path)));
+    let refresh_hooks = former_gone || (updated && hooks_known) || state.recall != Some(recall);
     if !logon && tools.is_empty() && skips.is_empty() && !refresh_hooks {
         return None;
     }
@@ -430,17 +496,14 @@ pub fn ensure_within(context: &SetupContext, label: &str, budget: Option<Duratio
     let started = Instant::now();
     let state_dir = crate::paths::Roots::current().state;
     let executable = context.executable.to_string_lossy().into_owned();
-    // 1回だけ読み、判定と書き込みで同じ値を使う（途中で設定が書き換わっても食い違わない）。
     let settings = connect::setup_settings();
     let recall = settings.recall;
     let mode = settings.mode;
-    // 不正な値は早期 return の前に、この呼び出しで1回だけ記録する。
     if settings.invalid_mode {
         log_line(&format!(
             "{label}: mcpRegistration is not auto/direct/off; treated as auto"
         ));
     }
-    // Claude Code のフックの統合先（CLI か設定フォルダー）が無ければ、フックを作らず skipped にも記録しない。
     let claude_target = connect::cli_available("claude") || connect::claude_home_exists();
     let make_plan = |state: &State, detect: &dyn Fn(&str) -> Detection| {
         plan_with_hooks_target(
@@ -457,13 +520,10 @@ pub fn ensure_within(context: &SetupContext, label: &str, budget: Option<Duratio
     if make_plan(&load(&state_dir), &|tool| detect_tool(tool, &executable)).is_none() {
         return;
     }
-    // 他のプロセスが登録中なら任せる（二重に CLI を呼ばない）。
     let Some(_lock) = super::try_lock_named(&state_dir, LOCK_FILE) else {
         return;
     };
-    // ロックを取る間に他のプロセスが終えていることがある。読み直して決め直す。
     let previous = load(&state_dir);
-    // 決めるために判定したクライアントの結果を、判定を重ねずにそのまま記録する。
     let judged = std::cell::RefCell::new(Vec::new());
     let Some(plan) = make_plan(&previous, &|tool| {
         let detection = detect_tool(tool, &executable);
@@ -474,19 +534,17 @@ pub fn ensure_within(context: &SetupContext, label: &str, budget: Option<Duratio
     }) else {
         return;
     };
-    // 登録処理が動く回は、判定した種類を1行ずつ記録する（秘密値は含めない）。
     for (tool, detection) in judged.borrow().iter() {
         log_line(&detection_line(label, tool, detection));
     }
     let previous_skipped = previous.skipped.clone();
     let mut state = if plan.fresh {
-        State {
-            executable: Some(executable.clone()),
-            ..State::default()
-        }
+        fresh_state(&previous, &executable)
     } else {
         previous
     };
+    let gone = gone_paths(&state, &executable);
+    let mut hooks_replaced = false;
     state.version = Some(context.version.clone());
     if plan.logon {
         match logon::register(&context.app_id, &context.executable) {
@@ -500,23 +558,20 @@ pub fn ensure_within(context: &SetupContext, label: &str, budget: Option<Duratio
             }
         }
     }
-    // 直接登録を省く CLI は、CLI を呼ばずに記録する。Claude Code はフック（settings.json）だけを統合する
-    // （失敗したら記録せず、次の機会にやり直す）。
     let integrates_hooks = plan.skips.iter().any(|(tool, _)| *tool == "claude");
     if integrates_hooks {
         let (integrated, line) =
-            connect::integrate_claude_hooks_for_setup(&context.executable, recall);
+            connect::integrate_claude_hooks_for_setup(&context.executable, &gone, recall);
         state.recall = integrated.then_some(recall);
+        hooks_replaced = integrated;
         log_line(&format!("{label}: {line}"));
     } else if plan.refresh_hooks {
         let (refreshed, line) =
-            connect::refresh_claude_hooks_for_setup(&context.executable, recall);
-        // 失敗したら覚えている定義を消し、次の機会に張り直す。
+            connect::refresh_claude_hooks_for_setup(&context.executable, &gone, recall);
         state.recall = refreshed.then_some(recall);
+        hooks_replaced = refreshed;
         log_line(&format!("{label}: {line}"));
     }
-    // 省くと決めた CLI は、Claude のフックの統合に失敗しても記録する（recall が None のままなので、次の起動で
-    // `mcpRegistration` が off でもフックだけをやり直す）。
     for (tool, reason) in &plan.skips {
         state
             .skipped
@@ -524,7 +579,6 @@ pub fn ensure_within(context: &SetupContext, label: &str, budget: Option<Duratio
         log_line(&format!(
             "{label}: {tool}: MCP registration not added ({reason})"
         ));
-        // 警告は、foreign を記録した回だけ出す（同じ理由のままフックだけ再試行した回は出さない）。
         let recorded = previous_skipped.get(*tool).map(String::as_str);
         if *reason == SKIP_TOOLPORT_FOREIGN && (plan.fresh || recorded != Some(*reason)) {
             log_line(&foreign_warning(label, tool, &executable));
@@ -535,7 +589,7 @@ pub fn ensure_within(context: &SetupContext, label: &str, budget: Option<Duratio
         budget,
         connect::tool_registration_worst_case(),
         || started.elapsed(),
-        |tool| connect::register_tool_for_setup(&context.executable, tool, recall),
+        |tool| connect::register_tool_for_setup(&context.executable, tool, recall, &gone),
     );
     for outcome in outcomes {
         if outcome.done {
@@ -546,6 +600,7 @@ pub fn ensure_within(context: &SetupContext, label: &str, budget: Option<Duratio
         }
         if outcome.tool == "claude" {
             state.recall = outcome.done.then_some(recall);
+            hooks_replaced |= outcome.done;
         }
         log_line(&format!("{label}: {}", outcome.line));
     }
@@ -554,6 +609,7 @@ pub fn ensure_within(context: &SetupContext, label: &str, budget: Option<Duratio
             "{label}: {tool}: not started (hook time budget); retried at the next logon"
         ));
     }
+    settle_former(&mut state, &gone, hooks_replaced);
     if let Err(error) = save(&state_dir, &state) {
         log_line(&format!("{label}: registration state not saved: {error}"));
     }
@@ -563,6 +619,12 @@ pub fn ensure_within(context: &SetupContext, label: &str, budget: Option<Duratio
 mod tests {
     use super::*;
     use connect::McpMode;
+
+    fn settle(state: &mut State, hooks_replaced: bool) {
+        let current = state.executable.clone().unwrap();
+        let gone = gone_paths(state, &current);
+        settle_former(state, &gone, hooks_replaced);
+    }
 
     /// 既定の方針（auto）で、Toolport の判定はどのクライアントも NotConnected のもの。
     fn plan(
@@ -598,6 +660,7 @@ mod tests {
             logon: true,
             recall: Some(false),
             skipped: BTreeMap::new(),
+            former: BTreeSet::new(),
         }
     }
 
@@ -687,7 +750,6 @@ mod tests {
         use std::cell::Cell;
         let worst = Duration::from_secs(9);
         let clock = Cell::new(Duration::ZERO);
-        // Each registration takes its worst case: the second one must not start within 12 seconds.
         let (done, skipped) = register_within(
             &["claude", "codex"],
             Some(UPDATED_HOOK_BUDGET),
@@ -701,7 +763,6 @@ mod tests {
         assert_eq!(done.len(), 1);
         assert_eq!(done[0].tool, "claude");
         assert_eq!(skipped, vec!["codex"]);
-        // A fast first registration leaves room for the second.
         let clock = Cell::new(Duration::ZERO);
         let (done, skipped) = register_within(
             &["claude", "codex"],
@@ -714,7 +775,6 @@ mod tests {
             },
         );
         assert_eq!((done.len(), skipped.len()), (2, 0));
-        // Without a budget (install hook, logon retry) everything runs.
         let clock = Cell::new(Duration::ZERO);
         let (done, skipped) = register_within(
             &["claude", "codex"],
@@ -749,6 +809,7 @@ mod tests {
             logon: true,
             recall: Some(false),
             skipped: BTreeMap::new(),
+            former: BTreeSet::new(),
         };
         assert!(
             plan(&registered, "/A.app/x", "1.0.0", false, |_| true)
@@ -766,12 +827,11 @@ mod tests {
             logon: true,
             recall: Some(false),
             skipped: BTreeMap::new(),
+            former: BTreeSet::new(),
         };
         assert_eq!(plan(&state, "/A.app/x", "1.0.0", false, |_| true), None);
-        // 見つからなかった CLI は、見つかるまでは何もしない（毎回の起動でプロセスを起動しない）。
         let partial = done(&state, &["claude"]);
         assert_eq!(plan(&partial, "/A.app/x", "1.0.0", false, |_| false), None);
-        // 見つかったら、その CLI だけを登録する。
         assert_eq!(
             plan(&partial, "/A.app/x", "1.0.0", false, |tool| tool == "codex"),
             Some(Plan {
@@ -793,6 +853,7 @@ mod tests {
             logon: true,
             recall: Some(false),
             skipped: BTreeMap::new(),
+            former: BTreeSet::new(),
         };
         assert_eq!(
             plan(&state, "/A.app/x", "1.0.1", false, |_| true),
@@ -804,7 +865,6 @@ mod tests {
                 refresh_hooks: true
             })
         );
-        // Claude を登録していなければ、フックは張り直さない。
         assert!(
             !plan(
                 &done(&state, &["codex"]),
@@ -827,6 +887,7 @@ mod tests {
             logon: true,
             recall: Some(false),
             skipped: BTreeMap::new(),
+            former: BTreeSet::new(),
         };
         let refresh = Some(Plan {
             fresh: false,
@@ -835,7 +896,6 @@ mod tests {
             skips: vec![],
             refresh_hooks: true,
         });
-        // off → on と on → off の両方向で、CLI を呼ばずにフックだけを張り直す。
         assert_eq!(plan(&state, "/A.app/x", "1.0.0", true, |_| true), refresh);
         let on = State {
             recall: Some(true),
@@ -843,13 +903,11 @@ mod tests {
         };
         assert_eq!(plan(&on, "/A.app/x", "1.0.0", false, |_| true), refresh);
         assert_eq!(plan(&on, "/A.app/x", "1.0.0", true, |_| true), None);
-        // 項目の無い古い状態ファイルでは1回だけ張り直す。
         let legacy = State {
             recall: None,
             ..state.clone()
         };
         assert_eq!(plan(&legacy, "/A.app/x", "1.0.0", false, |_| true), refresh);
-        // Claude の登録が `done` に無くても（手動の connect など）切り替えと移行は張り直す。
         let manual = done(&state, &["codex"]);
         assert_eq!(plan(&manual, "/A.app/x", "1.0.0", true, |_| false), refresh);
         let manual_legacy = State {
@@ -860,8 +918,120 @@ mod tests {
             plan(&manual_legacy, "/A.app/x", "1.0.0", false, |_| false),
             refresh
         );
-        // 一致していれば何もしない。
         assert_eq!(plan(&manual, "/A.app/x", "1.0.0", false, |_| false), None);
+    }
+
+    #[test]
+    fn the_state_follows_a_move_a_missing_cli_and_a_partial_removal() {
+        let dir = std::env::temp_dir().join(format!("remnifold-reg-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let set = |items: &[&str]| -> BTreeSet<String> {
+            items.iter().map(|item| item.to_string()).collect()
+        };
+        let row = |state: &State| {
+            (
+                state.executable.clone(),
+                state.done.clone(),
+                state.former.clone(),
+                state.logon,
+            )
+        };
+        let expect = |executable: Option<&str>, done: &[&str], former: &[&str], logon: bool| {
+            (executable.map(str::to_owned), set(done), set(former), logon)
+        };
+        let mut state = fresh_state(&State::default(), "/a");
+        state.done = set(&["claude", "codex"]);
+        state.logon = true;
+        settle(&mut state, true);
+        assert_eq!(
+            row(&state),
+            expect(Some("/a"), &["claude", "codex"], &[], true)
+        );
+        let mut state = fresh_state(&state, "/b");
+        assert_eq!(row(&state), expect(Some("/b"), &[], &["/a"], false));
+        state.done = set(&["codex"]);
+        state.logon = true;
+        settle(&mut state, false);
+        assert_eq!(row(&state), expect(Some("/b"), &["codex"], &["/a"], true));
+        save(&dir, &state).unwrap();
+        forget_except(&dir, &["codex"], false).unwrap();
+        let state = load(&dir);
+        assert_eq!(row(&state), expect(None, &["codex"], &["/a", "/b"], false));
+        assert_eq!(state.version, None);
+        let next = plan(&state, "/b", "1.0.0", false, |_| true).unwrap();
+        assert_eq!((next.fresh, next.tools), (true, vec!["claude", "codex"]));
+        let mut state = fresh_state(&state, "/b");
+        assert_eq!(row(&state), expect(Some("/b"), &[], &["/a"], false));
+        state.done = set(&["claude", "codex"]);
+        state.logon = true;
+        settle(&mut state, true);
+        assert_eq!(
+            row(&state),
+            expect(Some("/b"), &["claude", "codex"], &[], true)
+        );
+        save(&dir, &state).unwrap();
+        forget_except(&dir, &[], false).unwrap();
+        assert_eq!(load(&dir), State::default());
+    }
+
+    #[test]
+    fn a_reset_for_a_new_install_keeps_the_former_paths() {
+        let dir = std::env::temp_dir().join(format!("remnifold-reg-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        save(&dir, &registered_state()).unwrap();
+        reset(&dir).unwrap();
+        let state = load(&dir);
+        let previous = registered_state().executable.unwrap();
+        assert_eq!(
+            state,
+            State {
+                former: BTreeSet::from([previous.clone()]),
+                ..State::default()
+            }
+        );
+        let next = plan(&state, "/b", "1.0.0", false, |_| true).unwrap();
+        assert!(next.fresh);
+        assert_eq!(fresh_state(&state, "/b").former, BTreeSet::from([previous]));
+    }
+
+    #[test]
+    fn hooks_are_refreshed_once_after_the_former_file_is_removed() {
+        let dir = std::env::temp_dir().join(format!("remnifold-reg-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let former = dir.join("old");
+        fs::write(&former, "x").unwrap();
+        let mut state = registered_state();
+        state.former = BTreeSet::from([former.to_string_lossy().into_owned()]);
+        let next = |state: &State| {
+            plan(
+                state,
+                state.executable.as_deref().unwrap(),
+                state.version.as_deref().unwrap(),
+                state.recall.unwrap(),
+                |_| false,
+            )
+        };
+        assert_eq!(next(&state), None);
+        settle(&mut state, true);
+        assert_eq!(state.former.len(), 1);
+        fs::remove_file(&former).unwrap();
+        assert!(next(&state).unwrap().refresh_hooks);
+        settle(&mut state, true);
+        assert!(state.former.is_empty());
+        assert_eq!(next(&state), None);
+    }
+
+    #[test]
+    fn only_the_paths_whose_hooks_were_replaced_are_forgotten() {
+        let mut state = State {
+            former: ["/a", "/b"].map(str::to_owned).into(),
+            logon: false,
+            ..State::default()
+        };
+        settle_former(&mut state, &[PathBuf::from("/a")], false);
+        assert_eq!(state.former.len(), 2);
+        settle_former(&mut state, &[PathBuf::from("/a")], true);
+        assert_eq!(state.former, BTreeSet::from(["/b".to_owned()]));
     }
 
     #[test]
@@ -876,32 +1046,38 @@ mod tests {
             logon: true,
             recall: Some(false),
             skipped: BTreeMap::new(),
+            former: BTreeSet::new(),
         };
         save(&dir, &state).unwrap();
         assert_eq!(load(&dir), state);
-        fs::write(dir.join(STATE_FILE), b"{ broken").unwrap();
-        assert_eq!(load(&dir), State::default());
-        assert!(forget(&dir).unwrap());
-        assert!(!forget(&dir).unwrap());
-    }
-
-    #[test]
-    fn skipped_round_trips_and_a_state_file_without_it_still_loads() {
-        let dir = std::env::temp_dir().join(format!("remnifold-reg-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
+        let moved = fresh_state(&state, "/B.app/x");
+        assert_eq!(moved.former, BTreeSet::from(["/A.app/x".to_string()]));
+        save(&dir, &moved).unwrap();
+        assert_eq!(load(&dir), moved);
+        assert_eq!(
+            fresh_state(&moved, "/A.app/x").former,
+            BTreeSet::from(["/B.app/x".to_string()])
+        );
+        save(&dir, &state).unwrap();
+        forget_except(&dir, &["codex", "claude"], false).unwrap();
+        assert_eq!(load(&dir).done, BTreeSet::from(["codex".to_string()]));
+        forget_except(&dir, &[], false).unwrap();
+        assert!(!dir.join(STATE_FILE).exists());
         let state = skipped(
             &registered_state(),
             &[("claude", "toolport"), ("codex", "off")],
         );
         save(&dir, &state).unwrap();
         assert_eq!(load(&dir), state);
-        // 古い状態ファイル（skipped が無い）。
+        fs::write(dir.join(STATE_FILE), b"{ broken").unwrap();
+        assert_eq!(load(&dir), State::default());
+        assert!(forget(&dir).unwrap());
+        assert!(!forget(&dir).unwrap());
         let legacy = parse(
             br#"{"executable":"/A.app/x","version":"1.0.0","done":["claude"],"logon":true,"recall":false}"#,
         );
         assert!(legacy.skipped.is_empty());
         assert_eq!(legacy.done, BTreeSet::from(["claude".to_string()]));
-        // 未知の理由・型の違う値は読み捨てる。
         let odd = parse(br#"{"skipped":{"claude":"toolport","codex":"later","x":1}}"#);
         assert_eq!(odd.skipped.len(), 1);
     }
@@ -917,16 +1093,10 @@ mod tests {
     }
 
     #[test]
-    fn a_new_install_in_auto_with_only_claude_served_registers_codex() {
-        assert_eq!(fresh_plan(McpMode::Auto, claude_only_served).tools, vec!["codex"]);
-    }
-
-    #[test]
-    fn a_new_install_in_auto_with_only_claude_served_skips_claude() {
-        assert_eq!(
-            fresh_plan(McpMode::Auto, claude_only_served).skips,
-            vec![("claude", "toolport")]
-        );
+    fn a_new_install_in_auto_with_only_claude_served_skips_claude_and_registers_codex() {
+        let plan = fresh_plan(McpMode::Auto, claude_only_served);
+        assert_eq!(plan.tools, vec!["codex"]);
+        assert_eq!(plan.skips, vec![("claude", "toolport")]);
     }
 
     #[test]
@@ -978,7 +1148,6 @@ mod tests {
             &registered_state(),
             &[("claude", "toolport"), ("codex", "toolport")],
         );
-        // 版だけの更新: Toolport のまま（NotConnected でない）なら、ログオンの適用とフックだけ。
         let update = super::plan(
             &state,
             "/A.app/x",
@@ -998,7 +1167,6 @@ mod tests {
                 refresh_hooks: true
             })
         );
-        // Codex だけが skipped で Claude が done でも、Claude の done だけでフックは張り直す（従来どおり）。
         let claude_done = State {
             done: ["claude".to_string()].into(),
             ..skipped(&state, &[("codex", "toolport")])
@@ -1008,7 +1176,6 @@ mod tests {
                 .unwrap()
                 .refresh_hooks
         );
-        // 版が同じなら、skipped は何も起こさない（判定が Served のまま）。
         assert_eq!(
             super::plan(
                 &state,
@@ -1025,7 +1192,6 @@ mod tests {
 
     #[test]
     fn a_skipped_toolport_registration_returns_to_direct_only_when_the_gateway_is_gone() {
-        // codex は直接登録済み（done）で、判定にも方針にも関わらない。
         let state = State {
             done: ["codex".to_string()].into(),
             ..skipped(&registered_state(), &[("claude", "toolport")])
@@ -1041,7 +1207,6 @@ mod tests {
                 move |_| detection.clone(),
             )
         };
-        // NotConnected: 直接登録へ戻す。CLI が無ければ待つ。
         assert_eq!(
             decide(Detection::NotConnected, true, McpMode::Auto)
                 .unwrap()
@@ -1049,7 +1214,6 @@ mod tests {
             vec!["claude"]
         );
         assert_eq!(decide(Detection::NotConnected, false, McpMode::Auto), None);
-        // NotServed・Unknown・Served は何もしない（Toolport 側で無効にした場合は足さない）。
         for detection in [
             Detection::NotServed,
             Detection::Unknown("x".into()),
@@ -1057,7 +1221,6 @@ mod tests {
         ] {
             assert_eq!(decide(detection, true, McpMode::Auto), None);
         }
-        // direct は skipped を直接登録する。off は何もしない。
         assert_eq!(
             decide(served("claude"), true, McpMode::Direct)
                 .unwrap()
@@ -1114,7 +1277,6 @@ mod tests {
                 detect,
             )
         };
-        // 新規（パスが違う）: ServedElsewhere は foreign を記録する。
         let fresh = plan_for(&State::default(), true, elsewhere).unwrap();
         assert!(fresh.tools.is_empty());
         assert_eq!(
@@ -1124,7 +1286,6 @@ mod tests {
                 ("codex", "toolport-foreign")
             ]
         );
-        // toolport -> ServedElsewhere: foreign に変える。
         let toolport = skipped(
             &registered_state(),
             &[("claude", "toolport"), ("codex", "toolport")],
@@ -1150,12 +1311,10 @@ mod tests {
                 ],
             )
         };
-        // foreign -> Served: toolport に変える（CLI が無くても判定する）。
         assert_eq!(
             plan_for(&foreign, false, served).unwrap().skips,
             vec![("claude", "toolport"), ("codex", "toolport")]
         );
-        // foreign -> ServedElsewhere・NotServed・Unknown: 何もしない。
         for detect in [
             elsewhere as fn(&str) -> Detection,
             |_| Detection::NotServed,
@@ -1163,7 +1322,6 @@ mod tests {
         ] {
             assert_eq!(plan_for(&foreign, true, detect), None);
         }
-        // foreign -> NotConnected: CLI があれば直接登録し、無ければ何もしない。
         assert_eq!(
             plan_for(&foreign, true, |_| Detection::NotConnected)
                 .unwrap()
@@ -1171,7 +1329,6 @@ mod tests {
             vec!["claude", "codex"]
         );
         assert_eq!(plan_for(&foreign, false, |_| Detection::NotConnected), None);
-        // direct は直接登録し、off は何もしない。
         let mode = |mode| {
             super::plan(
                 &foreign,
@@ -1203,7 +1360,6 @@ mod tests {
                 ],
             )
         };
-        // 同じ判定のままでも、フックだけやり直すので、理由を保って記録し直す（Claude だけ）。
         for (mode, detect) in [
             (McpMode::Auto, elsewhere as fn(&str) -> Detection),
             (McpMode::Auto, |_| Detection::NotServed),
@@ -1214,7 +1370,6 @@ mod tests {
             assert!(plan.tools.is_empty());
             assert_eq!(plan.skips, vec![("claude", "toolport-foreign")]);
         }
-        // 状態ファイルは新しい理由を読み、旧版の知らない理由は捨てる。
         let parsed = parse(br#"{"skipped":{"claude":"toolport-foreign","codex":"future"}}"#);
         assert_eq!(parsed.skipped.len(), 1);
         assert_eq!(parsed.skipped["claude"], "toolport-foreign");
@@ -1222,17 +1377,14 @@ mod tests {
 
     #[test]
     fn a_skipped_claude_whose_hook_integration_failed_retries_the_hooks_even_when_off() {
-        // 省くと決めたが統合に失敗して recall が None のまま。
         let failed = State {
             recall: None,
             ..skipped(&registered_state(), &[("claude", "off"), ("codex", "off")])
         };
         let retry = |mode| super::plan(&failed, "/A.app/x", "1.0.0", false, mode, |_| true, served);
-        // off でも Claude のフックだけをやり直す（CLI は呼ばない）。Codex は何もしない。
         let plan = retry(McpMode::Off).unwrap();
         assert!(plan.tools.is_empty());
         assert_eq!(plan.skips, vec![("claude", "off")]);
-        // 成功して recall が入った後は、off は何もしない。
         let done = State {
             recall: Some(false),
             ..failed.clone()
@@ -1249,7 +1401,6 @@ mod tests {
             ),
             None
         );
-        // toolport で省いた Claude も、統合に失敗していれば（Served のままでも）やり直す。
         let toolport = State {
             recall: None,
             ..skipped(&registered_state(), &[("claude", "toolport")])
@@ -1264,7 +1415,6 @@ mod tests {
             served,
         )
         .unwrap();
-        // （skipped に無い codex は新規と同じく判定される。）
         assert_eq!(
             plan.skips,
             vec![("claude", "toolport"), ("codex", "toolport")]
@@ -1273,7 +1423,6 @@ mod tests {
 
     #[test]
     fn an_unfinished_client_is_handled_by_the_mode_when_it_is_processed_later() {
-        // codex が done にも skipped にも無い（前回 CLI が無かった・失敗した）。
         let state = State {
             done: ["claude".to_string()].into(),
             ..registered_state()
@@ -1289,7 +1438,6 @@ mod tests {
                 detect,
             )
         };
-        // auto: CLI があれば判定し、Served は skipped=toolport、それ以外は直接登録。
         assert_eq!(
             later(McpMode::Auto, true, served).unwrap().skips,
             vec![("codex", "toolport")]
@@ -1300,12 +1448,10 @@ mod tests {
                 .tools,
             vec!["codex"]
         );
-        // CLI が無ければ判定もしない。
         assert_eq!(
             later(McpMode::Auto, false, |_| panic!("no CLI, no detection")),
             None
         );
-        // direct は判定せず直接登録する。off は skipped=off を覚える。
         let direct = later(McpMode::Direct, true, |_| panic!("direct does not detect")).unwrap();
         assert_eq!(direct.tools, vec!["codex"]);
         assert_eq!(
@@ -1333,7 +1479,6 @@ mod tests {
     fn done_is_never_dropped_and_not_judged_in_any_mode() {
         let state = registered_state();
         for mode in [McpMode::Auto, McpMode::Direct, McpMode::Off] {
-            // 判定が呼ばれたらテストを失敗させる。
             let plan = super::plan(
                 &state,
                 "/A.app/x",

@@ -114,7 +114,6 @@ impl Fixture {
                                 "Repair Unicode transcript boundaries",
                             )];
                             if mix.load(Ordering::Relaxed) {
-                                // 他セッションの記録に加え、sessionId の無い記録と今のセッションの記録を混在させる。
                                 let mut legacy =
                                     document("legacy-doc", "Repair Unicode transcript boundaries");
                                 legacy["metadata"]
@@ -124,7 +123,6 @@ impl Fixture {
                                 let mut current =
                                     document("current-doc", "Repair Unicode transcript boundaries");
                                 current["metadata"]["sessionId"] = json!("fixture-session");
-                                // 再開前の同じ会話（旧 ID）の記録と、無関係な別セッションの記録も混在させる。
                                 let mut resumed =
                                     document("resumed-doc", "Repair Unicode transcript boundaries");
                                 resumed["metadata"]["sessionId"] = json!("resumed-old");
@@ -133,7 +131,6 @@ impl Fixture {
                                 stranger["metadata"]["sessionId"] = json!("stranger-session");
                                 resumed["metadata"]["memoryIndex"]["sourceUpdatedAt"] =
                                     json!("2026-09-01T10:05:00Z");
-                                // フォーク後に親（旧 ID）が保存した記録（上限より新しい）と、時刻の無い旧 ID の記録。
                                 let mut late =
                                     document("late-doc", "Repair Unicode transcript boundaries");
                                 late["metadata"]["sessionId"] = json!("resumed-old");
@@ -142,7 +139,6 @@ impl Fixture {
                                 let mut untimed =
                                     document("untimed-doc", "Repair Unicode transcript boundaries");
                                 untimed["metadata"]["sessionId"] = json!("resumed-old");
-                                // 今の ID の記録は、時刻が上限より新しくても通る。
                                 current["metadata"]["memoryIndex"]["sourceUpdatedAt"] =
                                     json!("2030-01-01T00:00:00Z");
                                 results.extend([legacy, current, resumed, stranger, late, untimed]);
@@ -195,7 +191,6 @@ impl Drop for Fixture {
         let _ = TcpStream::connect(self.url.trim_start_matches("http://"));
         if let Some(worker) = self.worker.take() {
             if let Err(error) = worker.join() {
-                // テストが失敗して巻き戻している最中に二重 panic でバイナリごと止めない。
                 if !std::thread::panicking() {
                     std::panic::resume_unwind(error);
                 }
@@ -205,7 +200,6 @@ impl Drop for Fixture {
 }
 
 fn hook(root: &Path, url: &str, event: &str, input: &[u8]) -> Value {
-    // 索引の文言は環境の言語で変わるため、既存の検証は日本語環境として固定する。
     hook_in("ja_JP.UTF-8", root, url, event, input)
 }
 fn hook_in(language: &str, root: &Path, url: &str, event: &str, input: &[u8]) -> Value {
@@ -213,13 +207,11 @@ fn hook_in(language: &str, root: &Path, url: &str, event: &str, input: &[u8]) ->
     support::isolate(&mut command);
     command
         .args(["hook", event])
-        // 明示の上書きを外し、POSIX の LANG から言語を決める経路を通す。
         .env_remove("REMNIFOLD_LANGUAGE")
         .env_remove("LC_ALL")
         .env_remove("LC_MESSAGES")
         .env("LANG", language)
         .env("CODEX_HOME", root)
-        // Remnifold 自身の設定・状態も同じフォルダに隔離する（実環境の設定フォルダへ書かない）。
         .env("REMNIFOLD_HOME", root)
         .env("REMNIFOLD_API_URL", url)
         .env("REMNIFOLD_API_KEY", "fixture-secret")
@@ -251,7 +243,6 @@ fn hook_in(language: &str, root: &Path, url: &str, event: &str, input: &[u8]) ->
 fn root() -> PathBuf {
     let root = std::env::temp_dir().join(format!("hooks-e2e-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&root).unwrap();
-    // 既定は今のセッションだけの注入になるため、従来の挙動を調べる既存テストは明示して all にする。
     fs::write(root.join("remnifold.json"), br#"{"recallMode":"direct","recallScope":"all"}"#).unwrap();
     root
 }
@@ -270,8 +261,6 @@ fn loopback_fixture_waits_for_request_bytes_after_accept() {
     stream
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
-    // TCP acceptance can precede the caller writing HTTP headers. In particular,
-    // Windows accepted sockets inherit a listener's nonblocking mode.
     thread::sleep(Duration::from_millis(100));
     stream.write_all(b"POST /v4/search HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer fixture-secret\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
     let mut output = String::new();
@@ -283,8 +272,6 @@ fn loopback_fixture_waits_for_request_bytes_after_accept() {
     );
 }
 
-// 旧来の Codex home にだけ接続設定がある利用者は、初回の実行で Remnifold 自身の設定フォルダへ
-// 移行される。旧ファイルは残し、以後の状態は新しい場所だけに書く。
 #[test]
 fn legacy_codex_home_configuration_migrates_to_remnifold_home() {
     let fixture = Fixture::new();
@@ -347,8 +334,6 @@ fn legacy_codex_home_configuration_migrates_to_remnifold_home() {
     assert_eq!(state(&codex.join("remnifold")), 0);
 }
 
-// 索引の案内文と見出しは、索引を書き込む環境の言語設定で切り替わる。
-// 記録の本文（題名・id）は言語によらずそのまま出る。
 #[test]
 fn recall_index_follows_environment_language() {
     let fixture = Fixture::new();
@@ -414,7 +399,6 @@ fn session_scope_injects_only_current_session_records_and_skips_recent_tasks() {
     fixture.mixed.store(true, Ordering::Relaxed);
     let payload =
         json!({"session_id":" fixture-session ","prompt":"Repair Unicode transcript boundaries"});
-    // recallMode 以外は既定のまま・明示の session・未知の値は、いずれも session として扱う。
     for config in [
         Some(r#"{"recallMode":"direct"}"#),
         Some(r#"{"recallMode":"direct","recallScope":"session"}"#),
@@ -442,7 +426,6 @@ fn session_scope_injects_only_current_session_records_and_skips_recent_tasks() {
         assert!(context.contains("今のセッションの記録"), "{context}");
         let requests = fixture.requests.lock().unwrap();
         assert!(requests.iter().any(|(path, _)| path == "/v4/search"));
-        // サーバーにも trim 済みの sessionId を渡し、候補窓を決める前に絞らせる。
         for (_, body) in requests.iter().filter(|(path, _)| path == "/v4/search") {
             assert_eq!(body["sessionId"], "fixture-session", "{config:?}: {body}");
         }
@@ -452,7 +435,6 @@ fn session_scope_injects_only_current_session_records_and_skips_recent_tasks() {
                 .any(|(path, _)| path == "/v3/documents/list")
         );
     }
-    // session_id の無いペイロードは、何も注入せず検索もしない（fail closed）。
     let root = std::env::temp_dir().join(format!("hooks-e2e-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&root).unwrap();
     fixture.requests.lock().unwrap().clear();
@@ -464,7 +446,6 @@ fn session_scope_injects_only_current_session_records_and_skips_recent_tasks() {
     );
     assert_eq!(output, json!({}));
     assert!(fixture.requests.lock().unwrap().is_empty());
-    // all では従来どおり、他セッションの記録と直近の作業も注入する。
     let root = root_all();
     fixture.requests.lock().unwrap().clear();
     let output = hook(
@@ -479,13 +460,11 @@ fn session_scope_injects_only_current_session_records_and_skips_recent_tasks() {
     }
     let requests = fixture.requests.lock().unwrap();
     assert!(requests.iter().any(|(path, _)| path == "/v3/documents/list"));
-    // all では従来どおり、検索にセッション絞り込みを載せない。
     for (_, body) in requests.iter().filter(|(path, _)| path == "/v4/search") {
         assert!(body.get("sessionId").is_none(), "{body}");
     }
 }
 
-// セッション絞り込みは、クライアント種別が transcript から分かるときは (種別, sessionId) の組でサーバーに渡す。
 #[test]
 fn session_scope_sends_client_source_detected_from_the_transcript() {
     let fixture = Fixture::new();
@@ -524,7 +503,6 @@ fn session_scope_sends_client_source_detected_from_the_transcript() {
             assert_eq!(body["sessionSource"], expected, "{expected}: {body}");
         }
     }
-    // 種別が分からない（transcript が無い・判定できない）ときは sessionId だけで絞る。
     let unknown = root.join("unknown.jsonl");
     fs::write(&unknown, "{\"type\":\"other\"}\n").unwrap();
     for payload in [
@@ -546,8 +524,6 @@ fn session_scope_sends_client_source_detected_from_the_transcript() {
     }
 }
 
-// Claude Code は再開でコピーされた旧 sessionId も同じ会話として扱い、sessionIds で送って旧 ID の記録も注入する。
-// 読み取りは ID の数・行・バイトで抑える。Codex は今の ID のままにする。
 #[test]
 fn claude_resume_copies_widen_session_scope_with_bounded_ids() {
     let fixture = Fixture::new();
@@ -579,7 +555,6 @@ fn claude_resume_copies_widen_session_scope_with_bounded_ids() {
             .expect("search request");
         (output.to_string(), body)
     };
-    // 旧 ID の過去行（再開でコピーされたもの）に続き、今の ID の行が来る。sidechain・meta・会話以外・不正な ID は使わない。
     let transcript = root.join("resumed.jsonl");
     let rows = [
         row("user", "resumed-old", json!({})),
@@ -596,23 +571,19 @@ fn claude_resume_copies_widen_session_scope_with_bounded_ids() {
     fs::write(&transcript, text).unwrap();
     let (context, body) = run(&transcript);
     assert_eq!(body["sessionIds"], json!(["fixture-session", "resumed-old"]));
-    // 旧 ID の時刻の上限は、コピーされた行の timestamp の最大値。今の ID には付かない。
     assert_eq!(body["sessionUntil"], json!({"resumed-old":"2026-09-01T10:05:00Z"}));
     assert!(body.get("sessionId").is_none(), "{body}");
     assert_eq!(body["sessionSource"], "claude-code");
-    // 上限ちょうどの旧 ID の記録は入り、上限より後（フォーク後の親の記録）・時刻なしの旧 ID の記録は入らない。
     assert!(context.contains("id=resumed-doc"), "{context}");
     assert!(!context.contains("id=late-doc"), "{context}");
     assert!(!context.contains("id=untimed-doc"), "{context}");
     assert!(context.contains("id=current-doc"), "{context}");
     assert!(!context.contains("stranger-doc"), "{context}");
-    // 旧 ID が無い（今の ID だけの）transcript は従来どおり sessionId の 1 件。
     let single = root.join("single.jsonl");
     fs::write(&single, format!("{}\n", row("user", "fixture-session", json!({})))).unwrap();
     let (_, body) = run(&single);
     assert_eq!(body["sessionId"], "fixture-session");
     assert!(body.get("sessionIds").is_none(), "{body}");
-    // ID は今の ID を含めて最大 8 件で、transcript の後ろ（今の再開に近い）に現れた旧 ID を優先する。
     let many = root.join("many.jsonl");
     let text: String = (0..12)
         .map(|i| format!("{}\n", row("user", &format!("old-{i:02}"), json!({}))))
@@ -625,7 +596,6 @@ fn claude_resume_copies_widen_session_scope_with_bounded_ids() {
     assert_eq!(ids.len(), 8, "{ids:?}");
     assert_eq!(ids[0], "fixture-session");
     assert_eq!(ids[1..], ["old-11", "old-10", "old-09", "old-08", "old-07", "old-06", "old-05"]);
-    // 読み取りの上限: 行数を超えた先の旧 ID は読まない（20000 行）。
     let long = root.join("long.jsonl");
     let filler = format!("{}\n", json!({"type":"progress"}));
     let mut text = filler.repeat(20_000);
@@ -634,7 +604,6 @@ fn claude_resume_copies_widen_session_scope_with_bounded_ids() {
     let (_, body) = run(&long);
     assert_eq!(body["sessionId"], "fixture-session");
     assert!(body.get("sessionIds").is_none(), "{body}");
-    // Codex の rollout は今の ID のまま（再開時の ID の変化が未確認のため）。
     let codex = root.join("codex.jsonl");
     let text = format!(
         "{}\n{}\n",
@@ -656,7 +625,6 @@ fn continuation_requires_verified_history_but_keeps_recent_task_awareness() {
     let topic = json!({"type":"event_msg","payload":{"type":"user_message","message":"Repair Unicode transcript boundaries"}});
     let payload =
         json!({"session_id":"fixture-session","transcript_path":transcript,"prompt":"続けて"});
-    // セッションを確認できない履歴は話題検索へ流さず、独立した recent 取得は保つ。
     for header in [
         String::new(),
         format!(
@@ -792,7 +760,6 @@ fn native_hook_recall_state_recovery_revision_and_partial_failure() {
         hook(&root, &fixture.url, "UserPromptSubmit", b"not json"),
         json!({})
     );
-    // 日本語に隣接したパスも、hook入口から端末・アカウント名を送らない。
     for prompt in [
         r"参照C:\Users\Alice\Dev\Repo\src",
         "参照/home/alice/Dev/Repo/src",
@@ -813,7 +780,6 @@ fn native_hook_recall_state_recovery_revision_and_partial_failure() {
                 .contains("alice")
         );
     }
-    // Local lifecycle handling and disabled recall require no API credentials.
     assert_eq!(
         hook(
             &root,

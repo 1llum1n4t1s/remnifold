@@ -1,9 +1,3 @@
-// 追加失敗: custom-ID事前確認後のcheckpoint公開をupsertが上書きし、正本・active状態・source membershipを破壊する。
-// 検証する失敗: source忘却/PATCH/upsertの無効化失敗による部分commit、遅延cleanupによる復元済みfacts/topics消失、
-// 状態だけのUPDATEによるFTS再索引、本文/container更新やDELETEの索引不整合、project優先/fallbackの変化、
-// 初回40件backfillで全project集計を繰り返すこと、expression indexが対象照会に使われないこと。
-// 実行: cargo xtask server-test
-// 認証済み Worker API、全 migration 適用済み SQLite、非同期完了を通す統合検証。
 import { assert } from "./support/test.mjs";
 import worker from "../src/index.ts";
 import { checkpoint, embedding, fixture, migrations, output, scenarioWithLogs as scenario } from "./worker-fixture.mjs";

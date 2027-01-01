@@ -69,7 +69,6 @@ impl Drop for Server {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(worker) = self.worker.take() {
             if let Err(error) = worker.join() {
-                // Preserve the fixture failure without a second panic during test unwinding.
                 if !thread::panicking() {
                     std::panic::resume_unwind(error);
                 }
@@ -304,7 +303,6 @@ fn real_stop_capture_redaction_stable_retry_and_concurrent_receipts() {
     let fixture = Fixture::new(&server);
     let first = fixture.run(&["capture"]);
     success(&first);
-    // 保留が0件なら通知を出さない。
     assert!(first.stdout.is_empty());
     {
         let state = server.state.lock().unwrap();
@@ -336,7 +334,6 @@ fn real_stop_capture_redaction_stable_retry_and_concurrent_receipts() {
     success(&fixture.run(&["hook", "Stop"]));
     assert_eq!(server.state.lock().unwrap().requests.len(), 1);
     assert_eq!(fixture.receipts().len(), 1);
-    // Model an existing 1.x receipt without a receipt in the renamed state directory.
     let receipt_path = fs::read_dir(fixture.home.join("remnifold/capture-state"))
         .unwrap()
         .filter_map(Result::ok)
@@ -396,7 +393,6 @@ fn claude_session_events_follow_turns_and_are_saved_even_without_completed_turns
         )
         .unwrap()
     };
-    // 回答待ちでターンが0件でも、イベントだけが保存される。
     write(&[&human, &compact]);
     let first = fixture.run(&["capture"]);
     success(&first);
@@ -410,7 +406,6 @@ fn claude_session_events_follow_turns_and_are_saved_even_without_completed_turns
         assert!(doc["metadata"].get("turn").is_none() && doc["metadata"].get("captureKey").is_none());
         assert_eq!(doc["metadata"]["memoryIndex"]["recallable"], false);
     }
-    // 再実行では再送されない。完了ターンと新しいイベントが増えたら、ターンが先に送られる。
     let again = fixture.run(&["capture"]);
     success(&again);
     assert!(String::from_utf8_lossy(&again.stdout).trim().is_empty());
@@ -462,7 +457,6 @@ fn import_plan_apply_and_cross_container_history_deduplication() {
     assert_eq!(plan["created"], 0);
     assert!(server.state.lock().unwrap().requests.is_empty());
     assert!(!fixture.root.join("import-state.json").exists());
-    // Explicit --codex-home still overrides a different environment default.
     let explicit = support::run(
         fixture
             .command(&["import", "--include-recent", "--codex-home"])
@@ -478,7 +472,6 @@ fn import_plan_apply_and_cross_container_history_deduplication() {
     let apply = fixture.import(true);
     assert_eq!(apply["created"], 2);
     assert!(fixture.root.join("import-state.json").exists());
-    // Existing 1.x containers remain visible to the all-space capture projection.
     for doc in &mut server.state.lock().unwrap().documents {
         doc["containerTag"] = json!("legacy-project-space");
     }

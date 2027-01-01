@@ -1,8 +1,3 @@
-// 実行: cargo xtask server-test
-// 失敗条件: 表示列/状態/出典の欠落、内部embeddingのNULL化、同点順序/checkpoint優先の変化、
-// 段階間の古いキー再利用、同ID別rowの混同、scope/revision/limit/membershipの変化、
-// metadata再解析の残存、UTF-16補正後の同一抜粋windowの再採点。
-// 実Workerの応答全体をfixture由来の固定期待と照合し、順位・UTF-16境界は独立した参照計算で検証する。
 import test, { assert, recordMetrics } from "./support/test.mjs";
 import { DatabaseSync } from "./support/sqlite.mjs";
 import after from "./support/observed.mjs";
@@ -142,7 +137,6 @@ try {
   await compare("excerpt-specific query with legacy index hydration", "/v4/search", { q: "AbortSignal.timeout", allContainers: true, indexOnly: true, limit: 50 });
   await compare("no matching term", "/v4/search", { q: "missing-term-xyz", allContainers: true, indexOnly: true, limit: 5 });
 
-  // 原文再取得の直前に一度だけ改訂をずらす。比較Workerごとに同じ変更を行う。
   const staleId = searchIds[0];
   const revision = db.prepare("SELECT topic_revision FROM memories WHERE id = ?").get(staleId).topic_revision;
   const revisionRace = () => {
@@ -196,7 +190,6 @@ try {
   assert.ok(longUnicodeContent.includes(fullUnicodeRow.content.replace(/^…|…$/gu, "")));
 
 
-  // Static reference comparator checks stable ties without running a historical Worker or timings.
   const candidates=Array.from({length:200},(_,i)=>({id:`sort-${i%197}`,content:'',container_tag:'synthetic',created_at:timestamp,updated_at:timestamp,metadata_json:JSON.stringify({memoryIndex:index(i%6?'Orion':'Orion transport'),sm_consolidation:i%11===0}),...(i%4?{}:{searchExcerpt:'transport AbortSignal.timeout'})}));
   const topics=new Map(candidates.map(row=>[row.id,Number(row.id.slice(5))%7?[]:['Transport']]));const terms=['orion','transport','abortsignal.timeout'];
   const referenceCoverage=(row,withExcerpt=true)=>{
@@ -213,7 +206,6 @@ try {
    const changed=candidates.map((row,i)=>i%3?row:{...row,metadata_json:JSON.stringify({memoryIndex:index('transport')}),searchExcerpt:'orion'});
    const fresh=after.sortCoverage([...changed],topics,terms,secondary,checkpoint);assert.deepEqual(fresh,[...changed].sort((a,b)=>referenceCoverage(b)-referenceCoverage(a)||(secondary?referenceCoverage(b,false)-referenceCoverage(a,false):0)||(checkpoint?Number(JSON.parse(b.metadata_json).sm_consolidation===true)-Number(JSON.parse(a.metadata_json).sm_consolidation===true):0)));
   }
-  // Unoptimized scalar-window oracle retains exact output checks without loading another Worker.
   const expectedExcerpt=(content,terms)=>{
    const windows=terms.map(term=>{const hit=content.toLowerCase().indexOf(term);if(hit<0)return null;let begin=Math.max(0,hit-60);if(begin>0&&/[\uD800-\uDBFF]/u.test(content[begin-1])&&/[\uDC00-\uDFFF]/u.test(content[begin]))begin++;
     let text='';for(const scalar of content.slice(begin)){if(text.length+scalar.length>236)break;text+=scalar}

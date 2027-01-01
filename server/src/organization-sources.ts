@@ -1,5 +1,4 @@
-// Pages follow the evidence associations themselves; unrelated memories are never scanned.
-import { memberStale, nextSourceCursor, pageSize, parseSourceCursor, sourceEntry } from './organization-source-rules.ts';
+import { memberStale, nextSourceCursor, parseSourceCursor, sourceEntry } from './organization-source-rules.ts';
 import type { Kind, Member, Position, Row, Source } from './organization-source-rules.ts';
 type Root = { id: string; revision: string | number; status: string; forgotten: number };
 const restart = () => Response.json({ error: "Organization sources changed; retrieve the summary again." }, { status: 409 });
@@ -24,7 +23,6 @@ export async function organizationSourcePage(db: D1Database, documentId: string,
     if ('rejection' in parsed) return parsed.rejection === 'restart' ? restart() : invalid();
     position = parsed.position;
   }
-  const count = pageSize(limit);
   const sources: Source[] = [];
   const encoder = new TextEncoder();
   let bytes = 0;
@@ -38,15 +36,14 @@ export async function organizationSourcePage(db: D1Database, documentId: string,
     return group?.id ?? null;
   };
   try {
-    // Bound empty/filtered associations too. Each turn fetches at most 51 indexed keys.
-    for (let turn = 0; turn < 8 && !done && !stopped && sources.length < count; turn++) {
+    for (let turn = 0; turn < 8 && !done && !stopped && sources.length < limit; turn++) {
       if (position.phase === 'group') {
         const group = await db.prepare(`SELECT g.status FROM memory_organization_group_summaries s
           JOIN memory_organization_groups g ON g.id=s.group_id WHERE s.summary_id=? AND s.group_id=?`)
           .bind(root.id, position.group).first<{ status: string }>();
         if (!group || group.status !== 'active') return restart();
       }
-      const take = count - sources.length;
+      const take = limit - sources.length;
       const members = position.phase === 'direct'
         ? await db.prepare('SELECT memory_id AS id,source_revision FROM memory_organization_dependencies WHERE summary_id=? AND memory_id>? ORDER BY memory_id LIMIT ?')
           .bind(root.id, position.after, take + 1).all<Member>()

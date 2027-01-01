@@ -61,8 +61,6 @@ test('organization due FIFO survives repeated deferrals and a daily run before y
     const first=await prepare(f);assert.equal(first.sources.length,20);await defer(f,first);
     const delay=f.db.prepare("SELECT (julianday(next_attempt)-julianday('now'))*24 hours FROM memory_organization_progress WHERE memory_id=?").get(first.sources[0].id).hours;
     assert.ok(delay>0.99&&delay<=1.001);
-    // Simulate tomorrow's run starting one minute before yesterday's commit.
-    // Preserve relative retry ordering instead of assigning one deadline to all rows.
     f.db.exec("UPDATE memory_organization_progress SET next_attempt=strftime('%Y-%m-%dT%H:%M:%fZ',next_attempt,'-1439 minutes');");
     dueLane(f);const second=await prepare(f);assert.equal(second.sources.length,20);
     assert.ok(second.sources.every(s=>!first.sources.some(old=>old.id===s.id)));await defer(f,second);
@@ -99,7 +97,6 @@ test('organization multipart partial and deferred groups yield to older queued g
         assert.equal(r.status,201);await f.drain();anchor??=r.body.id;
       }
       f.db.prepare("INSERT INTO memory_organization_groups(id,prefix,session_id,turn,expected_parts,status,anchor_memory_id,next_attempt) VALUES(?,?,?,1,2,'discovering',?,?)").run(session,`${session}:1:body`,session,anchor,`2000-01-01T00:00:0${i}.000Z`);
-      // This old per-document deadline must not steal a fresh/progress lane forever.
       f.db.prepare("INSERT INTO memory_organization_progress(memory_id,source_revision,next_offset,memo,next_attempt) SELECT id,COALESCE(topic_revision,updated_at),0,'Old anchor memo','' FROM memories WHERE id=?").run(anchor);
     }
     const visit=async lane=>{f.db.prepare('UPDATE memory_organization_cursor SET next_lane=?').run(lane);f.db.exec("UPDATE memory_organization_lane_cursors SET last_id='' WHERE kind='group'");return prepare(f);};
@@ -138,7 +135,6 @@ test('organization response byte trimming preserves omitted due work for the nex
 
 test('organization group raw windows advance past 64 leased groups and preserve partial continuation',async()=>{
   const f=fixture();try{
-    // These raw queue entries cannot yield a source, but must advance the cursor.
     for(let i=0;i<64;i++)f.db.prepare(`INSERT INTO memory_organization_groups(id,prefix,session_id,turn,expected_parts,status,lease_until)
       VALUES(?,?,?,1,2,'reading','2099-01-01')`).run(`a-${String(i).padStart(3,'0')}`,`blocked-${i}`,`blocked-${i}`);
     const ids=[];
@@ -148,8 +144,6 @@ test('organization group raw windows advance past 64 leased groups and preserve 
     }
     f.db.prepare(`INSERT INTO memory_organization_groups(id,prefix,session_id,turn,expected_parts,status,anchor_memory_id,next_attempt)
       VALUES('z-live','beyond-window:1:body','beyond-window',1,2,'discovering',?,'2000-01-01')`).run(ids[0]);
-    // Keep fresh discovery out of this cursor-specific journey without changing
-    // group eligibility: the group lane owns its own retry clock.
     for(const id of ids)f.db.prepare(`INSERT INTO memory_organization_progress(memory_id,source_revision,next_offset,memo,next_attempt)
       SELECT id,COALESCE(topic_revision,updated_at),0,'','2099-01-01' FROM memories WHERE id=?`).run(id);
     f.db.exec('UPDATE memory_organization_cursor SET next_lane=0');
@@ -159,7 +153,6 @@ test('organization group raw windows advance past 64 leased groups and preserve 
     const second=await prepare(f);assert.equal(second.group.id,'z-live');assert.ok(second.sources.length>0);
     const commit=await f.api('/v4/organize/commit',{batchId:second.batchId,summaries:[],coverage:[],groupProgress:{status:'partial',memo:'Combined evidence retained across the bounded queue window.'}});assert.equal(commit.status,200);
     const offsets=f.db.prepare("SELECT SUM(read_offset) n FROM memory_organization_group_members WHERE group_id='z-live'").get().n;assert.ok(offsets>0);
-    // One wrap visits the leased prefix; the following window reaches the tail again.
     for(let run=0;run<2;run++){
       f.db.exec('UPDATE memory_organization_cursor SET next_lane=0');const next=await prepare(f);
       if(next.group){assert.equal(next.group.id,'z-live');assert.ok(next.sources.every(s=>s.offset>0||!second.sources.some(old=>old.id===s.id)));const r=await f.api('/v4/organize/commit',{batchId:next.batchId,summaries:[],coverage:[],groupProgress:{status:'partial',memo:'Continue preserving all combined evidence.'}});assert.equal(r.status,200);}
@@ -185,8 +178,6 @@ for(const lane of [2,3])test(`organization invalid future group recovers through
     const invalid=f.db.prepare("SELECT generation,status,next_attempt FROM memory_organization_groups WHERE id='invalid-future'").get();
     assert.equal(invalid.status,'invalid');assert.equal(invalid.next_attempt,'2099-01-01');
     assert.deepEqual(f.db.prepare('SELECT * FROM memory_organization_progress WHERE memory_id=?').get(ids[0]),anchorProgress);
-    // Isolate the anchor's current progress: the edited sibling cannot provide
-    // a separate fresh first-explanation route around the regression.
     f.db.prepare(`INSERT INTO memory_organization_progress(memory_id,source_revision,next_offset,memo,next_attempt)
       SELECT id,COALESCE(topic_revision,updated_at),0,'','2099-01-01' FROM memories WHERE id=?`).run(ids[1]);
     f.db.prepare('UPDATE memory_organization_cursor SET next_lane=?').run(lane);

@@ -1,29 +1,11 @@
-# Windows の Setup（Velopack）を梱包する。
-#
-# 出力（packages\）は自動更新の更新元として R2 へ置く一式（Setup・releases.win.json・full nupkg など）。
-# 配信は scripts/velopack/publish-r2.ps1 が行う。共通仕様は D:\Dev\APP-DISTRIBUTION.md。
-#
-# 出力には、nupkg 内の署名済み remnifold.exe を取り出した remnifold-bootstrap-<版>-x86_64-pc-windows-msvc.exe も含む
-# （strict 初回導入用。-Sign のときだけ署名・CN・タイムスタンプを検証し、SHA-256 を出力する）。
-#
-# -Sign は Sigilune（Certum SimplySign のクラウド鍵）で署名する。手元は `sigilune setup` で登録済みであること。
-# CI は .github/workflows/release-velopack.yml が Environment の Secrets を SIGILUNE_EMAIL / SIGILUNE_TOTP_URI で渡す。
-# アプリは適用前に、パッケージ内の remnifold.exe の署名者 CN を native/src/app_update/trust.rs の値と照合する。
-#
-# 検証用（本番では使わない）: -PackId / -PackVersion / -Binary を指定すると、別の packId・版・ビルド済みの
-# 実行ファイルで未署名の一式を作れる。-Sign と併用はできない（テスト用のビルドに本番の署名をしないため）。
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
     [string] $WorkDirectory,
     [switch] $Sign,
-    # 省略時は作業ディレクトリ内の target。CI は署名用 Secrets を渡さない前段の step で同じ条件の cargo build を済ませ、
-    # その出力先を渡す（このスクリプトの cargo build は再コンパイルしない）。
     [string] $CargoTargetDirectory,
     [string] $PackId = 'RemnifoldApp',
-    # 省略時は native/Cargo.toml の版。
     [string] $PackVersion,
-    # ビルド済みの remnifold.exe（検証用）。指定すると cargo build を行わない。
     [string] $Binary
 )
 
@@ -49,14 +31,12 @@ for ($folder = $work; $null -ne $folder; $folder = $folder.Parent) {
         throw "The work path contains a reparse point: $($folder.FullName)"
     }
 }
-# Velopack (vpk) は常に最新安定版を使う: NuGet から実行時に最新（プレリリース除く）を解決して pin する。
 $vpkVersion = (Invoke-RestMethod 'https://api.nuget.org/v3-flatcontainer/vpk/index.json' -TimeoutSec 30).versions |
     Where-Object { $_ -notmatch '-' } | Select-Object -Last 1
 if (!$vpkVersion) {
     throw 'Could not resolve the latest stable vpk version from NuGet.'
 }
 Write-Host "vpk latest stable: $vpkVersion"
-# velopack crate と vpk CLI の版が食い違うと nupkg・更新形式の互換が崩れる恐れがあるため、一致を照合する。
 $cargoToml = Get-Content -LiteralPath (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'native/Cargo.toml') -Raw
 if ($cargoToml -notmatch '(?m)^velopack\s*=\s*\{[^}]*version\s*=\s*"=?([^"]+)"') {
     throw 'Could not read the velopack crate version from native/Cargo.toml.'
@@ -64,7 +44,6 @@ if ($cargoToml -notmatch '(?m)^velopack\s*=\s*\{[^}]*version\s*=\s*"=?([^"]+)"')
 if ($Matches[1] -ne $vpkVersion) {
     throw "The velopack crate ($($Matches[1])) and the latest stable vpk ($vpkVersion) differ. Update the velopack crate to the latest stable version (and re-check native/src/app_update/trust.rs against the new nupkg layout) and re-run."
 }
-# 版が違えば uninstall してから指定版を入れる。
 $installedVpk = dotnet tool list --global |
     Select-String -Pattern '^vpk\s+' |
     ForEach-Object { ($_.Line -split '\s+')[1] } |
@@ -75,7 +54,6 @@ if ($installedVpk -ne $vpkVersion) {
     }
     dotnet tool install --global vpk --version $vpkVersion
 }
-# GitHub Actions では vpk が色付け用のエスケープシーケンスを出し、`\b` の照合が外れるため取り除いてから比べる。
 $vpkHelp = (vpk --help 2>&1 | Out-String) -replace "`e\[[0-9;]*m", ''
 if ($vpkHelp -notmatch "\bVelopack CLI $([regex]::Escape($vpkVersion))\b") {
     Write-Host $vpkHelp
@@ -83,15 +61,11 @@ if ($vpkHelp -notmatch "\bVelopack CLI $([regex]::Escape($vpkVersion))\b") {
 }
 
 $signing = @()
-# 本人の他アプリと共通のコード署名証明書（Certum）。thumbprint は年次更新で変わるため、署名者は CN で照合する。
 $signerCommonName = 'Open Source Developer Yuichiro Shinozaki'
 if ($Sign) {
     . (Join-Path $PSScriptRoot 'Sigilune.Common.ps1')
     $sigilune = Resolve-SigiluneExe
-    # ビルド前にログインし、認証の失敗を早く検出する（有効なセッションは再利用する）。
     Connect-Sigilune -SigiluneExe $sigilune
-    # Velopack はファイルごとに署名テンプレートを実行する。1 ファイルずつ直列に署名し、
-    # Sigilune が署名後に有効性・署名者・タイムスタンプを検証する。--replace は既存の署名を置き換える。
     $signing = @(
         '--signParallel', '1',
         '--signTemplate', "`"$sigilune`" sign --replace {{file}}"
@@ -114,7 +88,6 @@ $previousTemp = $env:TEMP
 $previousTmp = $env:TMP
 Push-Location -LiteralPath $repo
 try {
-    # Rust と Velopack の一時ファイルを、梱包専用のディレクトリに閉じる。
     $env:TEMP = $temp
     $env:TMP = $temp
     if (!$PackVersion) {
@@ -127,13 +100,10 @@ try {
         }
         Copy-Item -LiteralPath $Binary -Destination (Join-Path $payload 'remnifold.exe')
     } else {
-        # 本番の梱包は既定の機能だけでビルドする（update-feed-test などのテスト用の機能を含めない）。
         cargo build --locked --release --target x86_64-pc-windows-msvc --target-dir $build --bin remnifold
         Copy-Item -LiteralPath (Join-Path $build 'x86_64-pc-windows-msvc/release/remnifold.exe') -Destination $payload
     }
     Copy-Item -LiteralPath (Join-Path $repo 'LICENSE'), (Join-Path $repo 'README.md'), (Join-Path $repo 'CHANGELOG.md') -Destination $payload
-    # packId は作業フォルダー %LOCALAPPDATA%\remnifold と衝突しない名前にする（Velopack の導入先は
-    # %LOCALAPPDATA%\<packId>）。従来の install の導入先（Programs\Remnifold）とも別。
     $packOptions = @(
         '--packId', $PackId,
         '--packTitle', 'Remnifold',
@@ -153,18 +123,10 @@ try {
     vpk pack @packOptions @signing
     $setup = Join-Path $packages "$PackId-win-Setup.exe"
     if (!(Test-Path -LiteralPath $setup -PathType Leaf)) { throw 'Setup executable was not generated.' }
-    # 自動更新の更新元（R2）には、Setup のほか releases.win.json と full nupkg が必要。
-    # Setup だけでは、アプリ側から新版を見つけられない。既定のチャンネル（win）の full nupkg は `<id>-<版>-full.nupkg`。
     foreach ($required in @('releases.win.json', "$PackId-$PackVersion-full.nupkg")) {
         if (!(Test-Path -LiteralPath (Join-Path $packages $required) -PathType Leaf)) { throw "Update feed file was not generated: $required" }
     }
-    # 版付きの不変名の Setup も置く（固定名 Setup は最新版を指す URL として毎回置き換える）。
     Copy-Item -LiteralPath $setup -Destination (Join-Path $packages "$PackId-$PackVersion-win-Setup.exe")
-    # bootstrap（Setup を使わない strict な初回導入用）の実行ファイル。nupkg 内の lib/app/remnifold.exe は
-    # vpk が署名した後の実体なので、それをそのまま版付きの名前で取り出す。これは同じ remnifold.exe であり、
-    # `install` サブコマンドを持つ。Velopack の導入先以外では更新処理が何もしないため、単体で起動して使える。
-    # 版付きの不変キーで R2 へ置く（publish-r2.ps1 が packages 直下の全ファイルを新規作成のみで置く）。
-    # 署名の検証は -Sign のときだけ行う（検証用の未署名パッケージでも、ファイルが生成されることは確かめられる）。
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $bootstrap = Join-Path $packages "remnifold-bootstrap-$PackVersion-x86_64-pc-windows-msvc.exe"
     $bootstrapArchive = [IO.Compression.ZipFile]::OpenRead((Join-Path $packages "$PackId-$PackVersion-full.nupkg"))
@@ -183,8 +145,6 @@ try {
             !$signature.TimeStamperCertificate) {
             throw 'Setup failed Authenticode verification (signer and timestamp).'
         }
-        # 利用者は取得後に同じ検査（Status=Valid・署名者 CN・タイムスタンプ）を手元で行ってから実行する。
-        # 検査を通らない bootstrap は配信しない。
         $bootstrapSignature = Get-AuthenticodeSignature -LiteralPath $bootstrap
         if ($bootstrapSignature.Status -ne 'Valid' -or
             $bootstrapSignature.SignerCertificate.Subject -notlike "CN=$signerCommonName*" -or
@@ -192,9 +152,6 @@ try {
             throw 'Bootstrap executable failed Authenticode verification (signer and timestamp).'
         }
         Write-Host "Bootstrap SHA256 $((Get-FileHash -LiteralPath $bootstrap -Algorithm SHA256).Hash)"
-        # アプリ（native/src/app_update/trust.rs）は適用前に、nupkg 内の全ての PE（.exe・.dll）の署名者を同じ CN で
-        # 照合し、主実行ファイルと更新器（Squirrel.exe）がちょうど1つずつあることも要求する。
-        # 配信前に同じ検査を通し、ここで通らない一式は配信しない（配信すると、全利用者の更新が適用前に拒否される）。
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $nupkg = Join-Path $packages "$PackId-$PackVersion-full.nupkg"
         $archive = [IO.Compression.ZipFile]::OpenRead($nupkg)

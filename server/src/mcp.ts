@@ -5,7 +5,6 @@ import {
   type Json, type RpcFailure,
 } from "./mcp-rules.ts";
 
-// Stateless Streamable HTTP adapter. Authentication is performed by the caller.
 export interface McpOptions {
   api: (request: Request) => Promise<Response>;
   version: string;
@@ -42,7 +41,6 @@ async function callTool(name: string, args: Json, request: Request, options: Mcp
   assertPlainIdentifiers(args, sanitize);
   const api = async (path: string, method = "GET", body?: Json) => {
     const headers = new Headers();
-    // The router's existing API-key authorization remains effective for internal calls.
     if (options.apiKey) headers.set("Authorization", `Bearer ${options.apiKey}`);
     if (body) headers.set("Content-Type", "application/json");
     const response = await options.api(new Request(new URL(path, request.url), { method, headers, ...(body ? { body: JSON.stringify(body) } : {}) }));
@@ -72,7 +70,6 @@ function error(id: unknown, code: number, message: string, status = 200): Respon
 
 function failure(reason: RpcFailure): Response { return error(null, reason.code, reason.message, reason.status); }
 
-// 本文を上限付きで UTF-8 として読む。失敗は RpcFailure で返す。
 async function readBody(request: Request): Promise<string | RpcFailure> {
   let raw = "";
   try {

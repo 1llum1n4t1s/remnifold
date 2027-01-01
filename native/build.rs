@@ -157,7 +157,6 @@ fn icon_resource(ico: &[u8]) -> Vec<u8> {
         u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize
     }
     fn push(res: &mut Vec<u8>, kind: u16, id: u16, flags: u16, data: &[u8]) {
-        // DataSize, HeaderSize, TYPE, NAME, DataVersion, MemoryFlags, LanguageId, Version, Characteristics
         res.extend((data.len() as u32).to_le_bytes());
         res.extend(32u32.to_le_bytes());
         for value in [0xffff, kind, 0xffff, id, 0, 0, flags, 0, 0, 0, 0, 0] {
@@ -171,7 +170,6 @@ fn icon_resource(ico: &[u8]) -> Vec<u8> {
         "invalid application icon"
     );
     let count = word(ico, 4);
-    // 先頭は 32 ビット形式の `.res` を示す空のエントリ。
     let mut res = Vec::new();
     push(&mut res, 0, 0, 0, &[]);
     let mut group = ico[..6].to_vec();
@@ -180,7 +178,6 @@ fn icon_resource(ico: &[u8]) -> Vec<u8> {
         let (size, offset) = (dword(entry, 8), dword(entry, 12));
         let id = index + 1;
         push(&mut res, 3, id, 0x1010, &ico[offset..offset + size]);
-        // グループ側の項目は、末尾のファイル内オフセットをリソース ID に置き換えた形。
         group.extend(&entry[..12]);
         group.extend(id.to_le_bytes());
     }
@@ -188,7 +185,6 @@ fn icon_resource(ico: &[u8]) -> Vec<u8> {
     res
 }
 fn embed_windows_icon(repo: &Path, out: &Path) {
-    // ビルドホストではなく、ターゲットで判定する。
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
         || env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
     {

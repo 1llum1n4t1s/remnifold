@@ -49,7 +49,6 @@ use velopack::{
 
 mod logon;
 mod processes;
-// 登録の要否の判定と状態の読み書き（全 OS 共通）。
 mod registration;
 mod trust;
 
@@ -91,7 +90,7 @@ impl Default for AutoUpdateSettings {
 /// JSON から設定を作る。壊れた JSON・型の違う項目は項目ごとに既定値へ戻し、決して失敗しない
 /// （更新機能の不調で MCP やフックを止めないため）。
 pub fn parse_settings(bytes: &[u8]) -> AutoUpdateSettings {
-    let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
+    let Ok(value) = serde_json::from_slice::<Value>(without_bom(bytes)) else {
         return AutoUpdateSettings::default();
     };
     AutoUpdateSettings {
@@ -115,22 +114,64 @@ pub fn load_settings(state_dir: &Path) -> AutoUpdateSettings {
     }
 }
 
+fn without_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)
+}
+
+/// 設定ファイルの内容。無ければ空のオブジェクト。解析できない・オブジェクトでない内容は `.broken` へ
+/// 退避して空にする。読めない・退避できないときは Err。
+fn settings_value(state_dir: &Path) -> Result<Value> {
+    let path = state_dir.join(SETTINGS_FILE);
+    let missing = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+    let bytes = match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => match fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if missing(&error) => None,
+            Err(error) => return Err(error.into()),
+        },
+        Ok(_) => anyhow::bail!("The update settings path is not a regular file"),
+        Err(error) if missing(&error) => None,
+        Err(error) => return Err(error.into()),
+    };
+    Ok(match bytes {
+        None => json!({}),
+        Some(bytes) => match serde_json::from_slice::<Value>(without_bom(&bytes)) {
+            Ok(value) if value.is_object() => value,
+            _ => {
+                let broken = format!("{SETTINGS_FILE}.broken");
+                fs::rename(&path, state_dir.join(&broken))?;
+                log_line_in(
+                    state_dir,
+                    &format!("auto-update: unreadable settings moved to {broken}"),
+                );
+                json!({})
+            }
+        },
+    })
+}
+
+/// 利用者が明示していない確認・適用が使う設定。読めないときは None（何もせず、ログに残す）。
+fn automatic_settings(state_dir: &Path) -> Option<AutoUpdateSettings> {
+    match settings_value(state_dir) {
+        Ok(value) => Some(parse_settings(value.to_string().as_bytes())),
+        Err(error) => {
+            log_line_in(
+                state_dir,
+                &format!("auto-update: skipped, settings cannot be read: {error}"),
+            );
+            None
+        }
+    }
+}
+
 /// 時刻の1項目だけを書き換える。ファイルにある他のキー（利用者が足した項目を含む）は保つ。
+/// 読めないときは何も書かない。
 /// 書き込み側は排他ロックの保持者だけなので、読み取り→変更→原子的置換で足りる。
 fn record_time(state_dir: &Path, key: &str, now: u64) -> Result<()> {
-    let path = state_dir.join(SETTINGS_FILE);
-    let mut value = match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.is_file() => fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .filter(Value::is_object)
-            .unwrap_or_else(|| json!({})),
-        Ok(_) => anyhow::bail!("The update settings path is not a regular file"),
-        Err(_) => json!({}),
-    };
+    let mut value = settings_value(state_dir)?;
     value[key] = json!(now);
     crate::common::atomic_write(
-        &path,
+        &state_dir.join(SETTINGS_FILE),
         &[serde_json::to_vec_pretty(&value)?, b"\n".to_vec()].concat(),
         false,
     )
@@ -190,9 +231,12 @@ fn manager() -> Result<UpdateManager> {
 
 /// 診断ログへ1行足す。失敗は無視し（ログのために本処理を失敗させない）、肥大化したら作り直す。
 fn log_line(message: &str) {
-    let dir = Roots::current().state;
+    log_line_in(&Roots::current().state, message);
+}
+
+fn log_line_in(dir: &Path, message: &str) {
     let path = dir.join(LOG_FILE);
-    let _ = fs::create_dir_all(&dir);
+    let _ = fs::create_dir_all(dir);
     if fs::metadata(&path).is_ok_and(|meta| meta.len() > 64 * 1024) {
         let _ = fs::remove_file(&path);
     }
@@ -200,8 +244,6 @@ fn log_line(message: &str) {
         let _ = writeln!(file, "{} {message}", now_unix());
     }
 }
-
-// ───────────────────────── 起動時の Velopack 処理 ─────────────────────────
 
 /// 起動直後の結果。
 pub struct Startup {
@@ -229,8 +271,6 @@ struct SetupContext {
 impl SetupContext {
     fn detect() -> Option<Self> {
         let locator = locate()?;
-        // Linux の主実行ファイルは AppImage のマウント先（/tmp/.mount_XXXXXX/usr/bin/remnifold）にあり、
-        // プロセスの終了とともに消える。登録には AppImage 本体のパスを使う。
         #[cfg(target_os = "linux")]
         let executable = locator.get_appimage_path();
         #[cfg(not(target_os = "linux"))]
@@ -243,7 +283,7 @@ impl SetupContext {
     }
 }
 
-/// インストール・更新の直後の登録（Windows のフック）。`fresh`（インストール）のときは前回の状態を忘れ、
+/// インストール・更新の直後の登録（Windows のフック）。`fresh`（インストール）のときは前回の登録を忘れ（以前のパスは残し）、
 /// Claude Code・Codex とログオン時の適用を全て張り直す。更新では [`registration::plan_with_hooks_target`] のとおり、
 /// ログオン時の適用とフックだけを張り直し、MCP の登録はパスが同じなら CLI を呼ばない（使用中のセッションの
 /// 登録を外して付け直さない）。CLI は1回3秒で打ち切り（フックの時間制限のため）、終わらなかった CLI は状態に
@@ -254,7 +294,7 @@ fn register_everything(label: &str, fresh: bool, budget: Option<Duration>) {
         log_line(&format!("{label}: not a Velopack installation; skipped"));
         return;
     };
-    if fresh && let Err(error) = registration::forget(&Roots::current().state) {
+    if fresh && let Err(error) = registration::reset(&Roots::current().state) {
         log_line(&format!(
             "{label}: previous registration state not reset: {error}"
         ));
@@ -269,28 +309,54 @@ fn unregister_everything() {
         log_line("uninstall: not a Velopack installation; skipped");
         return;
     };
-    for line in unregister_context(&context) {
+    for line in unregister_context(&context).0 {
         log_line(&format!("uninstall: {line}"));
     }
 }
 
-/// 解除の本体。結果を人が読める行で返す（フックは診断ログへ、`uninstall-setup` は標準出力へ出す）。
-fn unregister_context(context: &SetupContext) -> Vec<String> {
+/// 解除の本体。結果を人が読める行（フックは診断ログへ、`uninstall-setup` は標準出力へ出す）と、
+/// 失敗の有無で返す。
+fn unregister_context(context: &SetupContext) -> (Vec<String>, bool) {
     let mut lines = Vec::new();
-    // ログオン時の適用の解除（一瞬で終わる）を先に行い、時間がかかりうる CLI の解除を後ろに置く。
+    let mut logon_failed = false;
+    let state_dir = Roots::current().state;
+    let state = registration::load(&state_dir);
+    let former = registration::former_paths(&state, &context.executable.to_string_lossy());
     lines.push(
         match logon::unregister(&context.app_id, &context.executable) {
             Ok(removed) => format!("logon apply removed={removed}"),
-            Err(error) => format!("logon apply failed: {error}"),
+            Err(error) => {
+                logon_failed = true;
+                format!("logon apply failed: {error}")
+            }
         },
     );
-    lines.extend(connect::unregister_for_setup(&context.executable));
-    // 次に導入したときに登録し直すよう、登録の状態を忘れる（macOS・Linux の登録の判定に使う）。
-    match registration::forget(&Roots::current().state) {
-        Ok(_) => {}
-        Err(error) => lines.push(format!("registration state not removed: {error}")),
+    let gone: Vec<_> = former
+        .into_iter()
+        .filter(|path| logon::is_gone(path))
+        .collect();
+    let (tools, tools_failed) =
+        connect::unregister_for_setup(&context.executable, &gone, &state.done);
+    lines.extend(tools);
+    let mut failed = logon_failed || !tools_failed.is_empty();
+    if let Err(error) = registration::forget_except(&state_dir, &tools_failed, logon_failed) {
+        failed = true;
+        lines.push(format!("registration state not removed: {error}"));
     }
-    lines
+    (lines, failed)
+}
+
+/// `uninstall-setup --apply` の解除と結果の記入。打ち切りの無い入口なので、CLI の上限を長くする。
+fn apply_removal(result: &mut Value, unregister: impl FnOnce() -> (Vec<String>, bool)) {
+    connect::set_cli_timeout(connect::RETRY_CLI_TIMEOUT);
+    let (lines, failed) = unregister();
+    result["status"] = json!(if failed { "partial" } else { "removed" });
+    result["results"] = json!(lines);
+    result["next"] = json!(if failed {
+        "Some registrations could not be removed. Run this command again before you delete or uninstall the app."
+    } else {
+        "Move the app to the Trash (macOS), delete the AppImage and /var/tmp/velopack/<packId> (Linux) or uninstall it from Settings (Windows). Your memory server, configuration and state folders are kept."
+    });
 }
 
 /// Setup 版で、登録が今の自分を指していなければ（または前回終わらなかった CLI があれば）登録する
@@ -342,13 +408,11 @@ pub fn uninstall_setup(args: &[String]) -> Result<Value> {
         );
         return Ok(result);
     }
-    let lines = unregister_context(&context);
-    log_line(&format!("uninstall-setup: {}", lines.join("; ")));
-    result["status"] = json!("removed");
-    result["results"] = json!(lines);
-    result["next"] = json!(
-        "Move the app to the Trash (macOS), delete the AppImage and /var/tmp/velopack/<packId> (Linux) or uninstall it from Settings (Windows). Your memory server, configuration and state folders are kept."
-    );
+    apply_removal(&mut result, || {
+        let (lines, failed) = unregister_context(&context);
+        log_line(&format!("uninstall-setup: {}", lines.join("; ")));
+        (lines, failed)
+    });
     Ok(result)
 }
 
@@ -360,8 +424,6 @@ pub fn uninstall_setup(args: &[String]) -> Result<Value> {
 pub fn startup() -> Startup {
     let first_run = AtomicBool::new(false);
     let mut app = VelopackApp::build().set_auto_apply_on_startup(false);
-    // 高速フックは Windows だけが呼ぶ（crate 側でも登録関数が Windows 限定）。macOS・Linux の登録は
-    // 引数なし・`mcp` の起動時に ensure_registered / spawn_background が行う。
     #[cfg(windows)]
     {
         app = app
@@ -381,8 +443,6 @@ pub fn startup() -> Startup {
         first_run: first_run.load(Ordering::SeqCst),
     }
 }
-
-// ───────────────────────── 背景の確認・取得 ─────────────────────────
 
 /// 状態フォルダーのロックを取る。他のプロセスが保持していれば None（その場合は何もしない）。
 fn try_lock(state_dir: &Path) -> Option<fs::File> {
@@ -407,7 +467,6 @@ fn check_and_download() -> Result<String> {
     let manager = manager()?;
     Ok(match manager.check_for_updates()? {
         UpdateCheck::UpdateAvailable(info) => {
-            // 取得済みなら即座に戻る。Velopack が .partial から原子的に確定する。
             manager.download_updates(&info, None)?;
             format!(
                 "downloaded {}; it is applied at the next logon",
@@ -424,22 +483,27 @@ fn background_cycle(state_dir: &Path) {
     if !should_check(&load_settings(state_dir), now_unix()) {
         return;
     }
-    // 他のセッションが確認・取得中なら何もしない（二重取得しない）。
     let Some(_lock) = try_lock(state_dir) else {
         return;
     };
-    // ロックを取る間に、別のプロセスが確認を終えていることがある。読み直して判定し直す。
-    if !should_check(&load_settings(state_dir), now_unix()) {
+    if !automatic_settings(state_dir).is_some_and(|settings| should_check(&settings, now_unix())) {
         return;
     }
+    let record = |key| {
+        if let Err(error) = record_time(state_dir, key, now_unix()) {
+            log_line_in(
+                state_dir,
+                &format!("auto-update: time not recorded: {error}"),
+            );
+        }
+    };
     match check_and_download() {
         Ok(message) => {
-            let _ = record_time(state_dir, "last_checked_at", now_unix());
+            record("last_checked_at");
             log_line(&format!("auto-update: {message}"));
         }
         Err(error) => {
-            // 失敗した時刻も記録し、24時間は再試行しない。現行版で動き続ける。
-            let _ = record_time(state_dir, "last_failed_at", now_unix());
+            record("last_failed_at");
             log_line(&format!("auto-update failed: {error:#}"));
         }
     }
@@ -457,11 +521,8 @@ pub fn spawn_background() {
     let spawned = std::thread::Builder::new()
         .name("remnifold-auto-update".into())
         .spawn(move || {
-            // まず登録が今の自分を指しているか（Windows ではフックで終わらなかった CLI が無いか）を確かめる
-            // （普段は状態ファイルを読むだけで終わる）。MCP の応答を遅らせないよう、このスレッドで行う。
             ensure_registered();
             loop {
-                // panic しても MCP 本体へは波及させない（このスレッドだけが止まる）。
                 if std::panic::catch_unwind(|| background_cycle(&state_dir)).is_err() {
                     log_line("auto-update: unexpected failure");
                 }
@@ -472,8 +533,6 @@ pub fn spawn_background() {
         log_line(&format!("auto-update thread could not start: {error}"));
     }
 }
-
-// ───────────────────────── ログオン時の適用 ─────────────────────────
 
 /// `update-apply` の結果。
 #[derive(Debug, PartialEq, Eq)]
@@ -511,19 +570,15 @@ pub fn update_apply() -> Result<ApplyOutcome> {
     let Some(locator) = locate() else {
         return Ok(ApplyOutcome::Unmanaged);
     };
-    // ログオンのたびに、登録が残っているか（フックで終わらなかった CLI が無いか）を確かめて直す。
-    // MCP の登録が消えていると Claude Code が `mcp` を起動しないため、ここが確実な再試行の機会になる。
-    // 自動更新の設定とは関係なく行う。
     ensure_registered();
     let state_dir = Roots::current().state;
-    if !load_settings(&state_dir).auto_update {
+    if !automatic_settings(&state_dir).is_some_and(|settings| settings.auto_update) {
         return Ok(ApplyOutcome::Disabled);
     }
     let manager = manager()?;
     let Some(pending) = manager.get_update_pending_restart() else {
         return Ok(ApplyOutcome::NothingPending);
     };
-    // 導入先から動いている自分以外のプロセスが1つでもあれば、適用しない。適用は全て強制終了してしまう。
     #[cfg(not(target_os = "linux"))]
     let root = locator.get_root_dir();
     #[cfg(target_os = "linux")]
@@ -542,7 +597,6 @@ pub fn update_apply() -> Result<ApplyOutcome> {
         log_line(&format!("update-apply: refused: {error}"));
         return Ok(ApplyOutcome::Untrusted(error.to_string()));
     }
-    // このプロセスの終了を待って適用し、再起動しない。Update.exe は別プロセスとして続行する。
     manager.unsafe_apply_updates(
         &pending,
         true,
@@ -553,8 +607,6 @@ pub fn update_apply() -> Result<ApplyOutcome> {
     log_line(&format!("update-apply: applying {}", pending.Version));
     Ok(ApplyOutcome::Applied(pending.Version.clone()))
 }
-
-// ───────────────────────── 案内（初回起動・引数なしの対話起動） ─────────────────────────
 
 /// Toolport が別の実行ファイルで Remnifold を提供しているクライアントごとの案内（`welcome.toolport_foreign`）。
 /// 直接登録は省かれているので、Toolport 側の command をこの実行ファイルへ向け直すよう促す。
@@ -617,7 +669,6 @@ pub fn welcome(first_run: bool) -> Result<()> {
     welcome_steps(
         first_run,
         (configured, interactive),
-        // lock() を持ち続けると setup の標準入力読み取りが詰まる。read_line ごとにロックする。
         &mut std::io::BufReader::with_capacity(1, std::io::stdin()),
         &mut ConsoleOut,
         crate::local::setup,
@@ -672,7 +723,6 @@ fn welcome_steps(
         setup(&["--base-url".to_string(), url.to_string()])?;
     }
     if first_run {
-        // 初回起動のコンソールは、閉じると結果が読めなくなる。確認してから閉じる。
         write!(output, "{}", tr("welcome.press_enter"))?;
         output.flush()?;
         let mut ignored = String::new();
@@ -692,17 +742,15 @@ mod tests {
     }
 
     #[test]
-    fn defaults_are_on_and_unchecked() {
-        let settings = AutoUpdateSettings::default();
-        assert!(settings.auto_update);
-        assert_eq!(settings.last_checked_at, None);
-        assert_eq!(settings.last_failed_at, None);
-        assert_eq!(load_settings(&scratch()), settings);
-    }
-
-    #[test]
     fn broken_or_mistyped_json_falls_back_per_field() {
         let default = AutoUpdateSettings::default();
+        assert!(default.auto_update);
+        assert_eq!(
+            (default.last_checked_at, default.last_failed_at),
+            (None, None)
+        );
+        assert_eq!(load_settings(&scratch()), default);
+        assert!(!parse_settings(b"\xef\xbb\xbf{\"auto_update\":false}").auto_update);
         for broken in [&b""[..], b"{", b"not json", b"[1,2]", b"null", b"\xff\xfe"] {
             assert_eq!(parse_settings(broken), default);
         }
@@ -731,12 +779,97 @@ mod tests {
         let value: Value =
             serde_json::from_slice(&fs::read(dir.join(SETTINGS_FILE)).unwrap()).unwrap();
         assert_eq!(value["note"], "mine");
-        // 一時ファイルを残さない。
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
-        // 壊れたファイルは作り直す。
         fs::write(dir.join(SETTINGS_FILE), b"{ broken").unwrap();
         record_time(&dir, "last_checked_at", 5).unwrap();
         assert_eq!(load_settings(&dir).last_checked_at, Some(5));
+        let broken = dir.join(format!("{SETTINGS_FILE}.broken"));
+        assert_eq!(fs::read(&broken).unwrap(), b"{ broken");
+        assert!(
+            fs::read_to_string(dir.join(LOG_FILE))
+                .unwrap()
+                .contains(".broken")
+        );
+    }
+
+    #[test]
+    fn recording_keeps_settings_saved_with_a_byte_order_mark() {
+        let dir = scratch();
+        fs::write(
+            dir.join(SETTINGS_FILE),
+            b"\xef\xbb\xbf{\"auto_update\":false}",
+        )
+        .unwrap();
+        record_time(&dir, "last_checked_at", 1).unwrap();
+        assert!(!load_settings(&dir).auto_update);
+    }
+
+    #[test]
+    fn unparsable_settings_are_not_overwritten_when_they_cannot_be_moved() {
+        let dir = scratch();
+        fs::write(dir.join(SETTINGS_FILE), b"[1]").unwrap();
+        fs::create_dir_all(dir.join(format!("{SETTINGS_FILE}.broken/occupied"))).unwrap();
+        assert!(record_time(&dir, "last_checked_at", 1).is_err());
+        assert_eq!(fs::read(dir.join(SETTINGS_FILE)).unwrap(), b"[1]");
+    }
+
+    #[test]
+    fn settings_that_cannot_be_read_stop_the_automatic_cycle() {
+        let dir = scratch();
+        assert!(automatic_settings(&dir).is_some_and(|settings| settings.auto_update));
+        fs::create_dir(dir.join(SETTINGS_FILE)).unwrap();
+        assert_eq!(automatic_settings(&dir), None);
+        background_cycle(&dir);
+        let log = fs::read_to_string(dir.join(LOG_FILE)).unwrap();
+        assert_eq!(log.matches("settings cannot be read").count(), 2);
+
+        let dir = scratch();
+        fs::write(dir.join(SETTINGS_FILE), b"[1]").unwrap();
+        fs::create_dir_all(dir.join(format!("{SETTINGS_FILE}.broken/occupied"))).unwrap();
+        assert_eq!(automatic_settings(&dir), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_settings_are_left_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch();
+        let path = dir.join(SETTINGS_FILE);
+        fs::write(&path, b"{\"auto_update\":false}").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&path).is_err() {
+            assert!(record_time(&dir, "last_checked_at", 1).is_err());
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"{\"auto_update\":false}");
+    }
+
+    #[test]
+    fn a_removal_waits_longer_and_reports_partial_failure() {
+        assert!(connect::short_limit(true));
+        assert!(!connect::short_limit(false));
+        for (failed, status) in [(true, "partial"), (false, "removed")] {
+            let mut result = json!({});
+            apply_removal(&mut result, || {
+                assert!(!connect::short_limit(true));
+                assert!(!connect::short_limit(false));
+                assert_eq!(
+                    connect::tool_registration_worst_case(),
+                    connect::RETRY_CLI_TIMEOUT * 3
+                );
+                (vec!["line".to_owned()], failed)
+            });
+            assert_eq!(result["status"], status);
+            assert_eq!(result["results"], json!(["line"]));
+            assert_eq!(
+                result["next"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Run this command again"),
+                failed
+            );
+        }
+        connect::set_cli_timeout(connect::HOOK_CLI_TIMEOUT);
     }
 
     #[test]
@@ -745,7 +878,6 @@ mod tests {
         assert!(is_due(None, 10));
         assert!(!is_due(Some(1_000), 1_000 + day - 1));
         assert!(is_due(Some(1_000), 1_000 + day));
-        // 時計の巻き戻しで時刻が未来になっても、永久に確認しない状態にならない。
         assert!(is_due(Some(5_000), 1_000));
         let now = 1_000_000;
         let due = AutoUpdateSettings {
@@ -754,7 +886,6 @@ mod tests {
             last_failed_at: Some(now - day),
         };
         assert!(should_check(&due, now));
-        // 失敗が新しければ、成功が古くても確認しない。逆も同じ。
         assert!(!should_check(
             &AutoUpdateSettings {
                 last_failed_at: Some(now - 60),
@@ -789,7 +920,6 @@ mod tests {
 
     #[test]
     fn unmanaged_builds_do_nothing() {
-        // テストの実行ファイルは Velopack の導入先ではない。
         assert!(locate().is_none());
         assert_eq!(update_apply().unwrap(), ApplyOutcome::Unmanaged);
         spawn_background();

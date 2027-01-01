@@ -4,7 +4,6 @@ import { DatabaseSync } from "./support/sqlite.mjs";
 import test from "./support/test.mjs";
 import { authorizeMcp, oauthChallenge, routeOAuth } from "../src/mcp-oauth.ts";
 import worker from "../src/index.ts";
-// entry.mjs は読み取り専用のため、規則の単体テストはここから登録する。
 
 function fixture() {
   const db = new DatabaseSync(":memory:");
@@ -15,7 +14,6 @@ function fixture() {
       first: async () => db.prepare(sql).get(...values) ?? null,
       all: async () => ({ results: db.prepare(sql).all(...values) }),
       run: async () => ({ meta: { changes: Number(db.prepare(sql).run(...values).changes) } }),
-      // D1 の batch と同じく、読取り文は位置どおりに行を返す（保存経路は batch 末尾の SELECT を読む）。
       execute: () => /^\s*(SELECT|WITH|PRAGMA)\b/iu.test(sql)
         ? { results: db.prepare(sql).all(...values), meta: { changes: 0 } }
         : { results: [], meta: { changes: Number(db.prepare(sql).run(...values).changes) } },
@@ -154,6 +152,18 @@ test('OAuth MCP follows a discovered summary through checkpoint pages to the ori
   } finally { f.db.close(); }
 });
 
+test("an owner key stored with surrounding whitespace works for consent, MCP saves, and the API", async () => {
+  const f = fixture();
+  try {
+    f.env.MEMORY_API_KEY = " owner-secret\n";
+    const { tokens } = await issued(f);
+    const response = await f.request("/mcp", { method: "POST", headers: { Authorization: `Bearer ${tokens.access_token}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "add_memory", arguments: { content: "Trimmed key decision" } } }) });
+    const { result } = await response.json();
+    assert.equal(result.isError, undefined, JSON.stringify(result));
+    assert.equal((await f.request("/v3/session", { headers: { Authorization: "Bearer owner-secret" } })).status, 200);
+  } finally { f.db.close(); }
+});
+
 test("discovery, consent, PKCE, rotation, replay, revocation, and owner key rotation", async () => {
   const f = fixture(), client = await register(f);
   assert.equal((await (await f.request("/.well-known/oauth-protected-resource/mcp")).json()).resource, "https://memory.example/mcp");
@@ -237,7 +247,6 @@ test("registration rate is atomic and pending exhaustion recovers while approved
   const client = await register(f);
   await completionTarget((await authorization(f, client)).consent);
   f.db.prepare("UPDATE mcp_oauth_clients SET created_at = 1 WHERE id = ?").run(client.client_id);
-  // Fill only the unapproved registration pool, simulating distributed senders.
   f.db.exec(`WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x < 990)
     INSERT INTO mcp_oauth_clients (id, name, redirects, created_at)
     SELECT 'attacker-' || x, 'attacker', '["https://client.example/callback"]', unixepoch() FROM n`);
@@ -302,8 +311,6 @@ test("registration and consent reject untrusted redirects, invalid origins, and 
   assert.equal((await authorization(f, client, { key: " owner-secret　" })).consent.status, 200);
   f.db.close();
 });
-
-// ---- 以降: 1 リクエスト 1 結果のルートテスト ----
 
 const TOKEN_SHAPE = /^[A-Za-z0-9_-]{43}$/;
 const CALLBACK = "https://client.example/callback";

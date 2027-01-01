@@ -1,8 +1,3 @@
-// replaceFacts の関連候補（同一 subject/predicate の既存 active fact 上位3件）の副問い合わせを確認する。
-// 本番では旧文が idx_facts_container_status を選び、約4.9万行を読んでいた。
-// 新文は idx_facts_identity を固定し、同点の順を rowid で決める。旧の実際の順（container_status 索引の走査順:
-// updated_at 降順、同点は rowid 昇順）と同じ3件・同じ順になることを、固定した旧文と比べて確かめる。
-// 新旧の文は server/src/index.ts の replaceFacts にある副問い合わせ・INSERT OR IGNORE と同じ形（変更時は合わせる）。
 import test, { assert } from './support/test.mjs';
 import { fixture } from './worker-fixture.mjs';
 
@@ -11,7 +6,6 @@ const projectExpr = `CASE
     THEN json_extract(previous_source.metadata_json, '$.sm_project_id')
   ELSE previous_source.container_tag
 END`;
-// 新文は元記録の (updated_at, id) が自分より古い候補か、同じ object の候補だけを残す。
 const ordered = `AND (candidate.object_key = ? OR (previous_source.updated_at, previous_source.id) < (?, ?))`;
 const subquery = (from, order, extra = '') => `SELECT candidate.id, candidate.object_key, candidate.confidence
   FROM facts AS candidate${from}
@@ -22,7 +16,6 @@ const subquery = (from, order, extra = '') => `SELECT candidate.id, candidate.ob
     ${extra}
   ${order}`;
 const OLD = subquery('', 'ORDER BY candidate.updated_at DESC LIMIT 3');
-// 旧文を本番の計画（container_status 索引）に固定したもの。同点の順の基準。
 const OLD_PRODUCTION = subquery(' INDEXED BY idx_facts_container_status', 'ORDER BY candidate.updated_at DESC LIMIT 3');
 const NEW = subquery(' INDEXED BY idx_facts_identity', 'ORDER BY candidate.updated_at DESC, candidate.rowid LIMIT 3', ordered);
 
@@ -36,7 +29,6 @@ const relationInsert = (inner) => `INSERT OR IGNORE INTO fact_relations(
 
 const ids = (rows) => rows.map((row) => row.id);
 
-// 記憶を保存し、指定の fact を rowid 順（配列順）に直接挿入する。
 const CURRENT_AT = '2026-06-01T00:00:00.000Z';
 async function seed(f, memories, facts, newer = []) {
   f.env.AI_ENRICHMENT_MODE = 'off';
@@ -48,7 +40,6 @@ async function seed(f, memories, facts, newer = []) {
     memoryIds[name] = saved.body.id;
   }
   await f.drain();
-  // 既定では、候補の元記録はすべて現在の記録より古い（旧文と同じ3件になる条件）。newer を指定した記録だけ新しくする。
   for (const [name, id] of Object.entries(memoryIds)) {
     f.db.prepare('UPDATE memories SET updated_at = ? WHERE id = ?').run(
       name === 'current' ? CURRENT_AT : newer.includes(name) ? '2027-01-01T00:00:00.000Z' : '2026-01-01T00:00:00.000Z', id);
@@ -64,7 +55,6 @@ async function seed(f, memories, facts, newer = []) {
 }
 
 const params = (current, project, subject = 's') => ['space', subject, 'p', current, project];
-// 新文の末尾3つ: 現在の fact の object_key、現在の記録の updated_at、id。
 const newParams = (args, object = 'target') => [...args, object, CURRENT_AT, args[3]];
 
 function candidates(f, sql, args) { return ids(f.db.prepare(sql).all(...args)); }
@@ -79,7 +69,6 @@ function scenario(name, { memories, facts, project, subject, expected, newer, ex
       assert.deepEqual(base, expected, 'production plan order');
       assert.deepEqual(candidates(f, OLD, args), expected, 'old statement');
       assert.deepEqual(candidates(f, NEW, newParams(args)), expectedNew, 'new statement');
-      // 挿入される関連も同じ（from は別にして比べる）。
       for (const exclusive of [0, 1]) {
         const rows = {};
         for (const [label, inner] of [['old', OLD_PRODUCTION], ['new', NEW]]) {
@@ -92,7 +81,6 @@ function scenario(name, { memories, facts, project, subject, expected, newer, ex
           rows[label] = f.db.prepare(`SELECT relation, to_fact_id, confidence FROM fact_relations WHERE from_fact_id = ?`).all(from)
             .map((row) => `${row.relation}|${row.to_fact_id}|${row.confidence}`);
         }
-        // 新しい側の候補を落とす scenario だけは、残った候補（同じ object は supports、他は排他のときだけ supersedes）に限る。
         if (expectedNew === expected) assert.deepEqual(rows.new, rows.old, `relations exclusive=${exclusive}`);
         else assert.deepEqual(rows.new.map((row) => row.split('|')[1]).sort(), expectedNew.filter((id) => exclusive || id === 'same').sort(), `relations exclusive=${exclusive}`);
       }
@@ -137,7 +125,6 @@ scenario('the current memory own facts are excluded', {
   expected: ['a1'],
 });
 
-// 元記録が自分より新しい候補は、同じ object のものだけが残る。上位3件の枠を新しい側で埋めない。
 scenario('newer sources are dropped unless the object is the same', {
   memories: { old1: null, new1: null, new2: null }, project: null, newer: ['new1', 'new2'],
   facts: [{ id: 'n1', source: 'new1', at: day(9) }, { id: 'same', source: 'new2', object: 'target', at: day(8) },
@@ -145,7 +132,6 @@ scenario('newer sources are dropped unless the object is the same', {
   expected: ['n1', 'same', 'n2'], expectedNew: ['same', 'o1'],
 });
 
-// server/src/index.ts の replaceFacts にある逆向きの関連（自分より新しい排他的な事実が自分を置き換える）と同じ文。
 const REVERSE = `INSERT OR IGNORE INTO fact_relations(
     id, container_tag, from_fact_id, relation, to_fact_id, source_memory_id, confidence, created_at)
   SELECT lower(hex(randomblob(16))), own.container_tag, newer.id, 'supersedes', own.id,

@@ -1,7 +1,7 @@
 import test, { assert } from "./support/test.mjs";
 import { truncateUtf16 } from "../src/shared/unicode-text.ts";
 
-const GRIN = "\u{1F600}"; // U+D83D U+DE00
+const GRIN = "\u{1F600}";
 
 test("truncateUtf16: text shorter than the limit", () => {
   assert.equal(truncateUtf16("abc", 10), "abc");

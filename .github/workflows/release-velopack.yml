@@ -33,8 +33,8 @@
 #   その版が載っているかを先に調べ、載っていれば梱包と配信を飛ばす（notice を出す）。そのため、dispatch や失敗した job の
 #   「Re-run failed jobs」は、配信済みのチャネルに衝突しない。ある OS だけが失敗したときは、その job だけ再実行すればよい。
 #   そのチャネルにより新しい版が既に載っている場合は失敗にする（古い版の配信でフィードが巻き戻るのを防ぐ）。
-#   版付きの nupkg を R2 へ置いた後（releases.<channel>.json の前）で落ちた場合は、再実行しても署名・梱包のやり直しで
-#   内容が変わり、既存の nupkg と一致せず失敗する（版付きの成果物は上書きしない）。その場合は patch を上げて出し直す。
+#   版付きの nupkg を R2 へ置いた後（releases.<channel>.json の前）で、publish-r2.ps1 の再試行でも失敗が残って落ちた場合は、
+#   再実行しても署名・梱包のやり直しでバイト列が変わり、同じ版では再開できない（版付きの成果物は上書きしない）。patch を上げて出し直す。
 # - concurrency は配信 job ごと・チャネルごとに掛ける（ワークフロー直下には置かない。gate の待機中に枠を占有せず、
 #   同じ group に 4 job を入れて待機中の job が取り消されることもない）。
 # - 署名は ci.yml へ入れない（ci.yml は PR・手動実行・release/*・版タグで全ターゲットのビルド・検証を担い、旧版の
@@ -62,8 +62,6 @@ jobs:
     name: gate
     if: github.repository == '1llum1n4t1s/remnifold' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
-    # main の ci.yml（速い検査。各 job の上限は 90 分）が終わるまで待てる長さ。待機の上限
-    # （GATE_TIMEOUT_SECONDS の既定 140 分）より長くする。
     timeout-minutes: 150
     permissions:
       actions: read
@@ -101,7 +99,6 @@ jobs:
     name: windows-installer
     needs: gate
     if: github.repository == '1llum1n4t1s/remnifold' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && startsWith(github.ref, 'refs/tags/v')
-    # 配信はチャネルごとに 1 本ずつ。gate の待機中に枠を占有しないよう、concurrency はこのジョブにだけ掛ける。
     concurrency:
       group: release-velopack
       cancel-in-progress: false
@@ -109,7 +106,6 @@ jobs:
     environment: r2-release
     timeout-minutes: 60
     env:
-      # vpk は新しい .NET ランタイムでも動かす（ランナーに合う版が無い場合に備える）。
       DOTNET_ROLL_FORWARD: Major
     defaults:
       run:
@@ -139,10 +135,9 @@ jobs:
       - name: Prepare Rust
         run: |
           $ErrorActionPreference = 'Stop'
-          rustup toolchain install 1.100.1 --profile minimal
-          rustup default 1.100.1
+          rustup toolchain install 1.101.0 --profile minimal
+          rustup default 1.101.0
           rustup target add x86_64-pc-windows-msvc
-          # Velopack CLI (vpk) は scripts/velopack/pack-windows.ps1 が NuGet の最新安定版を解決して導入・照合する。
 
       - name: Require the version tag to match the package version
         run: |
@@ -152,7 +147,6 @@ jobs:
           "VERSION=$($env:GITHUB_REF_NAME.Substring(1))" >> $env:GITHUB_ENV
 
       - name: Skip when this version is already published on the win channel
-        # 公開 URL のフィードを Secrets なしで取得する（404 は未配信）。
         run: |
           $ErrorActionPreference = 'Stop'
           $published = $false
@@ -161,8 +155,6 @@ jobs:
           elseif ($response.StatusCode -eq 200) {
             $text = if ($response.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($response.Content) } else { [string]$response.Content }
             $feed = $text | ConvertFrom-Json
-            # より新しい版が載っていれば止める（古い版を配信すると、固定名の Setup とフィードが巻き戻るため）。
-            # Assets が配列でない・版の形が想定外のときも失敗にする（未配信と誤認しない）。
             if ($null -eq $feed.Assets -or $feed.Assets -isnot [array] -and $feed.Assets -isnot [System.Management.Automation.PSCustomObject]) { throw 'The win feed has no Assets array.' }
             $wanted = [version]$env:VERSION
             $versions = @($feed.Assets | ForEach-Object {
@@ -178,10 +170,6 @@ jobs:
 
       - name: Build the native executable
         if: env.PUBLISHED != 'true'
-        # 依存 crate の build script も動くため、この step には署名用 Secrets を渡さない。
-        # 梱包スクリプトの cargo build と同じ条件（既定の機能のみ。update-feed-test を含めない）でビルドする。
-        # build.rs は固定版の esbuild（.devtools/<host>/）を要求する。新しいランナーには無いため、先に用意する
-        # （pack-windows.ps1 は prepare を呼ばない）。
         run: |
           cargo xtask prepare
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -194,7 +182,6 @@ jobs:
         if: env.PUBLISHED != 'true'
         run: |
           $ErrorActionPreference = 'Stop'
-          # 移動タグ v1 は、配信が成功した最新版の commit だけを指す。入れる版は、その commit の Cargo.toml から決める。
           $source = Join-Path $env:RUNNER_TEMP 'sigilune-src'
           git init -q $source
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -209,7 +196,6 @@ jobs:
           $install = Join-Path $env:RUNNER_TEMP 'sigilune'
           & (Join-Path $source 'install.ps1') -Version $sigiluneVersion -InstallDir $install -NoPath
           "SIGILUNE_EXE=$(Join-Path $install 'sigilune.exe')" >> $env:GITHUB_ENV
-          # ランナーごとに独立したセッションキャッシュを使う。
           "SIGILUNE_HOME=$(Join-Path $env:RUNNER_TEMP 'sigilune-home')" >> $env:GITHUB_ENV
 
       - name: Pack and sign the installer
@@ -224,7 +210,6 @@ jobs:
           & ./scripts/velopack/pack-windows.ps1 -WorkDirectory $work -Sign -CargoTargetDirectory $env:CARGO_TARGET_FOR_PACK
 
       - name: Sign out of Sigilune
-        # ランナー上の Certum セッションを残さない。
         if: always()
         run: |
           if ($env:SIGILUNE_EXE -and (Test-Path -LiteralPath $env:SIGILUNE_EXE)) { & $env:SIGILUNE_EXE logout | Out-Null }
@@ -241,13 +226,11 @@ jobs:
           $signature = Get-AuthenticodeSignature -LiteralPath $setup
           if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notlike 'CN=Open Source Developer Yuichiro Shinozaki*' -or !$signature.TimeStamperCertificate) { throw 'Setup signature verification failed.' }
           "SHA256 $((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash)"
-          # bootstrap（署名済みの remnifold.exe）も、置く前に同じ署名検査を通す。ちょうど 1 つだけあること。
           $bootstraps = @(Get-ChildItem -LiteralPath (Join-Path $env:WORK_DIR 'packages') -Filter 'remnifold-bootstrap-*-x86_64-pc-windows-msvc.exe' -File)
           if ($bootstraps.Count -ne 1) { throw 'Expected exactly one bootstrap executable.' }
           $bootstrapSignature = Get-AuthenticodeSignature -LiteralPath $bootstraps[0].FullName
           if ($bootstrapSignature.Status -ne 'Valid' -or $bootstrapSignature.SignerCertificate.Subject -notlike 'CN=Open Source Developer Yuichiro Shinozaki*' -or !$bootstrapSignature.TimeStamperCertificate) { throw 'Bootstrap signature verification failed.' }
           "Bootstrap SHA256 $((Get-FileHash -LiteralPath $bootstraps[0].FullName -Algorithm SHA256).Hash)"
-          # 版付きの成果物は新規作成のみ（上書きしない）。releases.win.json は最後に置く。
           & ./scripts/velopack/publish-r2.ps1 -PackagesDirectory (Join-Path $env:WORK_DIR 'packages') -Channel win
 
   macos-installer:
@@ -261,9 +244,7 @@ jobs:
     environment: r2-release
     timeout-minutes: 90
     env:
-      # 動作要件（macOS 11 以降）を明示する（aarch64-apple-darwin の既定と同じ値）。
       MACOSX_DEPLOYMENT_TARGET: '11.0'
-      # vpk を、ランナーにある新しい .NET でも動かす（ランナーに合う版が無い場合に備える）。
       DOTNET_ROLL_FORWARD: Major
       DOTNET_CLI_TELEMETRY_OPTOUT: '1'
       DOTNET_NOLOGO: '1'
@@ -295,8 +276,8 @@ jobs:
         run: |
           set -euo pipefail
           test "$(uname -s)-$(uname -m)" = 'Darwin-arm64'
-          rustup toolchain install 1.100.1 --profile minimal --target aarch64-apple-darwin
-          rustup default 1.100.1
+          rustup toolchain install 1.101.0 --profile minimal --target aarch64-apple-darwin
+          rustup default 1.101.0
 
       - name: Require the version tag to match the package version
         run: |
@@ -305,7 +286,6 @@ jobs:
           printf 'VERSION=%s\n' "${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
 
       - name: Skip when this version is already published on the osx channel
-        # 公開 URL のフィードを Secrets なしで取得する（404 は未配信）。
         run: |
           set -euo pipefail
           published=false
@@ -314,8 +294,6 @@ jobs:
           case "$status" in
             404) echo 'No feed yet on the osx channel.' ;;
             200)
-              # より新しい版が載っていれば止める（古い版を配信すると、固定名の Setup とフィードが巻き戻るため）。
-              # 読み取れない本文・Assets が配列でない・版の形が想定外のときも失敗にする（未配信と誤認しない）。
               published="$(python3 -I - "$feed" "$VERSION" <<'PY'
           import json, re, sys
 
@@ -358,7 +336,6 @@ jobs:
         if: env.PUBLISHED != 'true'
         run: |
           set -euo pipefail
-          # dotnet が無いランナーでは、作業フォルダーへ入れる（ランナーの全体には入れない）。
           if ! command -v dotnet >/dev/null; then
             curl -fsSL https://dot.net/v1/dotnet-install.sh -o "$CI_ROOT/tools/dotnet-install.sh"
             bash "$CI_ROOT/tools/dotnet-install.sh" --channel 8.0 --install-dir "$CI_ROOT/tools/dotnet"
@@ -367,21 +344,16 @@ jobs:
             export PATH="$CI_ROOT/tools/dotnet:$PATH" DOTNET_ROOT="$CI_ROOT/tools/dotnet"
           fi
           dotnet --version
-          # tool-path で入れた vpk（apphost）は、DOTNET_ROOT が無いと既定の場所だけで runtime を探す。macOS のランナーの
-          # dotnet は既定の場所の外にあり、hostfxr を見つけられずに終了コード 131（0x80008083）で落ちる（Scriptura で確認）
-          # ため、実体の場所を渡す。
           if [[ -z "${DOTNET_ROOT:-}" ]]; then
             DOTNET_ROOT="$(dirname "$(python3 -I -c 'import os, shutil; print(os.path.realpath(shutil.which("dotnet")))')")"
             export DOTNET_ROOT
             printf 'DOTNET_ROOT=%s\n' "$DOTNET_ROOT" >> "$GITHUB_ENV"
           fi
           echo "DOTNET_ROOT=$DOTNET_ROOT"
-          # vpk は NuGet の最新安定版（プレリリース除く）を解決して入れる。velopack crate との版の一致は pack スクリプトが照合する。
           vpk_version="$(curl -fsSL https://api.nuget.org/v3-flatcontainer/vpk/index.json | python3 -c 'import json, sys; print([v for v in json.load(sys.stdin)["versions"] if "-" not in v][-1])')"
           echo "vpk latest stable: $vpk_version"
           dotnet tool install vpk --version "$vpk_version" --tool-path "$CI_ROOT/tools/vpk"
           printf '%s\n' "$CI_ROOT/tools/vpk" >> "$GITHUB_PATH"
-          # 出力を変数に取ってから照合する（パイプで grep -q が先に終わると、pipefail で誤って失敗になるため）。
           help="$("$CI_ROOT/tools/vpk/vpk" --skip-updates --help 2>&1 | sed $'s/\x1b\\[[0-9;]*m//g')"
           grep -qF "Velopack CLI $vpk_version" <<<"$help" || { printf '%s\n' "$help"; exit 1; }
 
@@ -395,7 +367,6 @@ jobs:
             . ./scripts/velopack/R2Distribution.Common.ps1
             if (-not ("Kagayoi.R2.Transfer" -as [type])) { throw "The R2 transfer code did not load." }
             Write-Host "PowerShell $($PSVersionTable.PSVersion); the R2 transfer code compiled."'
-          # 公証済みかどうかの spctl の判定（pack-macos.sh の検査）には、Gatekeeper の評価が有効なことが要る。
           status="$(spctl --status 2>&1 || true)"
           echo "$status"
           if ! grep -q 'assessments enabled' <<<"$status"; then
@@ -407,16 +378,12 @@ jobs:
 
       - name: Build the native executable
         if: env.PUBLISHED != 'true'
-        # 署名用のキーチェーンを用意する前に、署名用 Secrets なしでビルドする。梱包スクリプトの cargo build と同じ
-        # コマンド・同じ target なので、梱包では再コンパイルされない（既定の機能のみ。update-feed-test を含めない）。
-        # build.rs が要る固定版の esbuild なども、先に用意する。
         run: |
           set -euo pipefail
           cargo xtask prepare
           cargo build --locked --release --target aarch64-apple-darwin --target-dir "$RUNNER_TEMP/remnifold-target" --bin remnifold
 
       - name: Prepare the signing keychain
-        # Apple の Secrets はこの step にだけ渡す。証明書と公証の鍵は一時キーチェーンへ入れ、ファイルはすぐ消す。
         if: env.PUBLISHED != 'true'
         env:
           APPLE_DEVELOPER_ID_APPLICATION_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_P12_BASE64 }}
@@ -437,13 +404,11 @@ jobs:
           mkdir -m 700 "$dir"
           printf '%s' "$APPLE_DEVELOPER_ID_APPLICATION_P12_BASE64" | base64 --decode > "$dir/application.p12"
           printf '%s' "$APPLE_DEVELOPER_ID_INSTALLER_P12_BASE64" | base64 --decode > "$dir/installer.p12"
-          # Windows で保存した p8 は改行が CRLF のことがあり、notarytool は CR の混じった PEM を invalidAsn1 で拒否する。
           printf '%s' "$APPLE_NOTARY_API_KEY_P8_BASE64" | base64 --decode | tr -d '\r' > "$dir/notary-key.p8"
           keychain_password="$(openssl rand -hex 24)"
           printf '::add-mask::%s\n' "$keychain_password"
           keychain="$dir/remnifold-signing.keychain-db"
           security create-keychain -p "$keychain_password" "$keychain"
-          # 自動ロックしない（梱包と公証の間にロックされないようにする）。
           security set-keychain-settings "$keychain"
           security unlock-keychain -p "$keychain_password" "$keychain"
           for p12 in application installer; do
@@ -453,14 +418,12 @@ jobs:
           xcrun notarytool store-credentials remnifold-notary --key "$dir/notary-key.p8" --key-id "$APPLE_NOTARY_API_KEY_ID" --issuer "$APPLE_NOTARY_API_ISSUER_ID" --keychain "$keychain"
           rm -f "$dir/application.p12" "$dir/installer.p12" "$dir/notary-key.p8"
           printf 'REMNIFOLD_MAC_KEYCHAIN=%s\n' "$keychain" >> "$GITHUB_ENV"
-          # 変数の identity 名が、入れた証明書に実在することを確かめる（名前の取り違えを梱包の前に検出する）。
           identities="$(security find-identity -v "$keychain")"
           grep -qF "$MACOS_SIGN_APP_IDENTITY" <<<"$identities" || { echo 'The application identity was not found in the signing keychain.' >&2; exit 1; }
           grep -qF "$MACOS_SIGN_INSTALL_IDENTITY" <<<"$identities" || { echo 'The installer identity was not found in the signing keychain.' >&2; exit 1; }
           echo 'The signing keychain is ready.'
 
       - name: Pack, sign, and notarize the installer
-        # Secrets の値は渡さない（identity 名・プロファイル名・キーチェーンのパスだけ）。packId は本番の RemnifoldApp（既定）。
         if: env.PUBLISHED != 'true'
         env:
           REMNIFOLD_MAC_SIGN_APP_IDENTITY: ${{ vars.MACOS_SIGN_APP_IDENTITY }}
@@ -489,7 +452,6 @@ jobs:
           R2_RELEASE_SECRET_ACCESS_KEY: ${{ secrets.R2_RELEASE_SECRET_ACCESS_KEY }}
         run: |
           set -euo pipefail
-          # 版付きの成果物は新規作成のみ（上書きしない）。releases.osx.json は最後に置く。
           pwsh -NoProfile -File scripts/velopack/publish-r2.ps1 -PackagesDirectory "$WORK_DIR/packages" -Channel osx
 
   linux-installer:
@@ -500,7 +462,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # glibc の下限が黙って上がらないよう、ubuntu-latest ではなく ubuntu-24.04（glibc 2.39）に固定する。
           - os: ubuntu-24.04
             channel: linux-x64
             machine: x86_64
@@ -514,7 +475,6 @@ jobs:
     environment: r2-release
     timeout-minutes: 75
     env:
-      # vpk を、ランナーにある新しい .NET でも動かす（ランナーに合う版が無い場合に備える）。
       DOTNET_ROLL_FORWARD: Major
       DOTNET_CLI_TELEMETRY_OPTOUT: '1'
       DOTNET_NOLOGO: '1'
@@ -545,10 +505,9 @@ jobs:
       - name: Install locked Rust toolchain
         run: |
           set -euo pipefail
-          # matrix の runs-on と実際の CPU の取り違えを、梱包の前に検出する（pack-linux.sh は uname -m でチャネルを決める）。
           test "$(uname -m)" = "${{ matrix.machine }}"
-          rustup toolchain install 1.100.1 --profile minimal
-          rustup default 1.100.1
+          rustup toolchain install 1.101.0 --profile minimal
+          rustup default 1.101.0
 
       - name: Require the version tag to match the package version
         run: |
@@ -557,7 +516,6 @@ jobs:
           printf 'VERSION=%s\n' "${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
 
       - name: Skip when this version is already published on the channel
-        # 公開 URL のフィードを Secrets なしで取得する（404 は未配信）。
         run: |
           set -euo pipefail
           published=false
@@ -566,8 +524,6 @@ jobs:
           case "$status" in
             404) echo 'No feed yet on the ${{ matrix.channel }} channel.' ;;
             200)
-              # より新しい版が載っていれば止める（古い版を配信すると、固定名の AppImage とフィードが巻き戻るため）。
-              # 読み取れない本文・Assets が配列でない・版の形が想定外のときも失敗にする（未配信と誤認しない）。
               published="$(python3 -I - "$feed" "$VERSION" <<'PY'
           import json, re, sys
 
@@ -610,32 +566,26 @@ jobs:
         if: env.PUBLISHED != 'true'
         run: |
           set -euo pipefail
-          # dotnet が無いランナーでは、作業フォルダーへ入れる（ランナーの全体には入れない）。
           if ! command -v dotnet >/dev/null; then
             curl -fsSL https://dot.net/v1/dotnet-install.sh -o "$CI_ROOT/tools/dotnet-install.sh"
             bash "$CI_ROOT/tools/dotnet-install.sh" --channel 8.0 --install-dir "$CI_ROOT/tools/dotnet"
             printf '%s\n' "$CI_ROOT/tools/dotnet" >> "$GITHUB_PATH"
-            # --tool-path で入れた vpk が、この dotnet を見つけられるようにする。
             printf 'DOTNET_ROOT=%s\n' "$CI_ROOT/tools/dotnet" >> "$GITHUB_ENV"
             export PATH="$CI_ROOT/tools/dotnet:$PATH" DOTNET_ROOT="$CI_ROOT/tools/dotnet"
           fi
           dotnet --version
-          # tool-path で入れた vpk（apphost）は、DOTNET_ROOT が無いと既定の場所だけで runtime を探すため、実体の場所を渡す。
           if [[ -z "${DOTNET_ROOT:-}" ]]; then
             DOTNET_ROOT="$(dirname "$(python3 -I -c 'import os, shutil; print(os.path.realpath(shutil.which("dotnet")))')")"
             export DOTNET_ROOT
             printf 'DOTNET_ROOT=%s\n' "$DOTNET_ROOT" >> "$GITHUB_ENV"
           fi
           echo "DOTNET_ROOT=$DOTNET_ROOT"
-          # vpk は NuGet の最新安定版（プレリリース除く）を解決して入れる。velopack crate との版の一致は pack スクリプトが照合する。
           vpk_version="$(curl -fsSL https://api.nuget.org/v3-flatcontainer/vpk/index.json | python3 -c 'import json, sys; print([v for v in json.load(sys.stdin)["versions"] if "-" not in v][-1])')"
           echo "vpk latest stable: $vpk_version"
           dotnet tool install vpk --version "$vpk_version" --tool-path "$CI_ROOT/tools/vpk"
           printf '%s\n' "$CI_ROOT/tools/vpk" >> "$GITHUB_PATH"
-          # 出力を変数に取ってから照合する（パイプで grep -q が先に終わると、pipefail で誤って失敗になるため）。
           help="$("$CI_ROOT/tools/vpk/vpk" --skip-updates --help 2>&1 | sed $'s/\x1b\\[[0-9;]*m//g')"
           grep -qF "Velopack CLI $vpk_version" <<<"$help" || { printf '%s\n' "$help"; exit 1; }
-          # vpk は Linux 上では外部の mksquashfs で squashfs を作る。
           if ! command -v mksquashfs >/dev/null; then
             sudo apt-get update -qq
             sudo apt-get install -y -qq --no-install-recommends squashfs-tools
@@ -652,7 +602,6 @@ jobs:
           Write-Host "PowerShell $($PSVersionTable.PSVersion); the R2 transfer code compiled."
 
       - name: Pack the installer
-        # 本番の構成（既定の機能のみ。packId は既定の RemnifoldApp）で、pack-linux.sh が自分でビルドして梱包する。
         if: env.PUBLISHED != 'true'
         run: |
           set -euo pipefail
@@ -663,7 +612,6 @@ jobs:
           df -h / "$CI_ROOT" || true
 
       - name: Check the glibc requirement of the packed executable
-        # 動作要件（glibc 2.39 以降）を超える記号を使っていれば失敗させる。
         if: env.PUBLISHED != 'true'
         run: |
           set -euo pipefail
@@ -685,5 +633,4 @@ jobs:
           R2_RELEASE_SECRET_ACCESS_KEY: ${{ secrets.R2_RELEASE_SECRET_ACCESS_KEY }}
         run: |
           $ErrorActionPreference = 'Stop'
-          # 版付きの成果物は新規作成のみ（上書きしない）。releases.<channel>.json は最後に置く。
           & ./scripts/velopack/publish-r2.ps1 -PackagesDirectory (Join-Path $env:WORK_DIR 'packages') -Channel '${{ matrix.channel }}'

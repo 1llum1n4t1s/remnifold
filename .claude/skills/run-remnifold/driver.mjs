@@ -1,7 +1,3 @@
-// 実物の Worker（server/src/index.ts）を workerd でローカル起動し、debug 版の remnifold（MCP / stdio）で
-// 保存 -> 検索 -> 全文取得まで通す。D1 は Durable Object の SQLite、AI と Vectorize は固定応答の代用。
-// Cloudflare へは接続しない。画面は出ない。
-// 使い方（リポジトリ直下）: bun --no-env-file .claude/skills/run-remnifold/driver.mjs [作業フォルダー]
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -17,7 +13,6 @@ fs.mkdirSync(outDir, { recursive: true });
 const work = fs.mkdtempSync(path.join(outDir, "work-"));
 const KEY = "local-driver-key";
 
-// `cargo xtask prepare` が .devtools へ置く固定版のツール
 const tools = JSON.parse(fs.readFileSync(path.join(REPO, "dev/toolchain.json"), "utf8")).targets["x86_64-pc-windows-msvc"];
 const tool = (name) => path.join(REPO, ".devtools/x86_64-pc-windows-msvc", `${name}-${tools[name].version}`, tools[name].entry);
 
@@ -62,13 +57,15 @@ execFileSync(tool("esbuild"), [path.join(work, "entry.mjs"), "--bundle", "--form
 const port = await new Promise((ok) => {
   const s = net.createServer().listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => ok(p)); });
 });
+const compatibilityDate = fs.readFileSync(path.join(REPO, "server/wrangler.example.jsonc"), "utf8")
+  .match(/"compatibility_date"\s*:\s*"([^"]+)"/)[1];
 fs.mkdirSync(path.join(work, "state"));
 fs.writeFileSync(path.join(work, "worker.capnp"), `using Workerd = import "/workerd/workerd.capnp";
 const config :Workerd.Config = (
  services = [(name = "main", worker = .worker), (name = "do-files", disk = (path = ${JSON.stringify(slash(path.join(work, "state")))}, writable = true))],
  sockets = [(name = "http", address = "127.0.0.1:${port}", http = (), service = "main")]);
 const worker :Workerd.Worker = (
- modules = [(name = "index.js", esModule = embed "index.js")], compatibilityDate = "2026-11-02",
+ modules = [(name = "index.js", esModule = embed "index.js")], compatibilityDate = "${compatibilityDate}",
  bindings = [(name = "DB", durableObjectNamespace = "Db")],
  durableObjectNamespaces = [(className = "Db", uniqueKey = "local", enableSql = true, preventEviction = true)],
  durableObjectStorage = (localDisk = "do-files"));
@@ -89,7 +86,6 @@ try {
   }
   console.log(`サーバー起動: PID ${server.pid} ${base}`);
 
-  // 本人の設定・状態・鍵を継がない
   const env = Object.fromEntries(Object.entries(process.env)
     .filter(([k]) => !/^(REMNIFOLD_|KAGAYOI_MEMORY_|SUPERMEMORY_|CLOUDFLARE_)|_PROXY$/i.test(k)));
   const home = path.join(work, "home");

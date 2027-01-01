@@ -1,21 +1,3 @@
-// Remnifold 自身の設定・状態の保存場所を決める。
-//
-// 以前は Codex の home（~/.codex）に接続設定・capture/recall 状態・サーバー設定を置いていたが、
-// Remnifold は Claude Code からも使い、Codex が無い環境もあるため、Codex に依存しない
-// OS 標準の場所へ移した。Codex の会話記録（sessions）を読む場所は従来どおり Codex home を使う。
-//
-// 解決順:
-// 1. REMNIFOLD_HOME（明示の上書き。テストの隔離や、利用者が別の場所を使いたい場合）
-//    設定: <REMNIFOLD_HOME>/remnifold.json、状態: <REMNIFOLD_HOME>/remnifold/...
-//    （旧来の Codex home と同じ配置なので、同じフォルダを指せば従来のファイルをそのまま使える）
-// 2. OS 標準
-//    Windows: %APPDATA%\Remnifold（設定と状態を同じ場所に置く）
-//    macOS:   ~/Library/Application Support/Remnifold（同上）
-//    Linux 等: 設定 $XDG_CONFIG_HOME/remnifold（既定 ~/.config/remnifold）、
-//              状態 $XDG_STATE_HOME/remnifold（既定 ~/.local/state/remnifold）
-//
-// 旧来の Codex home にだけ設定がある場合は、初回に新しい場所へコピーして以後は新しい場所を使う
-// （旧ファイルは消さない）。capture/recall の状態は新旧を合わせて読み、書くのは新しい場所だけにする。
 use anyhow::{Context, Result};
 use std::{
     ffi::OsString,
@@ -190,11 +172,10 @@ pub fn config_file(roots: &Roots, codex_home: &Path) -> Result<Option<PathBuf>> 
         return Ok(None);
     };
     let bytes = fs::read(&legacy).context("Existing configuration could not be read.")?;
-    if !serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|value| value.is_object()) {
+    if !parse_user_json(&bytes).is_ok_and(|value| value.is_object()) {
         return Ok(Some(legacy));
     }
     let target = roots.config_file();
-    // 移行先へ書けない環境（読み取り専用のプロファイル等）では、旧ファイルをそのまま使い続ける。
     match copy_new(&target, &bytes) {
         Ok(()) => Ok(Some(target)),
         Err(_) => Ok(Some(legacy)),
@@ -220,6 +201,10 @@ pub fn server_state_file(roots: &Roots, codex_home: &Path, migrate: bool) -> Res
     Ok(target)
 }
 
+pub(crate) fn parse_user_json(bytes: &[u8]) -> serde_json::Result<serde_json::Value> {
+    serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
+}
+
 /// まだ無い場合だけ、内容を書き終えたファイルを置く。
 /// フックと MCP サーバーが同時に移行しても、片方が書きかけのファイルを読まないよう、
 /// 一時ファイルに書いてからハードリンクで置く（既にあれば何もしない）。
@@ -241,14 +226,12 @@ fn copy_new(target: &Path, bytes: &[u8]) -> Result<()> {
         options.mode(0o600);
     }
     let mut output = options.open(&temporary)?;
-    output.write_all(bytes)?;
-    output.sync_all()?;
+    let written = output.write_all(bytes).and_then(|()| output.sync_all());
     drop(output);
-    let linked = fs::hard_link(&temporary, target);
+    let linked = written.and_then(|()| fs::hard_link(&temporary, target));
     let _ = fs::remove_file(&temporary);
     match linked {
         Ok(()) => Ok(()),
-        // 別プロセスが先に移行した場合は、その結果をそのまま使う。
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(error) => Err(error.into()),
     }
@@ -282,7 +265,6 @@ mod tests {
                 state: over.join("remnifold")
             }
         );
-        // 相対パスの上書きは無視して既定へ戻る。
         let home = base.join("home");
         let roots = resolve(
             env(&[
@@ -316,7 +298,6 @@ mod tests {
         assert_eq!(roots.state, roots.config);
         let roots = resolve(env(&[("USERPROFILE", home.to_str().unwrap())]), "windows");
         assert_eq!(roots.config, home.join("AppData/Roaming/Remnifold"));
-        // 導入先
         assert_eq!(
             resolve_app(env(&[("REMNIFOLD_HOME", over.to_str().unwrap())]), "linux"),
             over.join("app")
@@ -349,9 +330,7 @@ mod tests {
             state: base.join("new"),
         };
         fs::create_dir_all(&codex).unwrap();
-        // 新旧どちらにも無い: 設定なし。
         assert_eq!(config_file(&roots, &codex).unwrap(), None);
-        // 旧名の設定だけがある: 新しい場所へコピーし、旧ファイルは残す。
         fs::write(
             codex.join("kagayoi-memory.json"),
             br#"{"baseUrl":"https://a.example","apiKey":"k"}"#,
@@ -364,7 +343,6 @@ mod tests {
             fs::read(codex.join("kagayoi-memory.json")).unwrap()
         );
         assert!(codex.join("kagayoi-memory.json").exists());
-        // 新しい場所が優先され、旧ファイルが変わっても上書きしない。
         fs::write(
             codex.join("kagayoi-memory.json"),
             br#"{"baseUrl":"https://b.example","apiKey":"k"}"#,
@@ -379,7 +357,6 @@ mod tests {
                 .unwrap()
                 .contains("a.example")
         );
-        // 壊れた旧設定はコピーせず、旧ファイルの扱いに任せる。
         let other = Roots {
             config: base.join("other"),
             state: base.join("other"),
@@ -392,21 +369,17 @@ mod tests {
             broken.join("remnifold.json")
         );
         assert!(!other.config_file().exists());
-        // 状態フォルダは新しい場所を先頭に、旧名を後ろに並べる。
         let dirs = roots.state_dirs(&codex, "capture-state");
         assert_eq!(dirs[0], roots.state.join("capture-state"));
         assert_eq!(dirs[1], codex.join("remnifold/capture-state"));
         assert_eq!(dirs.len(), 4);
-        // 上書き指定で旧来と同じ配置を指すと、同じフォルダを重複させない。
         let same = Roots {
             config: codex.clone(),
             state: codex.join("remnifold"),
         };
         assert_eq!(same.state_dirs(&codex, "recall-state").len(), 3);
-        // サーバー設定も一度だけ移す。
         fs::create_dir_all(codex.join("remnifold/server")).unwrap();
         fs::write(codex.join("remnifold/server/config.json"), b"{}").unwrap();
-        // 読み取り専用のプランでは移さず旧ファイルを読む。
         assert_eq!(
             server_state_file(&roots, &codex, false).unwrap(),
             codex.join("remnifold/server/config.json")

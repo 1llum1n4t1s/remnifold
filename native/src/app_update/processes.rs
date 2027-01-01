@@ -54,8 +54,6 @@ pub fn is_under(root: &Path, candidate: &Path) -> bool {
 /// 列挙できないとき（権限不足など個々のプロセスの失敗は読み飛ばす）。全体が失敗したら Err。
 #[cfg(not(target_os = "linux"))]
 pub fn others_in(root: &Path, own_pid: u32) -> std::io::Result<Vec<u32>> {
-    // macOS の proc_pidpath はリンクを解決した実体のパスを返す。導入先のパスにリンク（/var → /private/var
-    // など）が含まれていると前方一致が外れ、「誰も動いていない」と誤って適用してしまうため、実体へ揃える。
     #[cfg(target_os = "macos")]
     let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     #[cfg(target_os = "macos")]
@@ -119,7 +117,6 @@ fn list_processes() -> std::io::Result<Vec<(u32, PathBuf)>> {
 #[cfg(target_os = "linux")]
 pub fn others_in(root: &Path, own_pid: u32) -> std::io::Result<Vec<u32>> {
     use std::os::unix::ffi::OsStrExt;
-    // 比較は実体のパスで行う（AppImage を指すリンク経由で起動されても、ランタイムは実体のパスを設定する）。
     let target = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let excluded = ancestors(own_pid);
     let mut found = Vec::new();
@@ -146,8 +143,6 @@ pub fn others_in(root: &Path, own_pid: u32) -> std::io::Result<Vec<u32>> {
         if appimage != target {
             continue;
         }
-        // AppImage のランタイム（exe が AppImage 本体）は数えない。exe が読めないもの（終了の途中など）は、
-        // `APPIMAGE` が一致している以上、安全側に数える。
         let runtime = std::fs::read_link(entry.path().join("exe"))
             .is_ok_and(|exe| std::fs::canonicalize(&exe).unwrap_or(exe) == target);
         if !runtime {
@@ -162,7 +157,6 @@ pub fn others_in(root: &Path, own_pid: u32) -> std::io::Result<Vec<u32>> {
 fn ancestors(pid: u32) -> Vec<u32> {
     let mut chain = vec![pid];
     let mut current = pid;
-    // 循環や異常な深さに備えて上限を設ける。
     for _ in 0..64 {
         let Some(parent) = std::fs::read(format!("/proc/{current}/stat"))
             .ok()
@@ -196,7 +190,6 @@ pub fn environ_value<'a>(environ: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
 pub fn parent_pid(stat: &[u8]) -> Option<u32> {
     let close = stat.iter().rposition(|byte| *byte == b')')?;
     let rest = std::str::from_utf8(&stat[close + 1..]).ok()?;
-    // 残りは「 <状態> <PPid> ...」。
     rest.split_ascii_whitespace().nth(1)?.parse().ok()
 }
 
@@ -213,8 +206,6 @@ fn list_processes() -> std::io::Result<Vec<(u32, PathBuf)>> {
     }
     /// <sys/proc_info.h> の PROC_PIDPATHINFO_MAXSIZE（4 * MAXPATHLEN）。
     const PATH_MAX_SIZE: usize = 4 * 1024;
-    // 数の問い合わせと列挙の間にプロセスが増えても取りこぼさないよう、余裕を持って確保し、
-    // 埋まりきったら大きくして取り直す。
     // SAFETY: バッファを null にすると、必要な件数だけが返る。
     let mut capacity = (unsafe { proc_listallpids(std::ptr::null_mut(), 0) }).max(256) as usize * 2;
     let pids = loop {
@@ -270,7 +261,6 @@ mod tests {
             root,
             Path::new(r"\\?\C:\Users\a\AppData\Local\RemnifoldApp\current\x.exe")
         ));
-        // 名前が前方一致するだけの別フォルダーと、導入先そのものは対象外。
         assert!(!is_under(
             root,
             Path::new(r"C:\Users\a\AppData\Local\RemnifoldApp2\x.exe")
@@ -300,7 +290,6 @@ mod tests {
         let bin = bundle.join("Contents/MacOS");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::copy("/bin/sleep", bin.join("sleep")).unwrap();
-        // 導入先へのシンボリックリンク経由で指定しても検出できること（実体のパスへ揃える）。
         let link = base.join("linked.app");
         std::os::unix::fs::symlink(&bundle, &link).unwrap();
         let mut child = std::process::Command::new(bin.join("sleep"))
@@ -319,7 +308,6 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         assert!(found.is_some(), "the child process was not detected");
-        // 自分自身は除外される。
         assert!(others_in(&bundle, child.id()).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -332,11 +320,9 @@ mod tests {
             environ_value(environ, b"APPIMAGE"),
             Some(&b"/home/a b/R.AppImage"[..])
         );
-        // 前方一致するだけの別のキーや、空の値は取らない。
         assert_eq!(environ_value(environ, b"APPIMAGE_EXTRACT"), None);
         assert_eq!(environ_value(environ, b"EMPTY"), None);
         assert_eq!(environ_value(b"", b"APPIMAGE"), None);
-        // 実行名に空白や括弧を含んでも、最後の `)` の後ろから PPid を読む。
         assert_eq!(parent_pid(b"123 (a) b) c) S 456 123 123 0"), Some(456));
         assert_eq!(parent_pid(b"1 (init) S 0 1 1"), Some(0));
         assert_eq!(parent_pid(b"garbage"), None);
@@ -352,7 +338,6 @@ mod tests {
         let other = base.join("Other.AppImage");
         std::fs::write(&mine, b"x").unwrap();
         std::fs::write(&other, b"x").unwrap();
-        // AppImage を指すリンクで指定しても、実体のパスで照合する。
         let link = base.join("linked.AppImage");
         std::os::unix::fs::symlink(&mine, &link).unwrap();
         let spawn = |appimage: &Path| {
@@ -375,7 +360,6 @@ mod tests {
         });
         let found = found.expect("the child process was not detected");
         assert!(!found.contains(&different.id()));
-        // 自分自身（と祖先）は除外される。
         assert!(!others_in(&mine, same.id()).unwrap().contains(&same.id()));
         for child in [&mut same, &mut different] {
             let _ = child.kill();
@@ -388,8 +372,6 @@ mod tests {
     fn own_process_is_excluded_and_unrelated_roots_are_empty() {
         let exe = std::env::current_exe().unwrap();
         let root = exe.parent().unwrap();
-        // 自分自身の PID を除けば、この実行ファイルのフォルダーに他のプロセスが居る保証は無いが、
-        // 自分が検出に含まれないことは保証できる。
         let others = others_in(root, std::process::id()).unwrap();
         assert!(!others.contains(&std::process::id()));
         assert!(

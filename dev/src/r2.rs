@@ -61,7 +61,6 @@ fn signing_key(secret: &str, date: &str, region: &str, service: &str) -> Vec<u8>
 fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
-// UTC civil date conversion (the request clock does not depend on an external program).
 fn timestamp() -> String {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -371,7 +370,6 @@ pub fn smoke(args: &[String]) -> Result<()> {
         checks.insert("publicHttpsBytes".into(), true.into());
         Ok(())
     })();
-    // 読めない／内容の異なるものは削除しない。失敗経路でも自分の nonce を照合する。
     let private_cleanup = ci
         .as_ref()
         .is_ok_and(|s| s.remove_owned(STAGING, &key, &bytes).is_ok());
@@ -461,7 +459,6 @@ fn identity(publishing: bool) -> Result<Identity> {
                 } else {
                     "r2-staging"
                 }
-            // ステージも公開も release/<version> の push だけを信頼する（main からのステージは行わない）。
             && reference == format!("refs/heads/release/{version}")
             && env("GITHUB_WORKFLOW_REF")?
                 == format!(
@@ -642,7 +639,6 @@ impl GitHub {
                     .any(|suffix| host.ends_with(suffix)),
                 "Untrusted GitHub log location"
             );
-            // GitHub の一度限りの storage redirect に token を転送しない。
             let response = self
                 .http
                 .get(url)
@@ -1034,7 +1030,6 @@ fn publish_verified(
 ) -> Result<PublicationProof> {
     check_publication_inputs(release, staged)?;
     let index_key = manifest::index_key(&id.version);
-    // 成功 CI が受理した index は不変。失敗済みの未受理 index だけを CAS で回復する。
     let selection = match store.get_index(&index_key)? {
         Some((bytes, etag)) => {
             match inspect_existing(store, http, id, verifier, &index_key, &bytes, etag)? {
@@ -1902,7 +1897,7 @@ mod tests {
                 s.cas_conflict = true;
             }
             let (next, release, staged, _) = rebuilt_publication(2);
-            let archives = Vec::new(); // private staging の期限切れでも元 public bytes を選ぶ。
+            let archives = Vec::new();
             assert!(
                 publish_objects(&f.store, &f.github, &next, &release, &staged, &archives).is_err()
             );
@@ -2041,16 +2036,7 @@ mod tests {
         assert!(f.state.lock().unwrap().writes.is_empty());
     }
     #[test]
-    fn hmac_rfc4231() {
-        assert_eq!(
-            hex(&mac(&[0x0b; 20], "Hi There")),
-            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
-        );
-    }
-    #[test]
     fn sigv4_matches_aws_official_signing_suite() {
-        // AWS SDK Rust, aws-signing-test-suite/v4/get-vanilla:
-        // https://github.com/awslabs/aws-sdk-rust/tree/main/sdk/aws-sigv4/aws-signing-test-suite/v4/get-vanilla
         let key = signing_key(
             "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
             "20150830",

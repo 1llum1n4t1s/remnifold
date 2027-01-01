@@ -28,7 +28,6 @@ impl PrivateStdin {
                 STD_INPUT_HANDLE, SetConsoleMode,
             },
         };
-        // A real console handle is required: redirected pipes must fail before readiness.
         let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
         let mut original_mode = 0;
         if handle.is_null()
@@ -37,7 +36,6 @@ impl PrivateStdin {
         {
             bail!("Organization private stdin requires a Windows console.");
         }
-        // Rust handles the newline, avoiding the Windows cooked line buffer's size limit.
         let private_mode = original_mode & !(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT);
         if unsafe { SetConsoleMode(handle, private_mode) } == 0 {
             bail!("Organization private stdin could not disable console echo.");
@@ -90,8 +88,6 @@ fn input(line: bool, private_stdin: bool) -> Result<Value> {
         use std::io::Write;
         #[cfg(windows)]
         if let Some(console) = console.as_mut() {
-            // Readiness can reach the sender even if flushing subsequently fails.
-            // Until a terminator arrives, keep this dedicated PTY's echo disabled.
             console.restore_on_drop = false;
         }
         let mut stderr = io::stderr().lock();
@@ -138,7 +134,6 @@ fn read_private_line(mut reader: impl BufRead, bytes: &mut Vec<u8>) -> io::Resul
         if available.is_empty() {
             return Ok(false);
         }
-        // In a Windows console without line editing, Enter arrives as CR.
         let ending = available
             .iter()
             .position(|byte| matches!(byte, b'\r' | b'\n'));
@@ -183,11 +178,7 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     let mut line = false;
     let mut private_stdin = false;
-    // prepare --days N: 直近N日に作成された記憶だけを整理対象にする手動実行用の範囲指定。
-    // 範囲の基準時刻はサーバーのDB時刻で決まるため、ここでは整数範囲だけを検証する。
     let mut days: Option<u16> = None;
-    // --range-cursor はサーバーが返した走査位置トークン(range.cursor)を次の prepare へ渡す。
-    // base64url の英数字・'-'・'_' だけを許し、記憶本文を引数へ載せる経路にはしない。
     let mut range_cursor: Option<String> = None;
     let mut rest = args.iter().skip(1);
     while let Some(arg) = rest.next() {
@@ -300,7 +291,6 @@ fn request_error(action: &str, ranged: bool, error: anyhow::Error) -> anyhow::Er
         .downcast_ref::<common::ApiError>()
         .and_then(|error| error.status)
     {
-        // 日数指定を知らない旧サーバーは未知フィールドとして400を返す。
         Some(400) if ranged => anyhow!(
             "The server rejected the --days range. Update the server to a version that supports ranged organization; no fallback was attempted."
         ),
@@ -347,7 +337,6 @@ mod tests {
         let mut retained = 0;
         assert_ne!(unsafe { GetConsoleMode(handle, &mut retained) }, 0);
         assert_eq!(retained & (ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT), 0);
-        // This probe sends no further input; restore its own dedicated test console.
         assert_ne!(unsafe { SetConsoleMode(handle, original) }, 0);
     }
 
@@ -384,7 +373,6 @@ mod tests {
 
     #[test]
     fn days_is_a_bounded_prepare_only_option_rejected_before_requesting() {
-        // 接続設定を読む前に引数だけで拒否されることを確認する。
         let range = "--days requires a whole number from 1 to 3650.";
         for value in ["0", "3651", "-1", "1.5", "7d", ""] {
             assert_eq!(

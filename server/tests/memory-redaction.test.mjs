@@ -109,7 +109,6 @@ test("sanitizeText: an Authorization header with a bearer token counts once and 
   assert.deepEqual(redact("Authorization: Bearer abcdefghijklmnop"), { text: "Authorization: Bearer [REDACTED]", count: 1 });
 });
 
-// native の sanitize_text と共有する入力・出力・件数の表。
 const sharedCases = [
   ["https://x/?api_key=abc&y=1", "https://x/?api_key=[REDACTED]&y=1", 1],
   ["https://x/?api_key=abc#top", "https://x/?api_key=[REDACTED]", 1],
@@ -138,12 +137,76 @@ const sharedCases = [
   ["token=`secret value", "token=[REDACTED]", 1],
   ['Authorization: "Bearer abc def', "Authorization: [REDACTED]", 1],
   ['password="secret value\nnext line', "password=[REDACTED]\nnext line", 1],
+  ["curl -H \"X-Api-Key: abc123\" x", "curl -H \"X-Api-Key: [REDACTED]\" x", 1],
+  ["curl -H 'Authorization: token abc123def' x", "curl -H 'Authorization: [REDACTED]' x", 1],
+  ["curl -d \"password=hunter2\" x", "curl -d \"password=[REDACTED]\" x", 1],
+  ["-H 'X-Api-Key: \"a b\"' x", "-H 'X-Api-Key: \"[REDACTED]\"' x", 1],
+  [String.raw`{\"password\":\"hunter2\"}`, String.raw`{\"password\":\"[REDACTED]\"}`, 1],
+  [String.raw`{\"password\":\"a\\\"b\",\"n\":1}`, String.raw`{\"password\":\"[REDACTED]\",\"n\":1}`, 1],
+  ["Authorization: token abc123def", "Authorization: [REDACTED]", 1],
+  ["Authorization: token [REDACTED]", "Authorization: [REDACTED] [REDACTED]", 1],
+  ["-H \"Authorization: Basic dXNlcjpwYXNz\"", "-H \"Authorization: [REDACTED]\"", 1],
+  ["-H \"Authorization: Bearer shorttok\"", "-H \"Authorization: [REDACTED]\"", 1],
+  ["const a = \"token=\";\nkeep me\nconst b = \"x\";", "const a = \"token=\";\nkeep me\nconst b = \"x\";", 0],
+  ["\"Authorization: \" + token; k = \"z\"", "\"Authorization: \" + token; k = \"z\"", 0],
+  ["`grep -rn 'password=\"' src` は 3 件。画面は \"設定\" の順に直す。", "`grep -rn 'password=\"' src` は 3 件。画面は \"設定\" の順に直す。", 0],
+  ["grep -rn \"token='\" src && cargo test && echo 'done'", "grep -rn \"token='\" src && cargo test && echo 'done'", 0],
+  ['https://x/?a=1&client_secret=token api_key="s2"', 'https://x/?a=1&client_secret=[REDACTED] api_key="[REDACTED]"', 2],
+  ["Authorization: Token token=\"abc\"", "Authorization: [REDACTED]\"[REDACTED]\"", 2],
+  ["Authorization: ApiKey api_key=\"abc\"", "Authorization: [REDACTED]\"[REDACTED]\"", 2],
+  ["Authorization: Bearer token=\"abc\"", "Authorization: [REDACTED]\"[REDACTED]\"", 2],
+  ["Authorization: Token token = \"abc\"", "Authorization: [REDACTED] = \"[REDACTED]\"", 2],
+  ["API_TOKEN=token PASSWORD=\"hunter2\" ./run", "API_TOKEN=[REDACTED]\"[REDACTED]\" ./run", 2],
+  ["PASSWORD=abc;TOKEN=\"x y\"", "PASSWORD=[REDACTED]\"[REDACTED]\"", 2],
+  ["-H \"Authorization: Token token=abc123\"", "-H \"Authorization: [REDACTED]\"", 1],
+  ["password=token=\"x\"", "password=[REDACTED]\"[REDACTED]\"", 2],
+  ["password=\\\"hunter2\\\"","password=\\\"[REDACTED]\\\"",1],
+  ["password=\\'hunter2\\'","password=\\'[REDACTED]\\'",1],
+  ["password=\\`hunter2\\`","password=\\`[REDACTED]\\`",1],
+  ["password=\\\"my secret","password=\\\"[REDACTED]",1],
+  ["\"password=\\\"my secret\\\"\"","\"password=\\\"[REDACTED]\\\"\"",1],
+  ["\"export API_KEY=\\\"abc 123\\\" && run\"","\"export API_KEY=\\\"[REDACTED]\\\" && run\"",1],
+  ["\\\"password=abc\\\"","\\\"password=[REDACTED]\\\"",1],
+  ["{\\\"password\\\":\\\"a\\'b\\\"}","{\\\"password\\\":\\\"[REDACTED]\\\"}",1],
+  ["{\\\\\\\"password\\\\\\\":\\\\\\\"a'b\\\\\\\\\\\\\\\"c\\\\\\\"}","{\\\\\\\"password\\\\\\\":\\\\\\\"[REDACTED]\\\\\\\"}",1],
+  ["{\\\"password\\\":12345}","{\\\"password\\\":[REDACTED]}",1],
+  ["$env:API_KEY=\"token=abc\"","$env:API_KEY=\"[REDACTED]\"",1],
+  ["\"token=\\\"\" + x","\"token=\\\"\" + x",0],
+  ["DB_PASSWORD=ZQ1-prod-secret\n=======", "DB_PASSWORD=[REDACTED]\n=======", 1],
+  ["API_TOKEN=ZQ1_secret==", "API_TOKEN=[REDACTED]", 1],
+  ["password=ZQ1-token => 200", "password=[REDACTED] =[REDACTED] 200", 2],
+  ["Authorization: Basic ZQ1-token:ZQ2", "Authorization: [REDACTED]", 1],
+  ["password=ZQ0/ZQ1-token:ZQ2", "password=[REDACTED]", 1],
+  ["DB_PASSWORD=ZQ1-prod-secret\n===", "DB_PASSWORD=[REDACTED]\n===", 1],
+  ["Token token=[REDACTED]", "Token token=[REDACTED]", 0],
+  ["password=ab[REDACTED]cd next", "password=[REDACTED] next", 1],
+  ["token: token: ZQ1\nkeep me", "token: [REDACTED] [REDACTED]\nkeep me", 2],
+  ["secret: password = \"ZQ1\"\nkeep me", "secret: [REDACTED] = \"[REDACTED]\"\nkeep me", 2],
+  ["x-mytoken=abc", "x-mytoken=abc", 0],
+  ["mytoken=abc", "mytoken=abc", 0],
+  ["password: \"\"", "password: \"[REDACTED]\"", 1],
+  ["PASSWORD=abc\\\"", "PASSWORD=[REDACTED]\\\"", 1],
+  ["args.push(\"--token=\" + token);\nkeep();\nrun(\"x\");", "args.push(\"--token=\" + token);\nkeep();\nrun(\"x\");", 0],
+  ["[\"--password=\" + pw, \"--user=\" + user]", "[\"--password=\" + pw, \"--user=\" + user]", 0],
+  ["if (arg.startsWith('--client-secret='))\n  keep()\n  log('x')", "if (arg.startsWith('--client-secret='))\n  keep()\n  log('x')", 0],
+  ["users:\n  - password: |\n      Zq\n    name: bob", "users:\n  - password: [REDACTED]\n      Zq\n    name: bob", 1],
+  ["log(\"bad token => \" + t);\nkeep();\nlog(\"x\");", "log(\"bad token =[REDACTED] \" + t);\nkeep();\nlog(\"x\");", 1],
+  ["password=token=\"a\nkeep()\nrun(\"x\")", "password=[REDACTED]\"[REDACTED]\nkeep()\nrun(\"x\")", 2],
 ];
 for (const [input, text, count] of sharedCases) {
   test(`sanitizeText: shared case ${JSON.stringify(input)}`, () => {
     assert.deepEqual(redact(input), { text, count });
   });
 }
+
+test("sanitizeText: repeated near-matches in a large text stay fast", () => {
+  for (const unit of ["token: x=1\n", 'token=r#"x ', "token:|,", "token=token=", 'token=\\"x ']) {
+    const input = unit.repeat(Math.ceil(1_000_000 / unit.length));
+    const started = performance.now();
+    redact(input);
+    assert.ok(performance.now() - started < 20_000, unit);
+  }
+});
 
 test("sanitizeText: a query secret never survives next to a separator", () => {
   assert.equal(redact("?a=1&api_key=SECRETVALUE&b=2").text.includes("SECRETVALUE"), false);

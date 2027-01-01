@@ -1,5 +1,3 @@
-// cron での埋め込みの拾い直し（retryMissingEmbeddings）。応答後の実行が打ち切られて埋め込みが無いまま残った行を、
-// 15分 cron が埋め込みだけ作り直して回復する。事実・トピックは呼ばず、版と updated_at は変えない。
 import test, { assert } from "./support/test.mjs";
 import { fixture, output, embedding } from "./worker-fixture.mjs";
 import worker from "../src/index.ts";
@@ -7,7 +5,6 @@ import worker from "../src/index.ts";
 const CRON = "*/15 * * * *";
 const minutesAgo = (minutes) => new Date(Date.now() - minutes * 60_000).toISOString();
 const gate = () => { let release; const promise = new Promise((resolve) => { release = resolve; }); return { promise, release }; };
-// 専用の ctx で cron を始め、その cron の仕事だけを待てるようにする。
 function startCron(event, env) {
   const tasks = [];
   worker.scheduled(event, env, { waitUntil: (task) => tasks.push(Promise.resolve(task).then(() => ({ status: "fulfilled" }), (error) => ({ status: "rejected", error: String(error) }))) });
@@ -19,7 +16,6 @@ async function until(check, message) {
   assert.ok(false, message);
 }
 
-// AI と Vectorize の差し替え。embed は本文ごとの挙動（既定は成功）、other は埋め込み以外の AI 呼び出し。
 function setup(f, behavior = async () => ({ data: [embedding] })) {
   const state = { embeds: [], other: 0, vectors: new Map(), order: [], behavior };
   f.env.AI_ENRICHMENT_MODE = "on";
@@ -36,7 +32,6 @@ function setup(f, behavior = async () => ({ data: [embedding] })) {
   return state;
 }
 
-// 滞留行を作る。保存は AI なしで行い（応答後の補強を走らせない）、状態を直接書いて「打ち切られた行」にする。
 async function stuck(f, customId, content, { status = "processing", age = 30 } = {}) {
   const mode = f.env.AI_ENRICHMENT_MODE;
   f.env.AI_ENRICHMENT_MODE = "off";
@@ -49,7 +44,6 @@ async function stuck(f, customId, content, { status = "processing", age = 30 } =
 const row = (f, id) => f.db.prepare(`SELECT embedding_status, vector_status, fact_status, topic_status, topic_revision, updated_at, enrichment_error,
   embedding_json IS NOT NULL AS has_embedding, is_forgotten FROM memories WHERE id = ?`).get(id);
 const retry = (f, id) => f.db.prepare("SELECT source_revision, attempts, next_attempt_at FROM memory_embedding_retries WHERE memory_id = ?").get(id);
-// 抽出の拾い直し（毎時15分・45分の枠だけ）に当たらない固定時刻（毎時0分）。このテストは埋め込みだけを対象にする。
 const OUT_OF_EXTRACTION_SLOT = Date.UTC(2026, 5, 1, 0, 0);
 const cron = async (f, name = CRON) => { worker.scheduled({ cron: name, scheduledTime: OUT_OF_EXTRACTION_SLOT }, f.env, f.ctx); return f.drain(); };
 const withFixture = (name, run, options) => test(name, async () => {
@@ -98,15 +92,12 @@ withFixture("rows that must not be embedded cause no AI call, while an eligible 
   f.db.prepare("UPDATE memories SET topic_revision = NULL WHERE id = ?").run(skipped.noRevision);
   f.db.prepare("UPDATE memories SET embedding_json = json(?) WHERE id = ?").run(JSON.stringify(embedding), skipped.embedded);
   f.db.prepare("INSERT INTO memory_organization_summaries(id, memory_id, revision, status, updated_at) VALUES ('s-own', ?, 'r', 'active', ?)").run(skipped.summary, minutesAgo(30));
-  // 整理で隠れた行: 原本の被覆が完了していて、原本の埋め込みが無い。
   const sourceRevision = row(f, skipped.hidden).topic_revision;
   f.db.prepare("INSERT INTO memory_organization_summaries(id, memory_id, revision, status, updated_at) VALUES ('s-cover', ?, 'r', 'active', ?)").run(control, minutesAgo(30));
   f.db.prepare("INSERT INTO memory_organization_coverage(memory_id, source_revision, status) VALUES (?, ?, 'active')").run(skipped.hidden, sourceRevision);
   f.db.prepare("INSERT INTO memory_organization_coverage_summaries(memory_id, summary_id) VALUES (?, 's-cover')").run(skipped.hidden);
   assert.ok(f.db.prepare("SELECT 1 FROM memory_organization_hidden WHERE memory_id = ?").get(skipped.hidden), "the hidden row is hidden");
-  // 被覆の要約側の行（control）はまとめなので対象外になる。対照用には別の通常行を使う。
   const plain = await stuck(f, "plain", "body plain");
-  // vector_status は reconcileVectors（忘却・隠れた行の後始末）が触るので比べない。拾い直しが書く列だけを比べる。
   const kept = (id) => { const { embedding_status, has_embedding, enrichment_error, topic_revision, updated_at } = row(f, id); return { embedding_status, has_embedding, enrichment_error, topic_revision, updated_at }; };
   const snapshot = Object.values(skipped).map(kept);
   await cron(f);
@@ -160,7 +151,6 @@ withFixture("a persistent failure stops after 5 attempts, honours backoff and do
   assert.equal(s.embeds.length, 5, "no call after 5 attempts");
   assert.equal(retry(f, bad).attempts, 5);
 
-  // 上限に達した行・確保済みの行が10件の枠を塞がず、古い通常行も回復する。
   const revision = row(f, bad).topic_revision;
   const blockers = [];
   for (let i = 0; i < 20; i++) {
@@ -175,7 +165,6 @@ withFixture("a persistent failure stops after 5 attempts, honours backoff and do
   assert.ok(blockers.every((id) => row(f, id).has_embedding === 0));
   assert.equal(s.embeds.filter((text) => text.startsWith("blocker")).length, 0);
 
-  // 版が変わると1回目から再開する。
   await stuck(f, "bad", "bad v2");
   assert.notEqual(row(f, bad).topic_revision, revision);
   await cron(f);
@@ -190,7 +179,6 @@ withFixture("concurrent crons call the AI once for the same row", async (f) => {
   const id = await stuck(f, "race", "body race");
   const crons = [startCron({ cron: CRON }, f.env), startCron({ cron: CRON }, f.env)];
   await until(() => s.embeds.length >= 1, "embedding started");
-  // 埋め込みが止まっている間に、確保できなかった方の cron だけが終わる。
   const finished = crons.map((started) => started.finished());
   await Promise.race(finished);
   hold.release();
@@ -208,7 +196,6 @@ withFixture("the 18:00 cron does not retry embeddings", async (f) => {
   assert.equal(row(f, id).has_embedding, 0);
 });
 
-// 60秒の打ち切りだけを短くする（他のタイマーは変えない）。
 async function withShortTimeout(run) {
   const original = globalThis.setTimeout;
   globalThis.setTimeout = (callback, delay, ...rest) => original(callback, delay === 60_000 ? 30 : delay, ...rest);
@@ -231,7 +218,6 @@ withFixture("an unresponsive AI does not delay reconcileVectors and a late embed
     assert.equal(cut.embedding_status, "failed");
     assert.match(cut.enrichment_error, /timed out/);
     hang.release();
-    // 解放後の続きは microtask だけで進むので、1 回のマクロタスクの後に結果が出そろう。
     await tick(0);
     await f.drain();
     const late = row(f, id);
@@ -298,7 +284,6 @@ withFixture("without migration 0020 the cron still reconciles vectors and report
   assert.equal(row(f, id).has_embedding, 0);
 }, { beforeMigration: "0020_" });
 
-// 部分索引の追加（0020）で、memories に触れる既存文（コンテナ一覧・忘却・reconcile・保存・補強）の計画が変わらないこと。
 withFixture("migration 0020 leaves the query plans of existing memories statements unchanged", async (f) => {
   try {
     setup(f);
@@ -316,7 +301,6 @@ withFixture("migration 0020 leaves the query plans of existing memories statemen
     f.db.prepare("UPDATE memories SET embedding_status = 'done', vector_status = 'pending', is_forgotten = 0 WHERE id = ?").run(id);
     await cron(f);
     const plan = (db, sql, values) => db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...values).map((entry) => entry.detail);
-    // 同じ fixture で、索引ありの計画と、索引を落とした計画（0020 の前の索引集合）を比べる。新表は既存文の計画に影響しない。
     const statements = [...captured].filter(([sql]) => /^\s*(SELECT|UPDATE|DELETE|INSERT|WITH)\b/iu.test(sql) && !sql.includes("memory_embedding_retries") && /\bmemories\b/u.test(sql));
     const withIndex = statements.map(([sql, values]) => plan(f.db, sql, values));
     f.db.exec("DROP INDEX idx_memories_embedding_backlog");
@@ -325,7 +309,7 @@ withFixture("migration 0020 leaves the query plans of existing memories statemen
       : [{ sql: sql.replace(/\s+/gu, " ").slice(0, 160), without: withoutIndex[index], with: withIndex[index] }]);
     assert.ok(statements.length > 20, `compared ${statements.length} statements`);
     assert.deepEqual(changed, []);
-  } finally { /* fixture は withFixture が閉じる */ }
+  } finally { }
 });
 
 withFixture("the candidate SELECT uses the partial index and never scans memories", async (f) => {
@@ -347,7 +331,6 @@ withFixture("a failed retry does not turn an embedding saved meanwhile by the re
   const id = await stuck(f, "saved-meanwhile", "body saved meanwhile");
   worker.scheduled({ cron: CRON }, f.env, f.ctx);
   await until(() => s.embeds.length === 1, "embedding started");
-  // 通常側が同じ版の埋め込みを先に保存した状態（/v4/enrich は updated_at を変えない）。
   f.db.prepare("UPDATE memories SET embedding_status = 'done', vector_status = 'queued', embedding_json = json(?) WHERE id = ?").run(JSON.stringify(embedding), id);
   const saved = row(f, id);
   hold.release();

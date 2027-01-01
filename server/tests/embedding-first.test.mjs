@@ -1,11 +1,8 @@
-// 埋め込みの先行保存: embedText の完了時点で埋め込みを保存し、抽出の完了を待たない。
-// 抽出が遅く応答後の実行が打ち切られても、終わった埋め込みを失わない。
 import test, { assert } from "./support/test.mjs";
 import { fixture, output, embedding } from "./worker-fixture.mjs";
 
 const gate = () => { let release; const promise = new Promise((resolve) => { release = resolve; }); return { promise, release }; };
 
-// 抽出の応答だけを gate で止める。本文に "Edited" を含む版は別の事実を返し、版ごとの事実を区別する。
 function setup(f, { failExtraction = false, holdEmbedding = false } = {}) {
   const extraction = gate();
   const embedGate = gate();
@@ -163,7 +160,6 @@ test("a memory hidden by organization while its embedding is in flight leaves no
     s = setup(f, { holdEmbedding: true });
     const id = await save(f, "Original body.");
     await until(() => s.counts().embeddings === 1, "embedding started");
-    // 原本の被覆が完了した要約を作り、原本を整理で隠す。
     f.env.AI_ENRICHMENT_MODE = "off";
     const control = await f.api("/v3/documents", { containerTag: "memories", customId: "cover", content: "Cover body." });
     f.env.AI_ENRICHMENT_MODE = "on";
@@ -173,7 +169,6 @@ test("a memory hidden by organization while its embedding is in flight leaves no
     f.db.prepare("INSERT INTO memory_organization_summaries(id, memory_id, revision, status, updated_at) VALUES ('s-cover', ?, 'r', 'active', ?)").run(control.body.id, old);
     f.db.prepare("INSERT INTO memory_organization_coverage(memory_id, source_revision, status) VALUES (?, ?, 'active')").run(id, revision);
     f.db.prepare("INSERT INTO memory_organization_coverage_summaries(memory_id, summary_id) VALUES (?, 's-cover')").run(id);
-    // 被覆する要約の記憶が索引済みなら、原本は埋め込みが保存された後も隠れたままになる。
     f.db.prepare("UPDATE memories SET embedding_json = '[1]', embedding_status = 'done', vector_status = 'indexed' WHERE id = ?").run(control.body.id);
     assert.ok(f.db.prepare("SELECT 1 FROM memory_organization_hidden WHERE memory_id = ?").get(id), "the source memory is hidden");
     s.embedGate.release();

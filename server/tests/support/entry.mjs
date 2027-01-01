@@ -3,7 +3,6 @@ import { bindStorage } from "./sqlite.mjs";
 import worker from "../../src/index.ts";
 import { fixture, output } from "../worker-fixture.mjs";
 import "../auth.test.mjs";
-import "../topics.test.mjs";
 import "../races-documents.test.mjs";
 import "../races-vectors.test.mjs";
 import "../races-search.test.mjs";
@@ -183,7 +182,6 @@ var entry_default = { fetch(request, env) {
   }
   if (url.pathname === "/__cases") return Response.json(cases.map((c, i) => ({ name: c.name, index: i, timeout: c.timeout })));
   if (url.pathname === "/__health") return new Response("ok");
-  // 1 回の実行（1 つの workerd）の case は 1 つの Durable Object を順に使う。移行を当てた基準を case 間で使い回すため（support/sqlite.mjs）。
   const key = url.pathname === "/__run" ? `run-${url.searchParams.get("run")}` :"fixture-" + fixtureGeneration;
   return env.DB.get(env.DB.idFromName(key)).fetch(request);
 } };

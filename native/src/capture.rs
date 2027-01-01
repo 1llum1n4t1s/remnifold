@@ -1,6 +1,7 @@
 //! Local transcript capture. Persisted v2 identities deliberately use JavaScript UTF-16 slices.
 use crate::common::{
-    self, Config, compile_regex, get_project_context, re, sha256, text, truncate_utf16,
+    self, Config, compile_regex, get_project_context, re, sha256, text, truncate_utf16, utf8_lines,
+    utf16_len,
 };
 use anyhow::{Result, bail};
 use regex::Regex;
@@ -47,7 +48,6 @@ pub fn failure_message(error: &anyhow::Error) -> String {
         "Remnifold capture failed; unacknowledged records will be retried. [stage={s}; cause={c}; action={a}]\n"
     )
 }
-// 利用者の依頼文から除去する文脈タグ。並びは除去する順。
 const CONTEXT_TAGS: [&str; 13] = [
     "recommended_plugins",
     "environment_context",
@@ -207,7 +207,6 @@ fn projection_edits(s: &str, keep: bool) -> Vec<Edit> {
         for c in
             re!(r"(?is)<skill\b[^>]*>\s*<name>([A-Za-z0-9_:-]+)</name>\s*<path>").captures_iter(s)
         {
-            // Preserve whitespace after the invocation, just as the original zero-width assertion does.
             let p = format!(r"(?im)^[ \t]*[$/]{}(?:\s|$)", regex::escape(&c[1]));
             for m in compile_regex(&p).find_iter(s) {
                 let mut end = m.end();
@@ -264,37 +263,354 @@ pub fn project_document_content(value: &str) -> String {
     )
 }
 
-// 伏せ済みの値（`[REDACTED]`、`Bearer [REDACTED]`、`Basic [REDACTED]`）。再び数えない。
-fn is_redacted_value(value: &str) -> bool {
+const SCHEMES: [&str; 4] = ["Bearer", "Basic", "Token", "ApiKey"];
+const SCHEME: &str = r"(?:Bearer|Basic|Token|ApiKey)[ \t]+";
+const HEAD_SCHEME: &str = r"(?:Bearer|Basic)[ \t]+";
+
+fn is_redacted_value(value: &str, base: bool) -> bool {
+    let schemes = &SCHEMES[..if base { 2 } else { SCHEMES.len() }];
     let rest = value
         .split_once([' ', '\t'])
-        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("basic"))
+        .filter(|(word, _)| schemes.iter().any(|s| word.eq_ignore_ascii_case(s)))
         .map_or(value, |(_, rest)| rest.trim_start_matches([' ', '\t']));
-    matches!(rest, "[REDACTED]" | "\"[REDACTED]\"" | "'[REDACTED]'")
+    let rest = ['"', '\'']
+        .iter()
+        .find_map(|&q| rest.strip_prefix(q)?.strip_suffix(q))
+        .unwrap_or(rest);
+    is_placeholders(rest)
 }
 
-// 秘密値を持つ名前。クエリと代入の規則が共有する。
-const SECRET_NAME: &str = r"(?:[a-z0-9]+[_-])*(?:api[_-]?key|api[_-]?token|access[_-]?key|access[_-]?token|refresh[_-]?token|authorization|auth[_-]?token|client[_-]?secret|secret|password|private[_-]?key|token)";
+fn is_placeholders(value: &str) -> bool {
+    !value.is_empty() && value.replace("[REDACTED]", "").is_empty()
+}
 
-// クエリの秘密値。`#` を区切りにせず（`password=pa#ss` の `#ss` も値）、`&` と空白だけで終える。
-// 先頭の Bearer・Basic（同一行）は値に含める。`include_quoted` が偽なら、引用符・バッククォートで
-// 始まる値は代入の規則に任せる。真なら補助として、代入の規則が取りこぼした値（閉じない引用など）も伏せる。
-fn redact_query_values(s: &str, include_quoted: bool, count: &mut usize) -> String {
+const SECRET_CORE: &str = r"(?:api[_-]?key|api[_-]?token|access[_-]?key|access[_-]?token|refresh[_-]?token|authorization|auth[_-]?token|client[_-]?secret|secret|password|private[_-]?key|token)";
+static SECRET_NAME: LazyLock<String> = LazyLock::new(|| format!("(?:[a-z0-9]+[_-])*{SECRET_CORE}"));
+
+fn query_values(s: &str, include_quoted: bool, base: bool) -> Vec<(usize, usize)> {
     static RULES: LazyLock<[Regex; 2]> = LazyLock::new(|| {
-        [r#"[^&\s"'`][^&\s]*"#, r"[^&\s]+"].map(|value| {
-            compile_regex(&format!(
-                r"(?i)([?&]{SECRET_NAME}=)((?:(?:Bearer|Basic)[ \t]+)?{value})"
-            ))
-        })
+        let name = &*SECRET_NAME;
+        [r#"[^&\s"'`][^&\s]*"#, r"[^&\s]+"]
+            .map(|value| compile_regex(&format!(r"(?i)([?&]{name}=)((?:{HEAD_SCHEME})?{value})")))
     });
-    RULES[usize::from(include_quoted)].replace_all(s, |c: &regex::Captures| {
-        if is_redacted_value(&c[2]) {
-            return c[0].to_string();
+    RULES[usize::from(include_quoted)]
+        .captures_iter(s)
+        .map(|c| c.get(2).unwrap())
+        .filter(|value| !is_redacted_value(value.as_str(), base))
+        .map(|value| (value.start(), value.end()))
+        .collect()
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | 'ſ' | '\u{212a}')
+}
+
+fn follows_env(head: &str) -> bool {
+    head.len() >= 5 && head.as_bytes()[head.len() - 5..].eq_ignore_ascii_case(b"$env:")
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Assignment {
+    EmbeddedJson,
+    QuotedName,
+    Bare,
+    Env,
+    InDouble,
+    InSingle,
+}
+
+static NAMES: LazyLock<[Regex; 3]> = LazyLock::new(|| {
+    let name = &*SECRET_NAME;
+    let separator = r"\s*[:=]\s*";
+    [
+        format!(r#"(?i)\\+"({name})\\+"{separator}|\\+'({name})\\+'{separator}"#),
+        format!(r#"(?i)"({name})"{separator}|'({name})'{separator}"#),
+        format!(r"(?i)({name}){separator}"),
+    ]
+    .map(|pattern| compile_regex(&pattern))
+});
+
+struct Span {
+    start: usize,
+    end: usize,
+    next: usize,
+    bare: bool,
+}
+
+fn escaped_value(s: &str, at: usize) -> Option<Span> {
+    let bytes = s.as_bytes();
+    let depth = bytes[at..].iter().take_while(|&&b| b == b'\\').count();
+    let quote = *bytes.get(at + depth)?;
+    if depth == 0 || !matches!(quote, b'"' | b'\'' | b'`') {
+        return None;
+    }
+    let start = at + depth + 1;
+    let span = |end: usize| Span {
+        start,
+        end,
+        next: end,
+        bare: false,
+    };
+    let mut slashes = 0;
+    for (i, &b) in bytes.iter().enumerate().skip(start) {
+        if b == b'\n' {
+            return Some(span(i));
         }
-        *count += 1;
-        format!("{}[REDACTED]", &c[1])
+        if b == quote && slashes <= depth {
+            return Some(span(i - slashes));
+        }
+        slashes = if b == b'\\' { slashes + 1 } else { 0 };
+    }
+    Some(span(s.len()))
+}
+
+fn quoted_value(s: &str, at: usize, mode: Assignment) -> Option<Span> {
+    static VALUES: LazyLock<[Regex; 4]> = LazyLock::new(|| {
+        let unclosed = r#"(["'`][^\n]+)"#;
+        let double = r#""((?:\\[\s\S]|[^"\\])*)""#;
+        let shell = r#""((?:\\[\s\S]|\x60[\s\S]|[^"\\\x60])*)""#;
+        let single = r"'((?:\\[\s\S]|''|[^'\\])*)'";
+        [
+            format!("{double}|{single}|{unclosed}"),
+            format!("{shell}|{single}|{unclosed}"),
+            r#"'((?:''|[^'"\r\n])*)'"#.to_string(),
+            r#""((?:\\[^'\r\n]|[^"'\\\r\n])*)""#.to_string(),
+        ]
+        .map(|value| compile_regex(&format!("^(?:{value})")))
+    });
+    let pattern = match mode {
+        Assignment::EmbeddedJson => return None,
+        Assignment::QuotedName | Assignment::Bare => &VALUES[0],
+        Assignment::Env => &VALUES[1],
+        Assignment::InDouble => &VALUES[2],
+        Assignment::InSingle => &VALUES[3],
+    };
+    let c = pattern.captures(&s[at..])?;
+    let value = c.iter().skip(1).flatten().next()?;
+    Some(Span {
+        start: at + value.start(),
+        end: at + value.end(),
+        next: at + c.get(0)?.end(),
+        bare: false,
     })
-    .into_owned()
+}
+
+fn run_end(s: &str, from: usize) -> usize {
+    let stop = |c: char| c.is_whitespace() || ",\"'`}])".contains(c);
+    s[from..].find(stop).map_or(s.len(), |i| from + i)
+}
+
+fn is_placeholder_at(s: &str, at: usize) -> bool {
+    s.as_bytes()
+        .get(at..at + 10)
+        .is_some_and(|head| head.eq_ignore_ascii_case(b"[REDACTED]"))
+}
+
+fn bare_value(s: &str, at: usize, base: bool) -> Option<Span> {
+    static LEADING: LazyLock<[Regex; 2]> = LazyLock::new(|| {
+        [SCHEME, HEAD_SCHEME].map(|scheme| compile_regex(&format!("(?i)^{scheme}")))
+    });
+    let after_scheme = LEADING[usize::from(base)]
+        .find(&s[at..])
+        .map(|m| at + m.end());
+    let end = after_scheme.into_iter().chain([at]).find_map(|from| {
+        if base {
+            if is_placeholder_at(s, from) {
+                return Some(from + 10);
+            }
+            return Some(run_end(s, from)).filter(|&end| end > from);
+        }
+        let mut end = run_end(s, from);
+        while s[end..].starts_with(']') && end >= from + 9 && is_placeholder_at(s, end - 9) {
+            if s[end + 1..].starts_with('&') {
+                end += 1;
+                break;
+            }
+            end = run_end(s, end + 1);
+        }
+        (end > from).then_some(end)
+    })?;
+    let end = if !base && s[end..].starts_with(['"', '\'', '`']) {
+        at + s[at..end].trim_end_matches('\\').len()
+    } else {
+        end
+    };
+    (end > at).then_some(Span {
+        start: at,
+        end,
+        next: end,
+        bare: true,
+    })
+}
+
+fn value_at(s: &str, at: usize, mode: Assignment, base: bool) -> Option<Span> {
+    if !base && let Some(span) = escaped_value(s, at) {
+        return (span.start < span.end).then_some(span);
+    }
+    quoted_value(s, at, mode).or_else(|| bare_value(s, at, base))
+}
+
+fn continued_at(s: &str, span: &Span) -> Option<usize> {
+    static OPERATOR: LazyLock<[Regex; 2]> = LazyLock::new(|| {
+        [
+            r"^[ \t]*[:=][ \t]*".to_string(),
+            format!("(?i){SECRET_CORE}$"),
+        ]
+        .map(|pattern| compile_regex(&pattern))
+    });
+    let [following, name] = &*OPERATOR;
+    let value = &s[span.start..span.end];
+    let ends_with_name = |value: &str| {
+        let mut from = value.len().saturating_sub(20);
+        while !value.is_char_boundary(from) {
+            from += 1;
+        }
+        name.is_match(&value[from..])
+    };
+    if let Some(head) = value.strip_suffix([':', '='])
+        && ends_with_name(head)
+    {
+        let blank = s[span.end..].len() - s[span.end..].trim_start_matches([' ', '\t']).len();
+        return Some(span.end + blank);
+    }
+    if !ends_with_name(value) {
+        return None;
+    }
+    Some(span.end + following.find(&s[span.end..])?.end())
+}
+
+fn assignment_values(s: &str, mode: Assignment, base: bool) -> Vec<(usize, usize)> {
+    let index = match mode {
+        Assignment::EmbeddedJson => 0,
+        Assignment::QuotedName => 1,
+        _ => 2,
+    };
+    let names = &NAMES[index];
+    let starts_name = |head: &str| !head.chars().next_back().is_some_and(is_name_char);
+    let accepts = |head: &str| match mode {
+        Assignment::EmbeddedJson => !head.ends_with('\\'),
+        Assignment::QuotedName => starts_name(head),
+        Assignment::Bare => starts_name(head) && !head.ends_with(['"', '\'']) && !follows_env(head),
+        Assignment::Env => follows_env(head),
+        Assignment::InDouble => head.ends_with('"'),
+        Assignment::InSingle => head.ends_with('\''),
+    };
+    let mut found_values = Vec::new();
+    let mut at = 0;
+    while let Some(found) = names.captures_at(s, at) {
+        let prefix = found.get(0).unwrap();
+        at = found.get(1).or_else(|| found.get(2)).unwrap().end();
+        if !accepts(&s[..prefix.start()]) {
+            continue;
+        }
+        let mut value = value_at(s, prefix.end(), mode, base);
+        while let Some(span) = value {
+            at = span.next;
+            let newline = s[span.start..span.end].find('\n').filter(|_| !base);
+            let end = newline.map_or(span.end, |i| span.start + i);
+            if newline != Some(0) && !is_redacted_value(&s[span.start..end], base) {
+                found_values.push((span.start, end));
+            }
+            value = (!base && span.bare)
+                .then(|| continued_at(s, &span))
+                .flatten()
+                .and_then(|next| value_at(s, next, mode, base));
+        }
+    }
+    found_values
+}
+
+fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        match merged.last_mut() {
+            Some(last) if start < last.1 || start == last.0 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
+fn trim_escape(s: &str, (start, end): (usize, usize)) -> (usize, usize) {
+    let slashes = s[start..end].len() - s[start..end].trim_end_matches('\\').len();
+    if slashes % 2 == 1 && s[end..].starts_with(['"', '\'', '`']) {
+        (start, end - slashes)
+    } else {
+        (start, end)
+    }
+}
+
+fn mask(s: &str, ranges: &[(usize, usize)]) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut copied = 0;
+    for &(start, end) in ranges {
+        out.push_str(&s[copied..start]);
+        out.push_str("[REDACTED]");
+        copied = end;
+    }
+    out.push_str(&s[copied..]);
+    out
+}
+
+fn add_masked(spans: &mut Vec<(usize, usize)>, found: Vec<(usize, usize)>) {
+    if found.is_empty() {
+        return;
+    }
+    let mut removed = 0isize;
+    let placed: Vec<(usize, (usize, usize))> = spans
+        .iter()
+        .map(|&(start, end)| {
+            let at = (start as isize - removed) as usize;
+            removed += (end - start) as isize - 10;
+            (at, (start, end))
+        })
+        .collect();
+    let original = |position: usize, ending: bool| {
+        let before =
+            placed.partition_point(|&(at, _)| at < position || (!ending && at == position));
+        let Some(&(at, (start, end))) = before.checked_sub(1).map(|i| &placed[i]) else {
+            return position;
+        };
+        if position < at + 10 || (ending && position == at + 10) {
+            if ending { end } else { start }
+        } else {
+            end + (position - at - 10)
+        }
+    };
+    let added: Vec<_> = found
+        .into_iter()
+        .map(|(start, end)| {
+            let from = original(start, false);
+            (from, original(end, true).max(from))
+        })
+        .collect();
+    spans.extend(added);
+    *spans = merge_ranges(std::mem::take(spans));
+}
+
+fn secret_ranges(s: &str, base: bool) -> Vec<(usize, usize)> {
+    let modes: &[Assignment] = if base {
+        &[Assignment::QuotedName, Assignment::Bare, Assignment::Env]
+    } else {
+        &[
+            Assignment::EmbeddedJson,
+            Assignment::QuotedName,
+            Assignment::Bare,
+            Assignment::Env,
+            Assignment::InDouble,
+            Assignment::InSingle,
+        ]
+    };
+    let mut spans = Vec::new();
+    add_masked(&mut spans, query_values(s, false, base));
+    for &mode in modes {
+        let found = assignment_values(&mask(s, &spans), mode, base);
+        add_masked(&mut spans, found);
+    }
+    let found = query_values(&mask(s, &spans), true, base);
+    add_masked(&mut spans, found);
+    spans
 }
 
 pub fn sanitize_text(value: &str, secrets: &[&str], count: &mut usize) -> String {
@@ -335,47 +651,18 @@ pub fn sanitize_text(value: &str, secrets: &[&str], count: &mut usize) -> String
             })
             .into_owned()
     }
-    static ASSIGNMENTS: LazyLock<[fancy_regex::Regex; 3]> = LazyLock::new(|| {
-        // 非引用の値は、先頭の認証方式（Bearer・Basic）を含めて 1 つの値として伏せる。
-        // 引用符で始まり閉じない値は、行末まで（改行の手前まで）を 1 つの値として伏せる（最後の選択肢）。
-        let quoted = r#"(?:"((?:\\[\s\S]|[^"\\])*)"|'((?:\\[\s\S]|''|[^'\\])*)'|((?:(?:Bearer|Basic)[ \t]+)?(?:\[REDACTED\]|[^\s,"'`}\]\)]+))|(["'`][^\n]+))"#;
-        let shell = r#"(?:"((?:\\[\s\S]|\x60[\s\S]|[^"\\\x60])*)"|'((?:\\[\s\S]|''|[^'\\])*)'|((?:(?:Bearer|Basic)[ \t]+)?(?:\[REDACTED\]|[^\s,"'`}\]\)]+))|(["'`][^\n]+))"#;
-        [
-            (format!(r#"(?<![A-Za-z0-9_-])(["'])({SECRET_NAME})\1"#), quoted),
-            (
-                format!(r#"(?<![A-Za-z0-9_"'-])(?<!\$env:)()({SECRET_NAME})"#),
-                quoted,
-            ),
-            (format!(r"(?<=\$env:)()({SECRET_NAME})"), shell),
-        ]
-        .map(|(prefix, val)| {
-            fancy_regex::Regex::new(&format!("(?i){prefix}(\\s*[:=]\\s*){val}")).unwrap()
+    let mut found = secret_ranges(&s, true);
+    found.extend(secret_ranges(&s, false));
+    let mut found: Vec<_> = merge_ranges(found)
+        .into_iter()
+        .filter_map(|range| {
+            let trimmed = trim_escape(&s, range);
+            (trimmed == range || trimmed.0 < trimmed.1).then_some(trimmed)
         })
-    });
-    // URL のクエリは代入より先に処理し、秘密値だけを伏せて後続のパラメーターを残す。
-    // 値が引用符で始まるものは、引用を扱う代入の規則に任せる（取りこぼしは下の補助の規則が伏せる）。
-    s = redact_query_values(&s, false, count);
-    for pattern in ASSIGNMENTS.iter() {
-        s = pattern
-            .replace_all(&s, |c: &fancy_regex::Captures<str>| {
-                let q = if c.get(4).is_some() {
-                    "\""
-                } else if c.get(5).is_some() {
-                    "'"
-                } else {
-                    ""
-                };
-                let value = c.get(4).or(c.get(5)).or(c.get(6)).or(c.get(7)).unwrap().as_str();
-                if is_redacted_value(value) {
-                    return c.get(0).unwrap().as_str().to_string();
-                }
-                *count += 1;
-                format!("{}{}{}{}{}[REDACTED]{}", &c[1], &c[2], &c[1], &c[3], q, q)
-            })
-            .into_owned();
-    }
-    // 補助: 閉じない引用やバッククォートで始まる値など、代入の規則に当たらなかったクエリ値を伏せる。
-    s = redact_query_values(&s, true, count);
+        .collect();
+    found.retain(|&(start, end)| !is_placeholders(&s[start..end]));
+    *count += found.len();
+    s = mask(&s, &found);
     s=re!(r"\b(?:sk-(?:proj-)?[A-Za-z0-9_-]{16,}|sm_[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_-]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{20,})\b").replace_all(&s,|_:&regex::Captures|{*count+=1;"[REDACTED]"}).into_owned();
     s.trim().to_string()
 }
@@ -419,8 +706,10 @@ pub fn list_jsonl_files(directory: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 pub fn read_session_meta(path: &Path) -> Result<Option<Value>> {
-    for line in BufReader::new(fs::File::open(path)?).lines() {
-        let line = line?;
+    for line in utf8_lines(BufReader::new(fs::File::open(path)?)) {
+        let Some(line) = line? else {
+            continue;
+        };
         if !line.contains("session_meta") {
             continue;
         }
@@ -514,8 +803,10 @@ fn parse_transcript_reader(reader: impl BufRead, secrets: &[&str]) -> Result<Tra
     let mut turns: Vec<Turn> = vec![];
     let mut count = 0;
     let mut previous: Option<(bool, String, usize)> = None;
-    for (line_index, line) in reader.lines().enumerate() {
-        let line = line?;
+    for (line_index, line) in utf8_lines(reader).enumerate() {
+        let Some(line) = line? else {
+            continue;
+        };
         let Ok(row) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -582,8 +873,11 @@ fn titles(home: &Path, only_id: Option<&str>) -> Result<HashMap<String, String>>
     let path = home.join("session_index.jsonl");
     let mut out = HashMap::new();
     if path.exists() {
-        for line in BufReader::new(fs::File::open(path)?).lines() {
-            let Ok(row) = serde_json::from_str::<Value>(&line?) else {
+        for line in utf8_lines(BufReader::new(fs::File::open(path)?)) {
+            let Some(line) = line? else {
+                continue;
+            };
+            let Ok(row) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
             if row["id"].is_string()
@@ -600,9 +894,6 @@ fn titles(home: &Path, only_id: Option<&str>) -> Result<HashMap<String, String>>
     Ok(out)
 }
 
-fn utf16_len(s: &str) -> usize {
-    s.encode_utf16().count()
-}
 /// ターン文書とイベント文書で共有するタイトル導出。(伏せ字後の元タイトル, 保存用 safe_title) を返す。
 fn derive_titles(transcript: &Transcript, title: &str, fallback: &str) -> (String, String) {
     let title = if title.is_empty() {
@@ -634,8 +925,6 @@ pub fn build_turn_documents(
     max_chars: usize,
     container: Option<&str>,
 ) -> Result<Vec<Value>> {
-    // Claude Code 由来の記録は出所を区別する。捕捉キーと customId の形式は共通のまま保つ
-    // （サーバーは codex-turn-v2:<captureKey> の対応を検証するため）。
     let claude = candidate.meta["format"] == "claude";
     let (source, client, fallback) = if claude {
         ("claude-code", "claude-code-remnifold", "Claude Code task")
@@ -679,7 +968,6 @@ pub fn build_turn_documents(
         let mut consumed_units = 0;
         for offset in (0..units.len()).step_by(size) {
             let limit = (offset + size).min(units.len());
-            // surrogateの途中ならその文字を次のpartへ残す。hashは旧UTF-16境界を使う。
             while let Some(&(_, ch)) = cursor.peek() {
                 if consumed_units + ch.len_utf16() > limit {
                     break;
@@ -695,19 +983,13 @@ pub fn build_turn_documents(
             ));
             start = end;
         }
-        // 通知後の続きは固定ラベルのままだと検索結果から中身が分からないので、索引の説明だけを
-        // 回答由来にする。本文・identity・key には使わない。
         let continuation = turn.user == crate::claude_transcript::CONTINUATION_LABEL;
-        // 直前の人の依頼が無いときはラベルのまま残す（サーバーは保存した説明から recallable を
-        // 計算し直すため、短い回答だけの説明だと値が変わる）。読み取り時に本文から説明を作り直す。
         let index_request = transcript.turns[..i]
             .iter()
             .rev()
             .find(|t| continuation && t.user != crate::claude_transcript::CONTINUATION_LABEL)
             .map(|t| crate::search::continuation_index_request(&turn.assistant, &t.user))
             .filter(|s| !s.is_empty());
-        // recallable などは従来どおり固定ラベルから決め、説明だけを回答由来に差し替える。
-        // 待ちの後順位化は検索側が本文から判定する（サーバーは索引の項目を絞って返すため）。
         let mut memory_index = crate::search::build_memory_index(
             &safe_title,
             &turn.user,
@@ -827,8 +1109,6 @@ fn find_transcript(payload: &Value, home: &Path) -> Result<Candidate> {
     }
     let explicit = PathBuf::from(text(&payload["transcript_path"]));
     if !explicit.as_os_str().is_empty() && explicit.exists() {
-        // Codex の session_meta を持つ記録はその ID だけを信頼する。持たない記録は
-        // Claude Code 形式として、同じ sessionId の本会話行があるときだけ受け付ける。
         let meta = match read_session_meta(&explicit)? {
             Some(meta) => Some(meta).filter(|m| m["id"] == id),
             None => crate::claude_transcript::read_meta(&explicit, id)?,
@@ -869,7 +1149,6 @@ fn capture_within(payload: &Value, config: &Config, budget: Duration) -> Result<
     let project = stage("transcript", get_project_context(Path::new(cwd)))?;
     let mut events = vec![];
     let (transcript, title) = if candidate.meta["format"] == "claude" {
-        // Claude Code はタイトルを記録内の custom-title 行に持つ。
         let (transcript, title, found) = stage(
             "transcript",
             crate::claude_transcript::parse_with_events(
@@ -899,7 +1178,6 @@ fn capture_within(payload: &Value, config: &Config, budget: Duration) -> Result<
         );
         (transcript, title)
     };
-    // ターン文書を先、イベント文書を後に送る（90秒枠でターン保存を押し出さないため）。
     let mut documents = stage(
         "transcript",
         build_turn_documents(&candidate, &transcript, &project, &title, 120_000, None),
@@ -922,7 +1200,6 @@ fn capture_within(payload: &Value, config: &Config, budget: Duration) -> Result<
         text(&project["containerTag"]),
         text(&candidate.meta["id"])
     ));
-    // 書込みは Remnifold 自身の状態フォルダ（先頭）、読取りは旧来の Codex home 配下も合わせる。
     let paths: Vec<_> = config
         .roots
         .state_dirs(&config.codex_home, "capture-state")
@@ -1024,7 +1301,6 @@ pub fn run_import(args: &[String]) -> Result<()> {
     let mut planned = vec![];
     let mut turns = 0;
     let mut redactions = 0;
-    // 同じ cwd の git 呼び出し（1 回で 2 プロセス）を繰り返さない。
     let mut projects: HashMap<String, Value> = HashMap::new();
     for c in &selected {
         let cwd = text(&c.meta["cwd"]);
@@ -1106,9 +1382,6 @@ pub fn run_import(args: &[String]) -> Result<()> {
         }
         let mut state: Value = serde_json::from_slice(&fs::read(path)?)
             .map_err(|_| anyhow::anyhow!("History import state is not valid JSON."))?;
-        // The former JavaScript client spread an array into an object (index keys) when it read
-        // its default state path; read an array that way for any path so later string-key
-        // assignment never indexes an array.
         if let Some(items) = state["documents"].as_array() {
             let map: serde_json::Map<String, Value> = items
                 .iter()
@@ -1117,9 +1390,7 @@ pub fn run_import(args: &[String]) -> Result<()> {
                 .collect();
             state["documents"] = Value::Object(map);
         }
-        if state["version"] != 2
-            || (!state["documents"].is_object() && !state["documents"].is_array())
-        {
+        if state["version"] != 2 || !state["documents"].is_object() {
             bail!("History import state has an unsupported format.")
         }
         Ok(state)
@@ -1217,10 +1488,57 @@ mod tests {
             format!("{}\n", json!({"id":current,"thread_name":"一致後も読む"})).into_bytes();
         invalid_utf8.extend_from_slice(b"\xff\n");
         fs::write(path, invalid_utf8).unwrap();
-        assert!(titles(&home, Some(current)).is_err());
-        assert!(titles(&home, None).is_err());
+        assert_eq!(
+            titles(&home, Some(current)).unwrap()[current],
+            "一致後も読む"
+        );
+        assert_eq!(titles(&home, None).unwrap().len(), 1);
         if std::env::var("REMNIFOLD_KEEP_TEST_STATE").as_deref() != Ok("1") {
             fs::remove_dir_all(home).unwrap();
+        }
+    }
+    #[test]
+    fn a_line_that_is_not_utf8_is_skipped_by_both_transcript_readers() {
+        let line = |role: &str, content: &str| {
+            format!(
+                "{}\n",
+                json!({"type":"response_item","payload":{"role":role,"content":[{"type":if role=="user"{"input_text"}else{"output_text"},"text":content}]}})
+            )
+        };
+        let mut codex = line("user", "one").into_bytes();
+        codex.extend_from_slice(line("assistant", "first").as_bytes());
+        codex.extend_from_slice(b"\xff\n");
+        codex.extend_from_slice(line("user", "two").as_bytes());
+        codex.extend_from_slice(line("assistant", "second").as_bytes());
+        let codex = parse_transcript_reader(codex.as_slice(), &[]).unwrap();
+
+        let row = |kind: &str, content: Value| {
+            format!(
+                "{}\n",
+                json!({"type":kind,"sessionId":"s","origin":{"kind":"human"},"message":{"id":"m","content":content}})
+            )
+        };
+        let mut claude = row("user", json!("one")).into_bytes();
+        claude.extend_from_slice(
+            row("assistant", json!([{"type":"text","text":"first"}])).as_bytes(),
+        );
+        claude.extend_from_slice(b"\xff\n");
+        claude.extend_from_slice(row("user", json!("two")).as_bytes());
+        claude.extend_from_slice(
+            row("assistant", json!([{"type":"text","text":"second"}])).as_bytes(),
+        );
+        let claude =
+            crate::claude_transcript::parse_reader_with_events(claude.as_slice(), "s", &[])
+                .unwrap()
+                .0;
+
+        for transcript in [codex, claude] {
+            let turns: Vec<_> = transcript
+                .turns
+                .iter()
+                .map(|t| (t.user.as_str(), t.assistant.as_str()))
+                .collect();
+            assert_eq!(turns, [("one", "first"), ("two", "second")]);
         }
     }
     #[test]
@@ -1277,8 +1595,6 @@ mod tests {
         );
         assert_eq!(n, 4);
     }
-    // 新規の記録は、Codex・Claude Code のどちらも明示的な種別（sm_source / sm_client）を保存する。
-    // 種別は捕捉キー・customId に混ぜない（再試行時の重複防止を保つ）ため、同じ本文なら両者で同一になる。
     #[test]
     fn each_client_stores_its_kind_without_changing_the_stable_keys() {
         let codex = client_documents(false);
@@ -1357,7 +1673,6 @@ mod tests {
             redactions: 0,
         };
         let docs = build_turn_documents(&c, &t, &json!({"containerTag":"project"}), "Task", 120000, None).unwrap();
-        // 変更前の実装で取った customId（本文のSHA-256由来）。
         assert_eq!(
             docs[1]["customId"],
             "codex-turn-v2:session:2:65ef680a4124f71c5c32d17efa753ba5a1de153bef2041b93824208bd9b13353:1:65ef680a4124f71c"
@@ -1519,7 +1834,6 @@ mod tests {
             None,
         )
         .unwrap();
-        // JavaScriptの142 UTF-16単位sliceから算出した固定fixture。
         let hashes = [
             "3760505106760124",
             "dfec22f7a0d7ec56",
@@ -1588,7 +1902,6 @@ mod tests {
         assert!(!text(&docs[0]["content"]).contains('\u{fffd}'));
     }
 
-    // 作業用フォルダー。REMNIFOLD_KEEP_TEST_STATE=1 のときは調査用に残す。
     struct Scratch(PathBuf);
     impl Scratch {
         fn new() -> Self {
@@ -1734,6 +2047,26 @@ mod tests {
         }
 
         #[test]
+        fn long_texts_are_sanitized_without_backtracking_failures() {
+            let pairs = r#""k": "v", "#.repeat(100_000);
+            let secret = format!(r#"password="{}""#, "a".repeat(1_000_000));
+            let started = Instant::now();
+            assert_eq!(clean(&pairs), (pairs.trim().to_owned(), 0));
+            assert_eq!(clean(&secret), (r#"password="[REDACTED]""#.to_owned(), 1));
+            assert!(started.elapsed() < Duration::from_secs(20));
+        }
+
+        #[test]
+        fn repeated_near_matches_in_a_large_text_stay_fast() {
+            for unit in ["token: x=1\n", r#"token=r#"x "#, "token:|,", "token=token=", r#"token=\"x "#] {
+                let input = unit.repeat(1_000_000usize.div_ceil(unit.len()));
+                let started = Instant::now();
+                clean(&input);
+                assert!(started.elapsed() < Duration::from_secs(20), "{unit}");
+            }
+        }
+
+        #[test]
         fn ordinary_text_is_unchanged() {
             assert_eq!(clean("hello tokenizer=x"), ("hello tokenizer=x".to_owned(), 0));
         }
@@ -1807,7 +2140,6 @@ mod tests {
             );
         }
 
-        // 12 文字未満の Bearer 値は Bearer の規則に当たらないため、代入の規則が方式ごと伏せる（漏れない）。
         #[test]
         fn a_short_bearer_token_in_an_authorization_assignment_does_not_leak() {
             let (out, count) = clean("Authorization: Bearer shorttok");
@@ -1868,37 +2200,347 @@ mod tests {
             assert_eq!(clean("https://x/?api_key=abc#top"), ("https://x/?api_key=[REDACTED]".to_owned(), 1));
         }
 
-        // server/tests/memory-redaction.test.mjs の sharedCases と同じ表（入力・出力・件数）。
         #[test]
         fn the_shared_redaction_table_matches_the_server() {
-            let cases: [(&str, &str, usize); 27] = [
-                ("https://x/?api_key=abc&y=1", "https://x/?api_key=[REDACTED]&y=1", 1),
-                ("https://x/?api_key=abc#top", "https://x/?api_key=[REDACTED]", 1),
-                ("curl -d 'user=u&password=pa#ss'", "curl -d 'user=u&password=[REDACTED]", 1),
-                ("https://x/?token='secretvalue", "https://x/?token=[REDACTED]", 1),
-                ("https://x/?token=\"secretvalue", "https://x/?token=[REDACTED]", 1),
-                ("https://x/?token=`secretvalue", "https://x/?token=[REDACTED]", 1),
-                ("https://x/?token='sec ret'&y=1", "https://x/?token='[REDACTED]'&y=1", 1),
-                ("https://x/?authorization=Bearer abcdefghijklmnop&y=1", "https://x/?authorization=Bearer [REDACTED]&y=1", 1),
-                ("https://x/?token=\"[REDACTED]\"&y=1", "https://x/?token=\"[REDACTED]\"&y=1", 0),
-                ("https://x/?token='[REDACTED]'&y=1", "https://x/?token='[REDACTED]'&y=1", 0),
-                ("https://x/?a=1&token=t1&password=p2&b=2", "https://x/?a=1&token=[REDACTED]&password=[REDACTED]&b=2", 2),
-                ("https://x/?x_api_key=abc&y=1", "https://x/?x_api_key=[REDACTED]&y=1", 1),
-                ("https://x/?token=\"ab cd\"&y=1", "https://x/?token=\"[REDACTED]\"&y=1", 1),
+            let cases: [(&str, &str, usize); 82] = [
+                (
+                    "https://x/?api_key=abc&y=1",
+                    "https://x/?api_key=[REDACTED]&y=1",
+                    1,
+                ),
+                (
+                    "https://x/?api_key=abc#top",
+                    "https://x/?api_key=[REDACTED]",
+                    1,
+                ),
+                (
+                    "curl -d 'user=u&password=pa#ss'",
+                    "curl -d 'user=u&password=[REDACTED]",
+                    1,
+                ),
+                (
+                    "https://x/?token='secretvalue",
+                    "https://x/?token=[REDACTED]",
+                    1,
+                ),
+                (
+                    "https://x/?token=\"secretvalue",
+                    "https://x/?token=[REDACTED]",
+                    1,
+                ),
+                (
+                    "https://x/?token=`secretvalue",
+                    "https://x/?token=[REDACTED]",
+                    1,
+                ),
+                (
+                    "https://x/?token='sec ret'&y=1",
+                    "https://x/?token='[REDACTED]'&y=1",
+                    1,
+                ),
+                (
+                    "https://x/?authorization=Bearer abcdefghijklmnop&y=1",
+                    "https://x/?authorization=Bearer [REDACTED]&y=1",
+                    1,
+                ),
+                (
+                    "https://x/?token=\"[REDACTED]\"&y=1",
+                    "https://x/?token=\"[REDACTED]\"&y=1",
+                    0,
+                ),
+                (
+                    "https://x/?token='[REDACTED]'&y=1",
+                    "https://x/?token='[REDACTED]'&y=1",
+                    0,
+                ),
+                (
+                    "https://x/?a=1&token=t1&password=p2&b=2",
+                    "https://x/?a=1&token=[REDACTED]&password=[REDACTED]&b=2",
+                    2,
+                ),
+                (
+                    "https://x/?x_api_key=abc&y=1",
+                    "https://x/?x_api_key=[REDACTED]&y=1",
+                    1,
+                ),
+                (
+                    "https://x/?token=\"ab cd\"&y=1",
+                    "https://x/?token=\"[REDACTED]\"&y=1",
+                    1,
+                ),
                 ("password=ab&cd x", "password=[REDACTED] x", 1),
-                ("Authorization: Bearer abcdefghijklmnop", "Authorization: Bearer [REDACTED]", 1),
-                ("{\"authorization\":\"Bearer abcdefghijklmnop\"}", "{\"authorization\":\"Bearer [REDACTED]\"}", 1),
-                ("Authorization: Bearer shorttok", "Authorization: [REDACTED]", 1),
-                ("authorization: Basic dXNlcjpwYXNz", "authorization: [REDACTED]", 1),
+                (
+                    "Authorization: Bearer abcdefghijklmnop",
+                    "Authorization: Bearer [REDACTED]",
+                    1,
+                ),
+                (
+                    "{\"authorization\":\"Bearer abcdefghijklmnop\"}",
+                    "{\"authorization\":\"Bearer [REDACTED]\"}",
+                    1,
+                ),
+                (
+                    "Authorization: Bearer shorttok",
+                    "Authorization: [REDACTED]",
+                    1,
+                ),
+                (
+                    "authorization: Basic dXNlcjpwYXNz",
+                    "authorization: [REDACTED]",
+                    1,
+                ),
                 ("token: basic\nnext line", "token: [REDACTED]\nnext line", 1),
                 ("token=[REDACTED]", "token=[REDACTED]", 0),
-                ("https://x/?token=[REDACTED]&y=1", "https://x/?token=[REDACTED]&y=1", 0),
-                ("https://x/?token='secret value", "https://x/?token=[REDACTED]", 1),
-                ("https://x/?token='secret value&y=1", "https://x/?token=[REDACTED]", 1),
+                (
+                    "https://x/?token=[REDACTED]&y=1",
+                    "https://x/?token=[REDACTED]&y=1",
+                    0,
+                ),
+                (
+                    "https://x/?token='secret value",
+                    "https://x/?token=[REDACTED]",
+                    1,
+                ),
+                (
+                    "https://x/?token='secret value&y=1",
+                    "https://x/?token=[REDACTED]",
+                    1,
+                ),
                 ("password=\"secret value", "password=[REDACTED]", 1),
                 ("token=`secret value", "token=[REDACTED]", 1),
-                ("Authorization: \"Bearer abc def", "Authorization: [REDACTED]", 1),
-                ("password=\"secret value\nnext line", "password=[REDACTED]\nnext line", 1),
+                (
+                    "Authorization: \"Bearer abc def",
+                    "Authorization: [REDACTED]",
+                    1,
+                ),
+                (
+                    "password=\"secret value\nnext line",
+                    "password=[REDACTED]\nnext line",
+                    1,
+                ),
+                (
+                    "curl -H \"X-Api-Key: abc123\" x",
+                    "curl -H \"X-Api-Key: [REDACTED]\" x",
+                    1,
+                ),
+                (
+                    "curl -H 'Authorization: token abc123def' x",
+                    "curl -H 'Authorization: [REDACTED]' x",
+                    1,
+                ),
+                (
+                    "curl -d \"password=hunter2\" x",
+                    "curl -d \"password=[REDACTED]\" x",
+                    1,
+                ),
+                (
+                    "-H 'X-Api-Key: \"a b\"' x",
+                    "-H 'X-Api-Key: \"[REDACTED]\"' x",
+                    1,
+                ),
+                (
+                    "{\\\"password\\\":\\\"hunter2\\\"}",
+                    "{\\\"password\\\":\\\"[REDACTED]\\\"}",
+                    1,
+                ),
+                (
+                    "{\\\"password\\\":\\\"a\\\\\\\"b\\\",\\\"n\\\":1}",
+                    "{\\\"password\\\":\\\"[REDACTED]\\\",\\\"n\\\":1}",
+                    1,
+                ),
+                (
+                    "Authorization: token abc123def",
+                    "Authorization: [REDACTED]",
+                    1,
+                ),
+                (
+                    "Authorization: token [REDACTED]",
+                    "Authorization: [REDACTED] [REDACTED]",
+                    1,
+                ),
+                (
+                    "-H \"Authorization: Basic dXNlcjpwYXNz\"",
+                    "-H \"Authorization: [REDACTED]\"",
+                    1,
+                ),
+                (
+                    "-H \"Authorization: Bearer shorttok\"",
+                    "-H \"Authorization: [REDACTED]\"",
+                    1,
+                ),
+                (
+                    "const a = \"token=\";\nkeep me\nconst b = \"x\";",
+                    "const a = \"token=\";\nkeep me\nconst b = \"x\";",
+                    0,
+                ),
+                (
+                    "\"Authorization: \" + token; k = \"z\"",
+                    "\"Authorization: \" + token; k = \"z\"",
+                    0,
+                ),
+                (
+                    "`grep -rn 'password=\"' src` は 3 件。画面は \"設定\" の順に直す。",
+                    "`grep -rn 'password=\"' src` は 3 件。画面は \"設定\" の順に直す。",
+                    0,
+                ),
+                (
+                    "grep -rn \"token='\" src && cargo test && echo 'done'",
+                    "grep -rn \"token='\" src && cargo test && echo 'done'",
+                    0,
+                ),
+                (
+                    "https://x/?a=1&client_secret=token api_key=\"s2\"",
+                    "https://x/?a=1&client_secret=[REDACTED] api_key=\"[REDACTED]\"",
+                    2,
+                ),
+                (
+                    "Authorization: Token token=\"abc\"",
+                    "Authorization: [REDACTED]\"[REDACTED]\"",
+                    2,
+                ),
+                (
+                    "Authorization: ApiKey api_key=\"abc\"",
+                    "Authorization: [REDACTED]\"[REDACTED]\"",
+                    2,
+                ),
+                (
+                    "Authorization: Bearer token=\"abc\"",
+                    "Authorization: [REDACTED]\"[REDACTED]\"",
+                    2,
+                ),
+                (
+                    "Authorization: Token token = \"abc\"",
+                    "Authorization: [REDACTED] = \"[REDACTED]\"",
+                    2,
+                ),
+                (
+                    "API_TOKEN=token PASSWORD=\"hunter2\" ./run",
+                    "API_TOKEN=[REDACTED]\"[REDACTED]\" ./run",
+                    2,
+                ),
+                (
+                    "PASSWORD=abc;TOKEN=\"x y\"",
+                    "PASSWORD=[REDACTED]\"[REDACTED]\"",
+                    2,
+                ),
+                (
+                    "-H \"Authorization: Token token=abc123\"",
+                    "-H \"Authorization: [REDACTED]\"",
+                    1,
+                ),
+                (
+                    "password=token=\"x\"",
+                    "password=[REDACTED]\"[REDACTED]\"",
+                    2,
+                ),
+                ("password=\\\"hunter2\\\"", "password=\\\"[REDACTED]\\\"", 1),
+                ("password=\\'hunter2\\'", "password=\\'[REDACTED]\\'", 1),
+                ("password=\\`hunter2\\`", "password=\\`[REDACTED]\\`", 1),
+                ("password=\\\"my secret", "password=\\\"[REDACTED]", 1),
+                (
+                    "\"password=\\\"my secret\\\"\"",
+                    "\"password=\\\"[REDACTED]\\\"\"",
+                    1,
+                ),
+                (
+                    "\"export API_KEY=\\\"abc 123\\\" && run\"",
+                    "\"export API_KEY=\\\"[REDACTED]\\\" && run\"",
+                    1,
+                ),
+                ("\\\"password=abc\\\"", "\\\"password=[REDACTED]\\\"", 1),
+                (
+                    "{\\\"password\\\":\\\"a\\'b\\\"}",
+                    "{\\\"password\\\":\\\"[REDACTED]\\\"}",
+                    1,
+                ),
+                (
+                    "{\\\\\\\"password\\\\\\\":\\\\\\\"a'b\\\\\\\\\\\\\\\"c\\\\\\\"}",
+                    "{\\\\\\\"password\\\\\\\":\\\\\\\"[REDACTED]\\\\\\\"}",
+                    1,
+                ),
+                (
+                    "{\\\"password\\\":12345}",
+                    "{\\\"password\\\":[REDACTED]}",
+                    1,
+                ),
+                (
+                    "$env:API_KEY=\"token=abc\"",
+                    "$env:API_KEY=\"[REDACTED]\"",
+                    1,
+                ),
+                ("\"token=\\\"\" + x", "\"token=\\\"\" + x", 0),
+                (
+                    "DB_PASSWORD=ZQ1-prod-secret\n=======",
+                    "DB_PASSWORD=[REDACTED]\n=======",
+                    1,
+                ),
+                ("API_TOKEN=ZQ1_secret==", "API_TOKEN=[REDACTED]", 1),
+                (
+                    "password=ZQ1-token => 200",
+                    "password=[REDACTED] =[REDACTED] 200",
+                    2,
+                ),
+                (
+                    "Authorization: Basic ZQ1-token:ZQ2",
+                    "Authorization: [REDACTED]",
+                    1,
+                ),
+                ("password=ZQ0/ZQ1-token:ZQ2", "password=[REDACTED]", 1),
+                (
+                    "DB_PASSWORD=ZQ1-prod-secret\n===",
+                    "DB_PASSWORD=[REDACTED]\n===",
+                    1,
+                ),
+                ("Token token=[REDACTED]", "Token token=[REDACTED]", 0),
+                (
+                    "password=ab[REDACTED]cd next",
+                    "password=[REDACTED] next",
+                    1,
+                ),
+                (
+                    "token: token: ZQ1\nkeep me",
+                    "token: [REDACTED] [REDACTED]\nkeep me",
+                    2,
+                ),
+                (
+                    "secret: password = \"ZQ1\"\nkeep me",
+                    "secret: [REDACTED] = \"[REDACTED]\"\nkeep me",
+                    2,
+                ),
+                ("x-mytoken=abc", "x-mytoken=abc", 0),
+                ("mytoken=abc", "mytoken=abc", 0),
+                ("password: \"\"", "password: \"[REDACTED]\"", 1),
+                ("PASSWORD=abc\\\"", "PASSWORD=[REDACTED]\\\"", 1),
+                (
+                    "args.push(\"--token=\" + token);\nkeep();\nrun(\"x\");",
+                    "args.push(\"--token=\" + token);\nkeep();\nrun(\"x\");",
+                    0,
+                ),
+                (
+                    "[\"--password=\" + pw, \"--user=\" + user]",
+                    "[\"--password=\" + pw, \"--user=\" + user]",
+                    0,
+                ),
+                (
+                    "if (arg.startsWith('--client-secret='))\n  keep()\n  log('x')",
+                    "if (arg.startsWith('--client-secret='))\n  keep()\n  log('x')",
+                    0,
+                ),
+                (
+                    "users:\n  - password: |\n      Zq\n    name: bob",
+                    "users:\n  - password: [REDACTED]\n      Zq\n    name: bob",
+                    1,
+                ),
+                (
+                    "log(\"bad token => \" + t);\nkeep();\nlog(\"x\");",
+                    "log(\"bad token =[REDACTED] \" + t);\nkeep();\nlog(\"x\");",
+                    1,
+                ),
+                (
+                    "password=token=\"a\nkeep()\nrun(\"x\")",
+                    "password=[REDACTED]\"[REDACTED]\nkeep()\nrun(\"x\")",
+                    2,
+                ),
             ];
             for (input, text, count) in cases {
                 assert_eq!(clean(input), (text.to_owned(), count), "{input}");
@@ -1929,7 +2571,6 @@ mod tests {
             );
         }
 
-        // 引用符で始まる値は代入の規則が閉じ引用符まで伏せる（空白を含む秘密も漏れない）。
         #[test]
         fn a_quoted_query_value_with_a_space_does_not_leak() {
             assert_eq!(
@@ -1938,8 +2579,6 @@ mod tests {
             );
         }
 
-        // 代入の形（`?`・`&` が前に無い）は従来どおり、空白まで伏せる（漏れない側）。
-        // 閉じない引用符の値は、空白の後ろも含めて行末まで伏せる。
         #[test]
         fn an_unclosed_quoted_value_with_a_space_does_not_leak() {
             for input in ["?token='secret value", "password=\"secret value", "token=`secret value", "Authorization: \"Bearer abc def"] {
@@ -2603,7 +3242,6 @@ mod tests {
 
         #[test]
         fn one_below_the_smallest_workable_size_is_rejected() {
-            // 受け付ける最小値は 205（ヘッダー 25 + 余白 80 + 最小の分割幅 100）
             let error = build_turn_documents(&root(), &transcript("a", "b"), &json!({}), "T", 204, None).unwrap_err();
             assert_eq!(error.to_string(), "Document size limit is too small.");
         }

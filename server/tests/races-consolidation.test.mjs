@@ -38,7 +38,6 @@ async function saveSource(env, index, project = "consolidation-project") {
 
 const consolidate = (env, ctx) => send(env, ctx, "/v4/consolidate", { projectId: "consolidation-project", force: true });
 
-// 履歴を段階まで進める。各段階の結果を記録し、検証は呼び出し側が行う。
 async function consolidationHistory(upTo) {
   return withDatabase(async ({ database, DB }) => {
     const disabledEnv = baseEnvironment(DB);
@@ -201,7 +200,6 @@ test("hard delete atomically invalidates a consolidation published after its pre
   });
 });
 
-// 旧チェックポイントが 1,720 件のソースを持つ状態へ、新しいソースを足して統合する。
 async function largeHistory(database, DB) {
   const now = "2026-09-12T00:00:00.000Z";
   database.prepare("INSERT INTO container_tags(tag, name, created_at, updated_at) VALUES ('memories', 'Memories', ?, ?)").run(now, now);
@@ -306,7 +304,6 @@ test("the active checkpoint wins index-only recall over 101 unrelated checkpoint
   });
 });
 
-// 19・20・81 件の新しい記録と、3 日以上前の 1 件・81 件を持つ 4 つのプロジェクトを、毎日の cron で統合する。
 async function dailyConsolidation(callback) {
   await withDatabase(async ({ database, DB }) => {
     const disabledEnv = baseEnvironment(DB);

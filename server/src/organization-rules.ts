@@ -1,7 +1,6 @@
 import { documentIndex } from './shared/memory-index.ts';
 import { truncateUtf16 } from './shared/unicode-text.ts';
 
-// organization.ts から取り出した、DB・時計を持たない規則。挙動は取り出し前と同じ。
 export type ObjectValue = Record<string, unknown>;
 export type CaptureVariant = {kind:'verified-single-part-v2';chronology:'turn-order-untrusted'};
 export type RecallClass = 'excluded' | 'manual' | 'automatic';
@@ -55,8 +54,6 @@ export function evidenceDates(row:{created_at?:string;updated_at?:string},metada
     sourceUpdatedAt:normalized(metadata.sourceUpdatedAt),completedAt:normalized(metadata.completedAt),memoryIndexSourceUpdatedAt:normalized(index.sourceUpdatedAt)};
 }
 export function summaryIndex(title: string, content: string) {
-  // Organization conclusions are authored documents, not capture prompts. Keep
-  // meaningful headings and bullets instead of applying capture-only heuristics.
   const lines = content.split(/\r?\n/u).map(line => line
     .replace(/^\s{0,3}(?:#{1,6}\s*|>\s*|[-+*]\s+|\d+[.)]\s+)/u, '')
     .replace(/!?\[([^\]]*)\]\([^)]*\)/gu, '$1').replace(/[`*_~]/gu, '').trim())
@@ -82,8 +79,6 @@ export async function verifiedCaptureVariant(content:string, metadata:ObjectValu
   }
 }
 
-// 走査位置は (created_at,id) のJSONをbase64urlにした不透明トークンとして返す。
-// シェル引数で安全に渡せる文字だけを使い、内容はサーバー側で厳密に検証する。
 export function encodeRangeCursor(position:[string,string]):string {
   const bytes=new TextEncoder().encode(JSON.stringify(position));
   let binary='';for(const byte of bytes)binary+=String.fromCharCode(byte);
@@ -99,27 +94,20 @@ export function decodeRangeCursor(value:unknown):[string,string] {
   return fail('Invalid rangeCursor');
 }
 
-// ---- prepare / commit / captureGroup から取り出した検証と判定 ----
-
-// capture key の末尾2要素（part とハッシュ）を除いた、グループを識別する接頭辞。
 export const capturePrefixOf=(key:string):string=>key.split(':').slice(0,-2).join(':');
 
 export function prepareRequest(body: ObjectValue): {requested?: string[]; days?: number; rangeStart?: [string,string]} {
   if (Object.keys(body).some(key=>key!=='sourceIds' && key!=='days' && key!=='rangeCursor')) fail('Unknown prepare field');
   const requested=body.sourceIds===undefined?undefined:list(body.sourceIds,20).map(id=>text(id,64));
   if(requested && (!requested.length || new Set(requested).size!==requested.length))fail('Invalid sourceIds');
-  // days は「直近N日に作成された記憶だけ」を対象にする手動実行用の範囲指定。
-  // sourceIds の対象指定は延期・再試行待ちを迂回するため、併用を拒否する。
   const days=body.days===undefined?undefined:body.days;
   if(days!==undefined && (typeof days!=='number' || !Number.isInteger(days) || days<1 || days>3650))fail('Invalid days');
   if(days!==undefined && requested)fail('days cannot be combined with sourceIds');
-  // rangeCursor は日数指定の走査位置を表す不透明トークン。日数指定なしでは受け付けない。
   if(body.rangeCursor!==undefined && days===undefined)fail('rangeCursor requires days');
   const rangeStart=body.rangeCursor===undefined?undefined:decodeRangeCursor(body.rangeCursor);
   return {requested,days:days as number|undefined,rangeStart};
 }
 
-// captureGroup の入口検査。グループの識別子（接頭辞）を返し、未対応・不一致は 409 で拒否する。
 export function captureGroupPrefix(metadata: ObjectValue): string {
   const key = typeof metadata.captureKey === 'string' ? metadata.captureKey : '';
   const prefix = capturePrefixOf(key);
@@ -135,18 +123,15 @@ export function captureGroupPrefix(metadata: ObjectValue): string {
   return prefix;
 }
 
-// 発見中に見つけた同じ prefix の部品が、グループの期待と食い違うか。
 export function capturePartDisagrees(metadata: ObjectValue, captureKey: string, expectedParts: number): boolean {
   return metadata.parts!==expectedParts || !Number.isInteger(metadata.part) || Number(metadata.part)<1 || Number(metadata.part)>expectedParts
     || captureKey.split(':').at(-2)!==String(metadata.part) || !captureKey.split(':').at(-1);
 }
 
-// 通常の（グループ化されない）読み取りで、複数部品の capture が続きを持つか。
 export function captureContinuation(metadata: ObjectValue): {capture?: {prefix: string; parts: number}; completeCapture: boolean} {
   if (!nativeCaptureIdentity(metadata) || !(Number(metadata.parts) > 1)) return {completeCapture: true};
   const prefix = capturePrefixOf(typeof metadata.captureKey === 'string' ? metadata.captureKey : '');
   if (!prefix || prefix.length > 1024 || !Number.isInteger(metadata.parts) || Number(metadata.parts) > 10000) return {completeCapture: false};
-  // Group continuation must read every part before publication.
   return {capture: {prefix, parts: Number(metadata.parts)}, completeCapture: false};
 }
 
@@ -160,7 +145,6 @@ export function sourceDeferReason(facts: DeferFacts): string | undefined {
   return undefined;
 }
 
-// 応答が1MiBに達する間、候補→余分な source の順に末尾から削る（配列を直接変更する）。
 export function trimToByteBound(response: object, candidates: unknown[], sources: unknown[]): void {
   while (new TextEncoder().encode(JSON.stringify(response)).byteLength >= 1024 * 1024) {
     if (candidates.length) candidates.pop();
@@ -169,7 +153,6 @@ export function trimToByteBound(response: object, candidates: unknown[], sources
   }
 }
 
-// 検索語が topics か「題名+本文」に含まれるか。語が空なら常に一致する。
 export function summaryMatches(query: string, metadata: ObjectValue, content: string): boolean {
   if (!query) return true;
   const needle = query.normalize('NFKC').toLowerCase();
@@ -177,7 +160,6 @@ export function summaryMatches(query: string, metadata: ObjectValue, content: st
   return !!topics?.includes(needle) || `${metadata.title ?? ''}\n${content}`.normalize('NFKC').toLowerCase().includes(needle);
 }
 
-// commit の group 継続（partial / deferred）の検証。status と memo を返す。
 export function groupProgress(phase: string, body: ObjectValue): {status: string; memo: string} {
   if(phase==='active')fail('A completed capture group cannot accept continuation or deferred progress');
   const progress=object(body.groupProgress);
@@ -191,14 +173,12 @@ export function groupProgress(phase: string, body: ObjectValue): {status: string
   return {status,memo};
 }
 
-// 要約の topic の正規化と検証。
 export function summaryTopic(value: unknown): string {
   const topic = text(value, 80).normalize('NFKC').trim().replace(/\s+/gu, ' ');
   if (!topic || topic.length > 80 || /[\u0000-\u001f\u007f]/u.test(topic) || topic.toLowerCase() === '__unclassified__') fail('Invalid summary topic');
   return topic;
 }
 
-// organization の要求本文を最大128000バイトまで読み、JSONオブジェクトとして返す。
 export async function readOrganizationBody(request: Request): Promise<ObjectValue> {
   const reader = request.body?.getReader();
   const chunks: Uint8Array[] = [];
@@ -215,6 +195,5 @@ export async function readOrganizationBody(request: Request): Promise<ObjectValu
   const bytes = new Uint8Array(size);
   let offset = 0;
   for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
-  const raw = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-  try { return object(JSON.parse(raw)); } catch { return fail('Invalid organization JSON'); }
+  try { return object(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))); } catch { return fail('Invalid organization JSON'); }
 }

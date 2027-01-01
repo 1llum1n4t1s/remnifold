@@ -1,4 +1,3 @@
-// Public DTO expectations are built from fixture inputs, never the production display helpers.
 export function utf16Prefix(text,limit){let result='';for(const scalar of text){if(result.length+scalar.length>limit)break;result+=scalar}return result}
 export function shortSummary(text,limit=300){return text.length<=limit?text:utf16Prefix(text,limit)+'…'}
 export function provenanceOf(record){return {containerTag:record.containerTag,...(typeof record.metadata.sm_project_id==='string'?{projectId:record.metadata.sm_project_id}:{}),...(typeof record.metadata.filepath==='string'?{filepath:record.metadata.filepath}:{})}}

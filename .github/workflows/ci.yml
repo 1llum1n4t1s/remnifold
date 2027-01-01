@@ -2,12 +2,8 @@ name: CI
 
 on:
   push:
-    # Dependabot の PR は別の検証 workflow で扱う。
     branches-ignore:
       - 'dependabot/**'
-    # 版タグ v<x.y.z> の push では、全ターゲットのパッケージ作成と updater-test を事後確認として走らせる
-    # （配信の関門 wait-main-ci.sh が待つのは main の run で、タグの run の成否は待たない）。
-    # strict の公開（release/*）は 1.0.32 で凍結済みで、タグでは publish-r2 もステージも動かない。
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
   pull_request:
@@ -16,11 +12,6 @@ on:
 permissions:
   contents: read
 
-# 同じ ref へ続けて push したとき、古い run を取り消して最新だけを検証する。
-# main・release/*・版タグは取り消さない。main は版タグの配信ゲート（wait-main-ci.sh）が同じコミットの run の成功を待つため、
-# 待機中（pending）の run が新しい push に置き換えられて消えないよう、group をコミット単位にする。
-# group に event_name を入れるのは、同じ SHA の手動実行・タグ・PR の run が、待機中の main の push の run を
-# 同じ group に入れて取り消してしまい、ゲートが待つ run を失わせるのを防ぐため。
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) && github.sha || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/') && !startsWith(github.ref, 'refs/tags/') }}
@@ -28,9 +19,6 @@ concurrency:
 jobs:
   native-package:
     name: native-package (${{ matrix.target }})
-    # 全ターゲットのパッケージ作成・検証・updater-test は重い（数分から10分近く）ので、main や feature ブランチの
-    # push では走らせず、速い検査（server-contracts・windows-native-contracts・windows-client-contracts）だけにする。
-    # 走るのは PR・手動実行・release/* の push・版タグの push のとき。
     if: ${{ github.event_name != 'push' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/tags/v') }}
     strategy:
       fail-fast: false
@@ -47,8 +35,6 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
-    # Environment deployment-branch policies are the credential boundary. Only
-    # these environments own R2 secrets; validation has no distribution secrets.
     environment:
       name: ${{ github.event_name == 'push' && github.repository == '1llum1n4t1s/remnifold' && github.workflow_ref == format('{0}/.github/workflows/ci.yml@{1}', github.repository, github.ref) && startsWith(github.ref, 'refs/heads/release/') && 'r2-staging' || 'validation' }}
     timeout-minutes: 90
@@ -57,8 +43,6 @@ jobs:
         shell: bash
     env:
       CI_TARGET: ${{ matrix.target }}
-    # Each matrix job produces only its own key. GitHub merges unique names;
-    # a shared output name would be overwritten by the last finishing target.
     outputs:
       windows_x64: ${{ steps.stage.outputs.windows_x64 }}
       macos_arm64: ${{ steps.stage.outputs.macos_arm64 }}
@@ -85,18 +69,14 @@ jobs:
           git checkout --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - name: Install locked Rust toolchain
-        # Bootstrap uses the hosted runner's managed TEMP until isolation is configured.
-        run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
+        run: rustup toolchain install 1.101.0 --profile minimal && rustup default 1.101.0
       - name: Assert the runner builds the matrix target natively
-        # matrix の runs-on の取り違え（例: ARM ランナーで x64 を作る）を、ビルド前に失敗させて防ぐ。
         run: |
           set -euo pipefail
           test "$(rustc -vV | sed -n 's/^host: //p')" = "$CI_TARGET"
       - name: Configure isolated output directories
         run: |
           set -euo pipefail
-          # 全 OS で $RUNNER_TEMP 配下に run/attempt/target 別の作業ルートを置く。特定のドライブやフォルダは前提にしない。
-          # Windows は後段のパス比較と揃えるため、cygpath -m で区切りを / にした絶対パスへ変える。
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             temp="$(cygpath -m "$RUNNER_TEMP")"
             workspace="$(cygpath -m "$GITHUB_WORKSPACE")"
@@ -107,13 +87,10 @@ jobs:
             executable=
           fi
           root="$temp/remnifold-ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$CI_TARGET"
-          # release 以外の run は、rust-cache が復元・保存する固定パスの target を使う（キャッシュのキーに
-          # CARGO_TARGET_DIR が入るため、run 別のパスでは一致しない）。release の run はキャッシュを使わず、
-          # 従来どおり run/attempt 別の build を使う。
           build="$root/build"
           if [[ "$GITHUB_REF" != refs/heads/release/* ]]; then build="$workspace/target"; fi
           export CI_ROOT="$root"
-          rustup run 1.100.1 rustc --edition 2024 dev/src/ci_runner.rs -o "$RUNNER_TEMP/remnifold-ci-paths.exe"
+          rustup run 1.101.0 rustc --edition 2024 dev/src/ci_runner.rs -o "$RUNNER_TEMP/remnifold-ci-paths.exe"
           "$RUNNER_TEMP/remnifold-ci-paths.exe" ensure-directory "$root"
           mkdir -p "$root/tmp" "$root/tools" "$root/validation" "$root/guard"
           {
@@ -151,20 +128,19 @@ jobs:
           if REMNIFOLD_NODE_GUARD_CANARY=1 node --version; then exit 1; else test "$?" = 91; fi
           printf '%s/guard\n' "$CI_ROOT" >> "$GITHUB_PATH"
           printf 'REMNIFOLD_NODE_GUARD_READY=1\n' >> "$GITHUB_ENV"
-      # 型チェックとテストは server-contracts / windows-native-contracts / windows-client-contracts の3 job へ分けて並列に走らせる。
-      # ここには公開する実アーカイブの作成・検証・updater-test とステージだけを残す（package の build.rs が
-      # esbuild を使うため prepare も残す）。公開は publish-r2 の needs で全 job の成功に縛る。
-      # Cargo のキャッシュ（SHA 固定の rust-cache）は release 以外の run の Windows 要素だけで使う。release の run は
-      # ステージ用の資格情報を持つため Action を実行しない。保存は main の run だけが行う。
       - name: Restore Cargo cache outside release runs
-        if: ${{ matrix.target == 'x86_64-pc-windows-msvc' && !startsWith(github.ref, 'refs/heads/release/') }}
+        if: ${{ (matrix.target == 'x86_64-pc-windows-msvc' || matrix.target == 'x86_64-unknown-linux-gnu') && !startsWith(github.ref, 'refs/heads/release/') }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: ${{ matrix.target == 'x86_64-pc-windows-msvc' && 'contracts-windows-x64' || 'contracts-linux-x64' }}
           workspaces: '. -> target'
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Prepare pinned native build tools
         run: cargo xtask prepare
       - name: Build native consumer archive
+        env:
+          CARGO_PROFILE_RELEASE_LTO: ${{ github.event_name == 'push' && 'thin' || 'off' }}
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ github.event_name == 'push' && '1' || '16' }}
         run: cargo xtask package --target "$CI_TARGET" --source-commit "$GITHUB_SHA"
       - name: Verify final native archive before publication
         run: cargo xtask verify --target "$CI_TARGET" --binary "$REMNIFOLD_PACKAGE_BINARY" --archive "$GITHUB_WORKSPACE/dist/remnifold-$CI_TARGET.tar.gz" --source-commit "$GITHUB_SHA"
@@ -209,11 +185,6 @@ jobs:
           set -euo pipefail
           cargo xtask r2-stage --target "$CI_TARGET" --archive "$GITHUB_WORKSPACE/dist/remnifold-$CI_TARGET.tar.gz" --binary "$REMNIFOLD_PACKAGE_BINARY" --source-commit "$GITHUB_SHA" --apply
 
-  # 速い検査の3 job（server-contracts・windows-native-contracts・windows-client-contracts）は、main を含む全 event で
-  # 走る（job に if を書かない）。配布の資格情報を持たない検証専用 job で、Environment を選ばず、読み取り権限だけで動く。
-  # matrix を使わず runs-on を直接書く（native-package の4件の数え方と job 名を変えないため）。
-  #
-  # Worker の型チェックと real-workerd のサーバーテスト（バッチ単位で並列に走る）。workerd は Linux でも同じ pin を使う。
   server-contracts:
     name: server-contracts
     runs-on: ubuntu-24.04
@@ -246,18 +217,16 @@ jobs:
           git checkout --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - name: Install locked Rust toolchain
-        run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
+        run: rustup toolchain install 1.101.0 --profile minimal && rustup default 1.101.0
       - name: Configure isolated output directories
         run: |
           set -euo pipefail
-          # native-package と同じく $RUNNER_TEMP 配下に run/attempt/job 別の作業ルートを置く。
           temp="$RUNNER_TEMP"
           root="$temp/remnifold-ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$CI_LABEL"
-          # release 以外の run は rust-cache の固定パスの target を使う（native-package と同じ理由）。
           build="$root/build"
           if [[ "$GITHUB_REF" != refs/heads/release/* ]]; then build="$GITHUB_WORKSPACE/target"; fi
           export CI_ROOT="$root"
-          rustup run 1.100.1 rustc --edition 2024 dev/src/ci_runner.rs -o "$RUNNER_TEMP/remnifold-ci-paths.exe"
+          rustup run 1.101.0 rustc --edition 2024 dev/src/ci_runner.rs -o "$RUNNER_TEMP/remnifold-ci-paths.exe"
           "$RUNNER_TEMP/remnifold-ci-paths.exe" ensure-directory "$root"
           mkdir -p "$root/tmp" "$root/tools" "$root/validation" "$root/guard"
           {
@@ -291,11 +260,11 @@ jobs:
           if REMNIFOLD_NODE_GUARD_CANARY=1 node --version; then exit 1; else test "$?" = 91; fi
           printf '%s/guard\n' "$CI_ROOT" >> "$GITHUB_PATH"
           printf 'REMNIFOLD_NODE_GUARD_READY=1\n' >> "$GITHUB_ENV"
-      # Cargo のキャッシュ（SHA 固定の rust-cache）。release の run では使わず、保存は main の run だけ。
       - name: Restore Cargo cache outside release runs
         if: ${{ !startsWith(github.ref, 'refs/heads/release/') }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: contracts-linux-x64
           workspaces: '. -> target'
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Type-check Worker source
@@ -326,7 +295,6 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 
-  # native のテスト（cargo test --workspace と、開発用の契約テスト）。server-contracts と同じく、資格情報を持たない検証専用 job。
   windows-native-contracts:
     name: windows-native-contracts
     runs-on: windows-latest
@@ -359,18 +327,16 @@ jobs:
           git checkout --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - name: Install locked Rust toolchain
-        run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
+        run: rustup toolchain install 1.101.0 --profile minimal && rustup default 1.101.0
       - name: Configure isolated output directories
         run: |
           set -euo pipefail
-          # native-package と同じく $RUNNER_TEMP 配下に run/attempt/job 別の作業ルートを置く。
           temp="$(cygpath -m "$RUNNER_TEMP")"
           root="$temp/remnifold-ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$CI_LABEL"
-          # release 以外の run は rust-cache の固定パスの target を使う（native-package と同じ理由）。
           build="$root/build"
           if [[ "$GITHUB_REF" != refs/heads/release/* ]]; then build="$(cygpath -m "$GITHUB_WORKSPACE")/target"; fi
           export CI_ROOT="$root"
-          rustup run 1.100.1 rustc --edition 2024 dev/src/ci_runner.rs -o "$RUNNER_TEMP/remnifold-ci-paths.exe"
+          rustup run 1.101.0 rustc --edition 2024 dev/src/ci_runner.rs -o "$RUNNER_TEMP/remnifold-ci-paths.exe"
           "$RUNNER_TEMP/remnifold-ci-paths.exe" ensure-directory "$root"
           mkdir -p "$root/tmp" "$root/tools" "$root/validation" "$root/guard"
           {
@@ -404,11 +370,11 @@ jobs:
           if REMNIFOLD_NODE_GUARD_CANARY=1 node --version; then exit 1; else test "$?" = 91; fi
           printf '%s/guard\n' "$CI_ROOT" >> "$GITHUB_PATH"
           printf 'REMNIFOLD_NODE_GUARD_READY=1\n' >> "$GITHUB_ENV"
-      # Cargo のキャッシュ（SHA 固定の rust-cache）。release の run では使わず、保存は main の run だけ。
       - name: Restore Cargo cache outside release runs
         if: ${{ !startsWith(github.ref, 'refs/heads/release/') }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: contracts-windows-x64
           workspaces: '. -> target'
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test native runtime and development contracts
@@ -435,7 +401,6 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 
-  # ネイティブクライアントの E2E（capture・recall・ranking）。windows-native-contracts と並列に走る検証専用 job。
   windows-client-contracts:
     name: windows-client-contracts
     runs-on: windows-latest
@@ -468,18 +433,16 @@ jobs:
           git checkout --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - name: Install locked Rust toolchain
-        run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
+        run: rustup toolchain install 1.101.0 --profile minimal && rustup default 1.101.0
       - name: Configure isolated output directories
         run: |
           set -euo pipefail
-          # native-package と同じく $RUNNER_TEMP 配下に run/attempt/job 別の作業ルートを置く。
           temp="$(cygpath -m "$RUNNER_TEMP")"
           root="$temp/remnifold-ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$CI_LABEL"
-          # release 以外の run は rust-cache の固定パスの target を使う（native-package と同じ理由）。
           build="$root/build"
           if [[ "$GITHUB_REF" != refs/heads/release/* ]]; then build="$(cygpath -m "$GITHUB_WORKSPACE")/target"; fi
           export CI_ROOT="$root"
-          rustup run 1.100.1 rustc --edition 2024 dev/src/ci_runner.rs -o "$RUNNER_TEMP/remnifold-ci-paths.exe"
+          rustup run 1.101.0 rustc --edition 2024 dev/src/ci_runner.rs -o "$RUNNER_TEMP/remnifold-ci-paths.exe"
           "$RUNNER_TEMP/remnifold-ci-paths.exe" ensure-directory "$root"
           mkdir -p "$root/tmp" "$root/tools" "$root/validation" "$root/guard"
           {
@@ -513,7 +476,6 @@ jobs:
           if REMNIFOLD_NODE_GUARD_CANARY=1 node --version; then exit 1; else test "$?" = 91; fi
           printf '%s/guard\n' "$CI_ROOT" >> "$GITHUB_PATH"
           printf 'REMNIFOLD_NODE_GUARD_READY=1\n' >> "$GITHUB_ENV"
-      # Cargo のキャッシュ（SHA 固定の rust-cache）。release の run では使わず、保存は main の run だけ。
       - name: Restore Cargo cache outside release runs
         if: ${{ !startsWith(github.ref, 'refs/heads/release/') }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -544,8 +506,6 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 
-  # 公開は検証 job の全成功を条件にする。needs に publish-r2 以外の全 job を並べ、if で各 result を確かめる
-  # （dev/src/ci.rs の契約テストが漏れを検査する。漏れるとテスト失敗のまま公開され得るため）。
   publish-r2:
     name: publish-r2
     needs:
@@ -604,7 +564,7 @@ jobs:
             printf 'TEMP=%s/tmp\nTMP=%s/tmp\nTMPDIR=%s/tmp\n' "$root" "$root" "$root"
           } >> "$GITHUB_ENV"
       - name: Install locked Rust toolchain
-        run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
+        run: rustup toolchain install 1.101.0 --profile minimal && rustup default 1.101.0
       - name: Require the release branch to match package version
         run: cargo xtask ci-release-branch
       - name: Verify all staged targets and publish immutable R2 release

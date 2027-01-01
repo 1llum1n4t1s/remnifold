@@ -1,8 +1,8 @@
 import test, { assert } from "./support/test.mjs";
 import { projectTextSlice, requestProjectionEdits } from "../src/shared/request-projection.ts";
 
-const SKILL = "<skill><name>foo</name><path>/p</path></skill>"; // 46 code units
-const BROWSER = '<in-app-browser-context source="ambient-ui-state">x</in-app-browser-context>'; // 76 code units
+const SKILL = "<skill><name>foo</name><path>/p</path></skill>";
+const BROWSER = '<in-app-browser-context source="ambient-ui-state">x</in-app-browser-context>';
 
 test("requestProjectionEdits: an empty value", () => {
   assert.deepEqual(requestProjectionEdits(""), []);

@@ -53,7 +53,6 @@ impl WorkerFixture {
             bail!("refusing cleanup outside owned invocation state")
         }
         fs::remove_dir_all(&state).context("clean completed invocation SQLite state")?;
-        // Successful output keeps diagnostics and reports; generated modules are reproducible.
         for name in ["index.js", "observed.ts", "migrations.mjs", "worker.capnp"] {
             let path = self.output_dir.join(name);
             let metadata = fs::symlink_metadata(&path)?;
@@ -168,9 +167,6 @@ pub fn start_fixture(repo: &Path, tools: &Toolchain, work: &Path) -> Result<Work
         };
         observed.insert_str(brace, &format!(" fixtureCounts.{counter}++;\n"));
     }
-    // 計数の差し込み先が実装から消えると、その計数は常に0のままになり検査が黙って無効化される。
-    // 以前は消えた比較ループの計数（rowComparisons）が失敗し得ない検査として残っていたため、
-    // 差し込み先が見つからなければハーネスの準備段階で失敗させる。
     for (anchor, instrumented) in [
         (
             "text.toLowerCase()",
@@ -241,75 +237,106 @@ const crypto={randomUUID:()=>"00000000-0000-4000-8000-"+String(++fixtureSequence
             String::from_utf8_lossy(&output.stderr)
         )
     }
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let port = listener.local_addr()?.port();
-    drop(listener);
+    let wrangler = fs::read_to_string(repo.join("server/wrangler.example.jsonc"))?;
+    let compatibility_date = compatibility_date(&wrangler)?;
     let disk = work.join("s").to_string_lossy().replace('\\', "/");
     let namespace = "tests";
-    let config = format!(
-        r#"using Workerd = import "/workerd/workerd.capnp";
+    let spawn = |port: u16| -> Result<Child> {
+        let config = format!(
+            r#"using Workerd = import "/workerd/workerd.capnp";
 const config :Workerd.Config = (
  services = [(name = "main", worker = .worker), (name = "do-files", disk = (path = {disk:?}, writable = true))],
  sockets = [(name = "http", address = "127.0.0.1:{port}", http = (), service = "main")]);
 const worker :Workerd.Worker = (
- modules = [(name = "index.js", esModule = embed "index.js")], compatibilityDate = "2026-11-02",
+ modules = [(name = "index.js", esModule = embed "index.js")], compatibilityDate = "{compatibility_date}",
  bindings = [(name = "DB", durableObjectNamespace = "TestDatabase")],
  durableObjectNamespaces = [(className = "TestDatabase", uniqueKey = "{namespace}", enableSql = true, preventEviction = true)],
  durableObjectStorage = (localDisk = "do-files"));
 "#
-    );
-    fs::write(work.join("worker.capnp"), config)?;
-    let stdout = fs::File::create(work.join("workerd.stdout.log"))?;
-    let stderr = fs::File::create(work.join("workerd.stderr.log"))?;
-    let mut worker_command = Command::new(&tools.workerd);
-    worker_command
-        .arg("serve")
-        .arg(work.join("worker.capnp"))
-        .env("TEMP", work.join("tmp"))
-        .env("TMP", work.join("tmp"))
-        .env("TMPDIR", work.join("tmp"))
-        .stdout(Stdio::from(stdout))
-        .stderr(Stdio::from(stderr));
-    // ローカルfixtureの制御・実行は利用者の外部プロキシを継承しない。
-    for (name, _) in std::env::vars_os() {
-        if matches!(
-            name.to_string_lossy().to_ascii_lowercase().as_str(),
-            "http_proxy" | "https_proxy" | "all_proxy" | "no_proxy"
-        ) {
-            worker_command.env_remove(name);
+        );
+        fs::write(work.join("worker.capnp"), config)?;
+        let stdout = fs::File::create(work.join("workerd.stdout.log"))?;
+        let stderr = fs::File::create(work.join("workerd.stderr.log"))?;
+        let mut worker_command = Command::new(&tools.workerd);
+        worker_command
+            .arg("serve")
+            .arg(work.join("worker.capnp"))
+            .env("TEMP", work.join("tmp"))
+            .env("TMP", work.join("tmp"))
+            .env("TMPDIR", work.join("tmp"))
+            .stdout(Stdio::from(stdout))
+            .stderr(Stdio::from(stderr));
+        for (name, _) in std::env::vars_os() {
+            if matches!(
+                name.to_string_lossy().to_ascii_lowercase().as_str(),
+                "http_proxy" | "https_proxy" | "all_proxy" | "no_proxy"
+            ) {
+                worker_command.env_remove(name);
+            }
         }
-    }
-    let child = worker_command.spawn()?;
-    let mut fixture = WorkerFixture {
-        base_url: format!("http://127.0.0.1:{port}"),
-        output_dir: output_dir.clone(),
-        child,
+        Ok(worker_command.spawn()?)
     };
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(2))
         .build()?;
-    let start = Instant::now();
+    let free_port = || -> Result<u16> {
+        Ok(std::net::TcpListener::bind("127.0.0.1:0")?
+            .local_addr()?
+            .port())
+    };
+    let (child, port) =
+        start_until_healthy(&client, free_port, spawn, &work.join("workerd.stderr.log"))?;
+    Ok(WorkerFixture {
+        base_url: format!("http://127.0.0.1:{port}"),
+        output_dir: output_dir.clone(),
+        child,
+    })
+}
+fn compatibility_date(wrangler: &str) -> Result<&str> {
+    wrangler
+        .split_once("\"compatibility_date\"")
+        .and_then(|(_, rest)| rest.split('"').nth(1))
+        .context("compatibility_date is missing from wrangler.example.jsonc")
+}
+const START_ATTEMPTS: usize = 3;
+fn start_until_healthy(
+    client: &reqwest::blocking::Client,
+    mut next_port: impl FnMut() -> Result<u16>,
+    mut spawn: impl FnMut(u16) -> Result<Child>,
+    log: &Path,
+) -> Result<(Child, u16)> {
+    let mut attempt = 1;
     loop {
-        if let Some(status) = fixture.child.try_wait()? {
-            bail!(
-                "workerd exited {status}; see {}",
-                work.join("workerd.stderr.log").display()
-            )
-        }
-        if let Ok(r) = client.get(format!("{}/__health", fixture.base_url)).send() {
-            if r.status().is_success() {
-                return Ok(fixture);
+        let port = next_port()?;
+        let mut child = spawn(port)?;
+        let health = format!("http://127.0.0.1:{port}/__health");
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
             }
-        }
-        if start.elapsed() > Duration::from_secs(30) {
-            bail!("workerd startup exceeded 30 seconds")
+            if client
+                .get(&health)
+                .send()
+                .is_ok_and(|r| r.status().is_success())
+            {
+                return Ok((child, port));
+            }
+            if start.elapsed() > Duration::from_secs(30) {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("workerd startup exceeded 30 seconds")
+            };
+            std::thread::sleep(Duration::from_millis(20));
         };
-        std::thread::sleep(Duration::from_millis(100));
+        if attempt == START_ATTEMPTS {
+            bail!("workerd exited {status}; see {}", log.display())
+        }
+        attempt += 1;
     }
 }
-// 各caseのSQLite/WAL/SHMを開いたまま蓄積しない。Macの既定FD上限256でも余裕を残す。
-const MAX_CASES_PER_WORKER: usize = 48;
+const MAX_CASES_PER_WORKER: usize = if cfg!(target_os = "macos") { 48 } else { 128 };
 fn finish_batch(
     fixture: &mut WorkerFixture,
     first: usize,
@@ -339,8 +366,6 @@ struct BatchOutcome {
     failed: usize,
     state: Value,
 }
-// 1 バッチ分（連続する case）を、そのバッチ専用の workerd で順に実行する。同じ workerd へ並行してリクエストしない
-// （isolate 内の計測・console 差し替えが共有されるため）。
 fn run_batch(
     mut fixture: WorkerFixture,
     client: &reqwest::blocking::Client,
@@ -393,8 +418,6 @@ pub fn run(repo: &Path, tools: &Toolchain, work: &Path) -> Result<()> {
     let parallel_workers = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(batches.len());
-    // バッチ単位で並列に走らせる。workerd の起動（ポートの確保から /__health の応答まで）は 1 本ずつにして、
-    // 確保して手放したポートを別の fixture と取り合わない。
     let start_lock = std::sync::Mutex::new(());
     let first_fixture = std::sync::Mutex::new(Some(first_fixture));
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -450,7 +473,6 @@ pub fn run(repo: &Path, tools: &Toolchain, work: &Path) -> Result<()> {
     if let Some(error) = error {
         return Err(error);
     }
-    // case の並びは従来どおり（バッチ順・バッチ内の順）で報告する。
     outcomes.sort_by_key(|outcome| outcome.0);
     let mut results = Vec::new();
     let mut failed = 0;
@@ -492,4 +514,52 @@ pub fn run(repo: &Path, tools: &Toolchain, work: &Path) -> Result<()> {
         bail!("{failed} server contract cases failed; see server-validation.json")
     };
     Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_child_that_exits_before_health_is_restarted_on_another_port() {
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let healthy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy_port = busy.local_addr().unwrap().port();
+        let healthy_port = healthy.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = healthy.accept().unwrap();
+            let mut request = [0; 1024];
+            let _ = std::io::Read::read(&mut stream, &mut request);
+            let _ = std::io::Write::write_all(
+                &mut stream,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        });
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(200))
+            .build()
+            .unwrap();
+        let mut ports = [busy_port, healthy_port].into_iter();
+        let (mut child, port) = start_until_healthy(
+            &client,
+            || Ok(ports.next().unwrap()),
+            |port| {
+                let args: &[&str] = if port == busy_port {
+                    &["--version"]
+                } else {
+                    &["hash-object", "--stdin"]
+                };
+                Ok(Command::new("git")
+                    .args(args)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .spawn()?)
+            },
+            Path::new("unused"),
+        )
+        .unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(port, healthy_port);
+    }
 }

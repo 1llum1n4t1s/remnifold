@@ -1,16 +1,8 @@
-// 直近タスク一覧の D1 負荷と過負荷時の応答を確認する。
-// - 通常のページでは全件走査の文を1回だけ実行し、総数は同じ走査の窓関数から得る。
-// - 範囲外のページだけ従来の件数文で総数を補い、総数・並びは従来の定義と一致させる。
-// - D1 の過負荷エラーは再試行可能な 503 + Retry-After にし、それ以外は従来どおり 500 にする。
-// ローカルの node:sqlite では D1 の過負荷そのものは再現できないため、公式の過負荷文言を投げる DB で代替する。
 import test, {assert} from './support/test.mjs';
 import {fixture} from './worker-fixture.mjs';
 import worker from '../src/index.ts';
 import {beforeRecentStatement, insertBoundary} from './search-projection.test.mjs';
 
-// 直近作業の文（射影テーブルを読む新しい文）を、変更前の本番 SQL（search-projection.test.mjs に固定）と同じ束縛値で実行し、
-// 行の並び・総数が完全に一致し、読み取り行数が変更前以下で、対象行数＋上限の定数倍以内であること、
-// 候補を部分索引だけで作る（memories を全走査しない）ことを確かめる。
 function compareRecent(f, statements, label) {
   const results = [];
   for (const { sql, values } of statements) {
@@ -33,7 +25,6 @@ function compareRecent(f, statements, label) {
 const capture = (sessionId, date, extra = {}) => ({ type: 'conversation', sessionId, captureVersion: 2, turn: 1, part: 1, parts: 1,
   sm_project_id: 'load-project', sourceTimestamp: date, ...extra });
 
-// 変更前と同じ定義で、除外セッション以外のタスク群の数を直接数える。
 const legacyTotal = (db, exclude) => db.prepare(`SELECT COUNT(*) AS total FROM (SELECT 1 FROM memories AS m
   WHERE m.is_forgotten = 0 AND json_extract(m.metadata_json, '$.memoryIndex.recallable') IS NOT 0
     AND json_extract(m.metadata_json, '$.sm_consolidation') IS NOT 1 AND json_extract(m.metadata_json, '$.type') = 'conversation'
@@ -69,13 +60,10 @@ test('recent tasks use one grouped scan per page and keep totals for every page'
       assert.equal(response.status, 200, JSON.stringify(response.body));
       assert.equal(response.body.documents.length, expectedDocuments);
       assert.equal(response.body.pagination.totalItems, legacyTotal(f.db, body.excludeSessionId));
-      // 行がある頁は走査1回、範囲外の頁だけ件数文を追加で1回実行する。
       assert.equal(scans().length, expectedDocuments ? 1 : 2, scans().join('\n---\n'));
       for (const document of response.body.documents) assert.equal(document.recent_total, undefined);
-      // 変更前の文と並び・総数・読み取り行数を比べる。読み取りは対象行（16行）＋上限の定数倍以内。
       for (const result of compareRecent(f, statements, JSON.stringify(body))) console.log(JSON.stringify({ event: 'recent_rows_read', body, ...result }));
     }
-    // 頁をまたいだ並びが重複・欠落なく、新しいタスク順であることを確認する。
     const seen = [];
     for (let page = 1; page <= 3; page++) {
       const response = await f.api('/v3/documents/list', { projection: 'index', recentTasks: true, page, limit: 2, excludeSessionId: 'current' });
@@ -107,7 +95,6 @@ test('D1 overload errors become a retryable 503 while other failures stay redact
         assert.equal(overloaded.retryAfter, '10');
         assert.ok(!overloaded.text.includes('task_rank') && !overloaded.text.includes('D1_ERROR'), overloaded.text);
       }
-      // cause に包まれた過負荷も 503 にする。
       f.DB.hooks.all = (sql) => { if (sql.includes('task_rank')) throw new Error('wrapped', { cause: new Error('D1 DB is overloaded. Too many requests queued.') }); };
       assert.equal((await call()).status, 503);
       f.DB.hooks.all = (sql) => { if (sql.includes('task_rank')) throw new Error('D1_ERROR: no such column: secret_bind_value'); };
@@ -119,9 +106,6 @@ test('D1 overload errors become a retryable 503 while other failures stay redact
   } finally { f.DB.hooks.all = undefined; await f.drain(); }
 });
 
-// 境界データ（空白だけ・数値の sessionId、空白の sm_project_id、real/text の turn・part、不正な日付・タイムゾーン付き日付・
-// 非文字列の日付、チェックポイント、想起除外、忘却行）を含む状態で、全頁・除外あり/なし・範囲外・enrichmentEligible の
-// どの組み合わせでも、変更前の文と並び・総数が完全に一致すること。
 test('recent tasks over boundary data match the pre-projection statements on every page', async () => {
   const f = fixture();
   try {

@@ -4,7 +4,6 @@ import { handleMcpRequest } from "../src/mcp.ts";
 const API_KEY = "k-secret-value";
 const INSTRUCTIONS_LABEL = "<instructions>";
 
-// 内部 API の fake。受け取った要求を記録し、決めた応答を返す。
 function setup({ apiKey = API_KEY, reply = () => Response.json({ ok: true }) } = {}) {
   const calls = [];
   const api = async (request) => {

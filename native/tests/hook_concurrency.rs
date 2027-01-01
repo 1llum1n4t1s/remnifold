@@ -154,7 +154,6 @@ fn serve(mut stream: TcpStream, s: State) {
 fn root() -> PathBuf {
     let root = std::env::temp_dir().join(format!("hook-concurrency-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&root).unwrap();
-    // 既定は今のセッションだけの注入になるため、従来の挙動（他セッションと直近の作業）を明示する。
     fs::write(root.join("remnifold.json"), br#"{"recallMode":"direct","recallScope":"all"}"#).unwrap();
     root
 }
@@ -199,8 +198,6 @@ fn run_concurrently(root: &Path, url: &str, count: usize) -> Vec<(Value, Duratio
 #[test]
 fn concurrent_hooks_share_a_bounded_number_of_api_requests() {
     let server = Throttle::new();
-    // 同時 2 件までしか受け付けない D1 の再現。6 プロセスが同時に起動しても、
-    // プロセス間のスロットで同時数が絞られるため、1 件も 503 に当たらず全員が想起できる。
     server.state.capacity.store(2, Ordering::SeqCst);
     server.state.work_ms.store(250, Ordering::SeqCst);
     let root = root();
@@ -232,7 +229,6 @@ fn concurrent_hooks_share_a_bounded_number_of_api_requests() {
 #[test]
 fn transient_overload_is_retried_within_the_deadline() {
     let server = Throttle::new();
-    // 先頭の 2 要求は 503（Retry-After: 1）。Retry-After が締切に収まるため、その間隔で再試行して成功する。
     server.state.fail_first.store(2, Ordering::SeqCst);
     server.state.retry_after.store(1, Ordering::SeqCst);
     let root = root();
@@ -254,7 +250,6 @@ fn transient_overload_is_retried_within_the_deadline() {
 #[test]
 fn persistent_overload_fails_open_with_a_notice_and_bounded_retries() {
     let server = Throttle::new();
-    // 常に 503 + Retry-After: 10（締切に収まらない固定値）。短いバックオフで有限回だけ試し、通知して続行する。
     server.state.capacity.store(0, Ordering::SeqCst);
     let root = root();
     let (output, elapsed) = hook(&root, &server.url, 0);
@@ -272,7 +267,6 @@ fn persistent_overload_fails_open_with_a_notice_and_bounded_retries() {
         server.state.search_requests.load(Ordering::SeqCst) <= 3,
         "再試行の回数が上限を超えた"
     );
-    // 秘密値（API キー）は通知や出力に現れない。
     assert!(!output.to_string().contains("fixture-secret"));
     let _ = fs::remove_dir_all(&root);
 }

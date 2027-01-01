@@ -16,7 +16,7 @@
 
 ## Setup の隔離検証
 
-`velopack-linux.yml` は x64 と ARM64 でライブラリテスト、clippy のゲート、`RemnifoldVelopackTest` 9.0.0/9.0.1 の梱包と E2E を行う。登録と autostart、2 回目の起動で CLI を呼ばないこと、3 つの同時 `mcp` でダウンロードが 1 回だけであること、使用中の `busy`、誰でも書けるフォルダーの `untrusted`、停止後の適用とバイト列の一致、版だけの登録更新、`uninstall-setup` を確かめる。FUSE がなければ `APPIMAGE_EXTRACT_AND_RUN=1` を使い、R2 には書かない。
+`velopack-linux.yml` は x64 と ARM64 でライブラリテスト、clippy のゲート（ARM64 だけ）、配信ゲート `wait-main-ci.sh` のテスト（x64 だけ）、`RemnifoldVelopackTest` 9.0.0/9.0.1 の梱包と E2E を行う。登録と autostart、2 回目の起動で CLI を呼ばないこと、3 つの同時 `mcp` でダウンロードが 1 回だけであること、使用中の `busy`、誰でも書けるフォルダーの `untrusted`、停止後の適用とバイト列の一致、版だけの登録更新、`uninstall-setup` を確かめる。FUSE がなければ `APPIMAGE_EXTRACT_AND_RUN=1` を使い、R2 には書かない。
 
 隔離検証では、実際の Linux デスクトップの autostart、macOS の `.pkg` postinstall から登録への到達、全ユーザー向け macOS 導入の昇格は未検証である。
 

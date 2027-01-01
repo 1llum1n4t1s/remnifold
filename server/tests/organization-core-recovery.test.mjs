@@ -34,8 +34,6 @@ for(const recursive of [0,1])test(`organization core recovery: shared capture gr
       assert.equal(updated.status,200,`Source PATCH failed in SQL: ${mutationSql}`);
     }
     if(recursive===0) {
-      // B first reopens because S1 failed. Its reset invalidates S2 before C
-      // becomes eligible; active, fully covered C is correctly skipped earlier.
       f.db.prepare("UPDATE memory_organization_lane_cursors SET last_id='group-A' WHERE kind='group'").run();
       f.db.prepare('UPDATE memory_organization_cursor SET next_lane=0').run();
       const reopenedB=await f.api('/v4/organize/prepare',{});assert.equal(reopenedB.status,200,JSON.stringify(reopenedB.body));
@@ -53,8 +51,6 @@ for(const recursive of [0,1])test(`organization core recovery: shared capture gr
       for(const id of originals.D)assert.equal((await f.api(`/v3/documents/${id}`,undefined,'GET')).status,200);
       return;
     }
-    // OFF may leave C active with failed S2 and live S3. Re-discovery must
-    // invalidate all its conclusions before removing any of its dependencies.
     let rebuilt=false;
     for(let run=0;run<24;run++) {
       const prepared=await f.api('/v4/organize/prepare',{});assert.equal(prepared.status,200,JSON.stringify(prepared.body));const b=prepared.body;
@@ -84,8 +80,6 @@ for(const recursive of [0,1])test(`organization core recovery: shared capture gr
   finally{
     await f.drain();
     try{
-      // Product operations and drained background work ran with the requested
-      // setting. DROP-all fixture teardown is outside the product contract.
       f.db.exec('PRAGMA recursive_triggers=OFF');f.db.close();
     }catch(error){throw Error(scenarioError?`Scenario failed: ${scenarioError.stack??scenarioError}; cleanup also failed: ${error.stack??error}`:`Scenario completed; cleanup failed: ${error.stack??error}`);}
   }

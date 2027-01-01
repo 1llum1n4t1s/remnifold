@@ -4,9 +4,7 @@ import { buildMemoryIndex, documentIndex, indexRequestText, matchingTopicTerms, 
 const EVIDENCE = "historical record; inspect the document before relying on it";
 const SKILL = "<skill><name>foo</name><path>/p</path></skill>";
 
-// buildMemoryIndex の戻り値の既定値。テストごとに違う項目だけを重ねる。
 const built = (overrides = {}) => ({ version: 1, title: "保存された記録", description: "", sections: [], recallable: false, sourceKind: "conversation", ...overrides });
-// documentIndex の戻り値の既定値（未定義の項目も含む）。
 const entry = (overrides = {}) => ({
   id: "", containerTag: undefined, topics: [], provenance: undefined,
   version: 1, title: "保存された記録", description: "", sections: [], recallable: false, sourceKind: "historical-document",
@@ -18,8 +16,6 @@ const savedDocument = (memoryIndex, extra = {}) => ({ id: "d", metadata: { memor
 const descriptionOf = (request) => buildMemoryIndex({ request }).description;
 const degradedTitle = (description) => documentIndex(savedDocument({ description, sourceKind: "conversation" })).description;
 const provenanceOf = (document) => documentIndex(document).provenance;
-
-// ---- indexRequestText ----
 
 test("indexRequestText: a plain request", () => {
   assert.equal(indexRequestText("Please fix the build"), "Please fix the build");
@@ -74,13 +70,10 @@ test("indexRequestText: ambient browser state is projected away", () => {
   assert.equal(indexRequestText(text), "a  b");
 });
 
-// 先に別の投影で外側の開始タグが整うブロックは、indexRequestText の2段目だけが除く（デッドコードではない）。
 test("indexRequestText: ambient browser state exposed only after a skill block is projected away", () => {
   const text = 'a <in-app-browser-context <skill x><name>n</name><path>p</path>z</skill> source="ambient-ui-state">x</in-app-browser-context> b';
   assert.equal(indexRequestText(text), "a \n b");
 });
-
-// ---- matchingTopicTerms ----
 
 test("matchingTopicTerms: no terms", () => {
   assert.deepEqual(matchingTopicTerms("React Router", []), []);
@@ -142,8 +135,6 @@ test("matchingTopicTerms: matching terms keep their order and non-matches are dr
   assert.deepEqual(matchingTopicTerms("alpha beta gamma", ["gamma", "delta", "alpha"]), ["gamma", "alpha"]);
 });
 
-// ---- shortText ----
-
 test("shortText: a non-string value", () => {
   assert.equal(shortText(12), "");
 });
@@ -172,8 +163,6 @@ test("shortText: the default limit is 160", () => {
   assert.equal(shortText("x".repeat(161)), `${"x".repeat(159)}…`);
 });
 
-// ---- validDate ----
-
 test("validDate: an ISO timestamp", () => {
   assert.equal(validDate("2026-01-02T03:04:05Z"), "2026-01-02T03:04:05Z");
 });
@@ -189,8 +178,6 @@ test("validDate: a timestamp with an impossible month", () => {
 test("validDate: a non-string value", () => {
   assert.equal(validDate(1767225600000), undefined);
 });
-
-// ---- buildMemoryIndex ----
 
 test("buildMemoryIndex: no input", () => {
   assert.deepEqual(buildMemoryIndex(), built());
@@ -397,8 +384,6 @@ test("buildMemoryIndex: an invalid source timestamp is left out", () => {
   assert.equal(Object.hasOwn(buildMemoryIndex({ request: "r", sourceUpdatedAt: "yesterday" }), "sourceUpdatedAt"), false);
 });
 
-// ---- documentIndex: saved index ----
-
 test("documentIndex: a saved index is rebuilt with its saved sections", () => {
   const document = savedDocument({ title: "Fix login", description: "Please fix the login bug", sourceKind: "conversation", recallable: true, sections: ["A", "B"] });
   assert.deepEqual(documentIndex(document), entry({ id: "d", title: "Fix login", description: "Please fix the login bug", sections: ["A", "B"], recallable: true, sourceKind: "conversation" }));
@@ -500,8 +485,6 @@ test("documentIndex: a degraded description is recovered from memory text when c
 test("documentIndex: a degraded description is recovered from summary text when content and memory are absent", () => {
   assert.equal(documentIndex(savedDocument({ description: "<skill>x" }, { summary: "### User request\nFrom summary" })).description, "From summary");
 });
-
-// ---- documentIndex: unsaved document ----
 
 test("documentIndex: an empty document", () => {
   assert.deepEqual(documentIndex({}), entry());
@@ -608,8 +591,6 @@ test("documentIndex: terms that match no heading keep the whole stored text", ()
   assert.equal(documentIndex({ content }, undefined, ["gamma"]).description, "first");
 });
 
-// ---- documentIndex: source timestamps ----
-
 test("documentIndex: the source timestamp wins over the other metadata dates", () => {
   const metadata = { sourceTimestamp: "2026-01-01T00:00:00Z", sourceUpdatedAt: "2026-02-01T00:00:00Z", completedAt: "2026-03-01T00:00:00Z" };
   assert.equal(documentIndex({ metadata }).sourceUpdatedAt, "2026-01-01T00:00:00Z");
@@ -635,8 +616,6 @@ test("documentIndex: the same updated_at date repeated is still one date", () =>
 test("documentIndex: two different updated_at dates give no original date", () => {
   assert.equal(documentIndex({ content: "updated_at: 2026-04-01T00:00:00Z\nupdated_at: 2026-05-01T00:00:00Z" }).sourceUpdatedAt, undefined);
 });
-
-// ---- documentIndex: identity, container, topics ----
 
 test("documentIndex: a numeric id becomes a string", () => {
   assert.equal(documentIndex({ id: 7 }).id, "7");
@@ -665,8 +644,6 @@ test("documentIndex: a single topic string is used when no topic list exists", (
 test("documentIndex: metadata topics are used last", () => {
   assert.deepEqual(documentIndex({ metadata: { topics: ["y", "y"] } }).topics, ["y"]);
 });
-
-// ---- documentIndex: provenance ----
 
 test("documentIndex: a project name alone", () => {
   assert.deepEqual(provenanceOf({ metadata: { project: " P " } }), { containerTag: undefined, projectId: undefined, project: "P", filepath: undefined });
@@ -703,8 +680,6 @@ test("documentIndex: blank provenance values are ignored", () => {
 test("documentIndex: a null provenance is ignored", () => {
   assert.equal(provenanceOf({ provenance: null }), undefined);
 });
-
-// ---- documentIndex: consolidation, dates, counters, excerpt ----
 
 test("documentIndex: a consolidation lists its trimmed unique source ids", () => {
   const metadata = { sm_consolidation: true, sourceMemoryIds: [" a ", "a", "", 3, "b"] };

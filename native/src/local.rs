@@ -143,8 +143,6 @@ fn connection_document(
 }
 
 pub fn setup(args: &[String]) -> Result<()> {
-    // 接続設定の書込み先。既定は Remnifold 自身の設定フォルダ（crate::paths）。
-    // --config-dir で変更でき、--codex-home は旧版との互換のため同じ意味で受け付ける。
     let roots = crate::paths::Roots::current();
     let options = match parse_setup_args(args)? {
         SetupInvocation::Help => {
@@ -177,9 +175,6 @@ pub fn setup(args: &[String]) -> Result<()> {
     }
     let base_url = common::normalize_endpoint(base_url.trim())?;
     let path = dir.join("remnifold.json");
-    // 既存の接続は書込み先、無ければ旧来の Codex home（明示指定が無い場合）から読み、設定値を引き継ぐ。
-    // 旧来の Codex home の remnifold.json も既存の接続とみなし、置き換えには --force を求める
-    // （旧製品名のファイルだけなら従来どおり --force なしで引き継ぐ）。
     let legacy = common::codex_home();
     let existing = crate::paths::CONFIG_NAMES
         .iter()
@@ -197,7 +192,7 @@ pub fn setup(args: &[String]) -> Result<()> {
     }
     let mut raw = json!({});
     if let Some(file) = existing {
-        raw = serde_json::from_slice::<Value>(
+        raw = crate::paths::parse_user_json(
             &fs::read(file)
                 .map_err(|_| anyhow::anyhow!("Existing configuration could not be read."))?,
         )

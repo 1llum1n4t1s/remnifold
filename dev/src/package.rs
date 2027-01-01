@@ -178,38 +178,6 @@ fn decode_archive_bounded(reader: impl Read, limit: u64) -> Result<Vec<u8>> {
     );
     Ok(expanded)
 }
-fn identity(bytes: &[u8], target: &str) -> Result<()> {
-    let arm = target.starts_with("aarch64");
-    if target.contains("windows") {
-        ensure!(bytes.get(..2) == Some(b"MZ"), "invalid PE executable");
-        let offset =
-            u32::from_le_bytes(bytes.get(60..64).context("truncated PE")?.try_into()?) as usize;
-        ensure!(
-            bytes.get(offset..offset + 4) == Some(b"PE\0\0")
-                && bytes.get(offset + 4..offset + 6) == Some(&[0x64, 0x86]),
-            "PE target mismatch"
-        );
-    } else if target.contains("linux") {
-        ensure!(
-            bytes.get(..6) == Some(&[0x7f, b'E', b'L', b'F', 2, 1]),
-            "invalid ELF64 executable"
-        );
-        ensure!(
-            bytes.get(18..20) == Some(if arm { &[183, 0] } else { &[62, 0] }),
-            "ELF target mismatch"
-        );
-    } else {
-        ensure!(
-            bytes.get(..4) == Some(&[0xcf, 0xfa, 0xed, 0xfe]),
-            "invalid Mach-O64 executable"
-        );
-        ensure!(
-            bytes.get(4..8) == Some(if arm { &[12, 0, 0, 1] } else { &[7, 0, 0, 1] }),
-            "Mach-O target mismatch"
-        );
-    }
-    Ok(())
-}
 fn expected(
     repo: &Path,
     target: &str,
@@ -226,7 +194,10 @@ fn expected(
     let mut files = source_files(repo)?;
     let version = verified_plugin_version(repo, &files)?;
     let bytes = fs::read(binary)?;
-    identity(&bytes, target)?;
+    ensure!(
+        crate::tools::header_matches(&bytes, target)?,
+        "executable does not match {target}"
+    );
     files.insert(exe.into(), bytes);
     files.insert(".mcp.json".into(), json_bytes(&json!({"mcpServers":{"remnifold":{"command":format!("./{exe}"),"args":["mcp"],"cwd":"."}}}))?);
     files.insert("hooks/hooks.json".into(), hooks_bytes(repo, target, exe)?);
@@ -536,63 +507,26 @@ mod tests {
         pe[64..70].copy_from_slice(b"PE\0\0\x64\x86");
         pe
     }
-    fn elf_header(arm: bool) -> Vec<u8> {
-        let mut elf = vec![0u8; 64];
-        elf[..6].copy_from_slice(&[127, b'E', b'L', b'F', 2, 1]);
-        elf[18] = if arm { 183 } else { 62 };
-        elf
-    }
-    fn mach_header(arm: bool) -> Vec<u8> {
-        let mut mach = vec![0xcf, 0xfa, 0xed, 0xfe];
-        mach.extend_from_slice(if arm { &[12, 0, 0, 1] } else { &[7, 0, 0, 1] });
-        mach
-    }
-    // LEGACY_TARGETS の並び: [0] Windows x64、[1] macOS arm64、[2] macOS x64、[3] Linux x64、[4] Linux arm64。
-    #[test]
-    fn a_windows_header_matches_only_the_windows_target() {
-        let targets = crate::release_manifest::LEGACY_TARGETS;
-        assert!(identity(&pe_header(), TARGETS[0]).is_ok());
-        assert!(identity(&pe_header(), targets[3]).is_err());
-    }
-    #[test]
-    fn an_elf_header_matches_only_its_own_linux_architecture() {
-        let targets = crate::release_manifest::LEGACY_TARGETS;
-        assert!(identity(&elf_header(false), targets[3]).is_ok());
-        assert!(identity(&elf_header(false), targets[4]).is_err());
-        assert!(identity(&elf_header(true), targets[4]).is_ok());
-        assert!(identity(&elf_header(true), targets[3]).is_err());
-    }
-    #[test]
-    fn a_mach_o_header_matches_only_its_own_macos_architecture() {
-        let targets = crate::release_manifest::LEGACY_TARGETS;
-        assert!(identity(&mach_header(true), targets[1]).is_ok());
-        assert!(identity(&mach_header(true), targets[2]).is_err());
-        assert!(identity(&mach_header(false), targets[2]).is_ok());
-        assert!(identity(&mach_header(false), targets[1]).is_err());
-    }
-    #[test]
-    fn an_unsupported_target_has_no_executable() {
-        assert!(executable("unsupported").is_err());
-    }
     #[test]
     fn a_quoted_native_version_is_read_from_the_package_table_only() {
         let source = "[workspace]\nversion = \"9.9.9\"\n[package] # main\nname = \"x\"\nversion = '1.2.3' # note\n[dependencies]\nversion = \"7.7.7\"\n";
         assert_eq!(package_version(source).unwrap(), "1.2.3");
     }
     #[test]
-    fn an_unquoted_native_version_is_rejected() {
-        let error = package_version("[package]\nversion = 1.2.3\n").unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "native package.version must be a quoted scalar"
-        );
-    }
-    #[test]
-    fn a_missing_native_version_is_rejected() {
-        let error =
-            package_version("[package]\nname = \"x\"\n[dependencies]\nversion = \"1.0.0\"\n")
-                .unwrap_err();
-        assert_eq!(error.to_string(), "native package.version is missing");
+    fn an_unquoted_or_missing_native_version_is_rejected() {
+        for (source, expected) in [
+            (
+                "[package]\nversion = 1.2.3\n",
+                "native package.version must be a quoted scalar",
+            ),
+            (
+                "[package]\nname = \"x\"\n[dependencies]\nversion = \"1.0.0\"\n",
+                "native package.version is missing",
+            ),
+        ] {
+            let error = package_version(source).unwrap_err();
+            assert_eq!(error.to_string(), expected, "{source}");
+        }
     }
     #[test]
     fn a_sha_must_be_forty_lowercase_hex_digits() {
@@ -603,36 +537,27 @@ mod tests {
         assert!(!is_lowercase_sha(&format!("{}g", "a".repeat(39))));
     }
     #[test]
-    fn excluded_and_unlisted_names_are_not_packaged() {
-        assert!(allowed("server/src/index.ts"));
-        assert!(!allowed("server/src/node_modules/x.ts"));
-        assert!(!allowed("skills/.hidden.md"));
-        assert!(!allowed("server/src/index.test.ts"));
-        assert!(!allowed("server/src/CON.ts"));
-        assert!(!allowed("docs/guide.md"));
-    }
-    #[test]
     fn source_allowlist_remains_a_subset_of_published_native_updater_contract() {
-        for name in [
-            "server/src/shared/memory-index.ts",
-            "server/src/index.ts",
-            "skills/setup-remnifold/SKILL.md",
-            "LICENSE.md",
+        for (name, packaged) in [
+            ("server/src/shared/memory-index.ts", true),
+            ("server/src/index.ts", true),
+            ("skills/setup-remnifold/SKILL.md", true),
+            ("LICENSE.md", true),
+            ("server/src/node_modules/x.ts", false),
+            ("skills/.hidden.md", false),
+            ("server/src/index.test.ts", false),
+            ("server/src/CON.ts", false),
+            ("docs/guide.md", false),
+            ("scripts/setup-server.ps1", false),
+            ("scripts/setup-client.ps1", false),
+            ("client/memory-index.mjs", false),
+            ("server/pnpm-lock.yaml", false),
+            ("server/src/.env.ts", false),
+            ("server/src/tests/secret.ts", false),
+            ("native/src/main.rs", false),
+            ("server/wrangler.jsonc", false),
         ] {
-            assert!(allowed(name), "{name}");
-        }
-        for name in [
-            "scripts/setup-server.ps1",
-            "scripts/setup-client.ps1",
-            "client/memory-index.mjs",
-            "server/pnpm-lock.yaml",
-            "server/src/.env.ts",
-            "server/src/tests/secret.ts",
-            "server/src/index.test.ts",
-            "native/src/main.rs",
-            "server/wrangler.jsonc",
-        ] {
-            assert!(!allowed(name), "{name}");
+            assert_eq!(allowed(name), packaged, "{name}");
         }
     }
     struct Fixture {
@@ -661,10 +586,7 @@ mod tests {
                     .join("target/validation")
             });
         safe_path(&root)?;
-        let root = root.join(format!(
-            "remnifold-package-test-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root = root.join(format!("remnifold-package-test-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root)?;
         let repo = root.join("source");
         for dir in [

@@ -24,7 +24,6 @@ test('organization verified variants preserve exact bodies and targeted preparat
     assert.equal((await f.api('/v4/organize/prepare',{sourceIds:ids})).status,409);
     for(const sourceIds of [[],[ids[0],ids[0]],['missing'],Array(21).fill(ids[0])])
       assert.equal((await f.api('/v4/organize/prepare',{sourceIds})).status,400);
-    // The old conflict view remains strict during migration/Worker rollout.
     assert.equal(f.db.prepare('SELECT COUNT(*) n FROM memory_organization_capture_conflicts').get().n,2);
   }finally{await f.drain();f.db.close();}
 });
@@ -137,7 +136,6 @@ for(const proof of ['absent','stale'])test(`organization legacy ${proof} coverag
     assert.equal(original.capture_verified_revision,first.sources[0].revision);
     if(proof==='absent')f.db.prepare('UPDATE memory_organization_coverage SET capture_verified_revision=NULL WHERE memory_id=?').run(id);
     else {
-      // Historical Worker upserts do not know the new proof column.
       f.db.prepare(`INSERT INTO memory_organization_coverage(memory_id,source_revision,status) VALUES(?,?,'active')
         ON CONFLICT(memory_id) DO UPDATE SET source_revision=excluded.source_revision,status='active'`).run(id,'changed-old-worker-revision');
       assert.equal(f.db.prepare('SELECT capture_verified_revision FROM memory_organization_coverage WHERE memory_id=?').get(id).capture_verified_revision,original.source_revision);
@@ -189,7 +187,6 @@ for(const conflictPart of [1,2])test(`organization capture conflict: multipart $
     if(conflictPart===2)for(let part=1;part<=2;part++)f.db.prepare(`INSERT INTO memory_organization_group_members(group_id,part,memory_id,source_revision)
       SELECT 'retry-group',?,id,COALESCE(topic_revision,updated_at) FROM memories WHERE id=?`).run(part,ids[part-1]);
     const duplicate=await save(f,{sessionId:session,turn:1,part:conflictPart,parts:2,captureKey:`${session}:1:other:${conflictPart}:hash`});
-    // 競合を維持したまま、異なるprefixの重複だけを初回探索から外す。
     f.db.prepare("INSERT INTO memory_organization_progress(memory_id,source_revision,next_offset,memo,next_attempt) SELECT id,COALESCE(topic_revision,updated_at),0,'','3000-01-01' FROM memories WHERE id=?").run(duplicate);
     f.db.exec('UPDATE memory_organization_cursor SET next_lane=0');
     const first=await prepare(f);assert.equal(first.group.phase,'deferred');assert.match(first.group.reason,/conflicting capture identity/);await defer(f,first);
@@ -242,7 +239,6 @@ test('organization capture conflict: legacy empty-member group observed through 
     const duplicate=await save(f,{sessionId:session,turn:1,part:1,parts:2,captureKey:`${session}:1:other:1:hash`});
     f.db.prepare("INSERT INTO memory_organization_groups(id,prefix,session_id,turn,expected_parts,status,anchor_memory_id) VALUES('legacy-retry',?,?,1,2,'deferred',?)").run(prefix,session,anchor);
     f.db.exec("UPDATE memory_organization_cursor SET next_lane=3;");
-    // 既知markerのない旧groupを、anchor以外のfresh候補から観測する。
     f.db.exec("INSERT INTO memory_organization_batches(id,expires_at,snapshot_json) VALUES('other-lease','3000-01-01','{}')");
     f.db.prepare("INSERT INTO memory_organization_leases(memory_id,batch_id,expires_at) VALUES(?,'other-lease','3000-01-01')").run(anchor);
     f.db.prepare("INSERT INTO memory_organization_progress(memory_id,source_revision,next_offset,memo,next_attempt) SELECT id,COALESCE(topic_revision,updated_at),0,'','3000-01-01' FROM memories WHERE id=?").run(duplicate);
@@ -283,7 +279,6 @@ test('organization capture conflict: fresh conflicting nonanchor becomes the pri
     assert.ok(f.db.prepare('SELECT 1 FROM memory_organization_progress WHERE memory_id=?').get(member));
     assert.equal(f.db.prepare("SELECT COUNT(*) n FROM memory_organization_group_members WHERE group_id='clean-retry'").get().n,0);
     await defer(f,first);
-    // 初回の非anchor選択を固定するためのfixture専用リースは役目を終えた。
     f.db.exec("UPDATE memory_organization_leases SET expires_at='2000-01-01' WHERE batch_id='anchor-lease'; UPDATE memory_organization_batches SET expires_at='2000-01-01' WHERE id='anchor-lease';");
     due(f);
     for(let lane=0;lane<4;lane++){f.db.prepare('UPDATE memory_organization_cursor SET next_lane=?').run(lane);const b=await prepare(f);assert.equal(b.group,undefined);assert.equal(b.sources.length,0);}
@@ -461,8 +456,6 @@ test('organization capture conflict: unsafe legacy numeric membership fences che
     f.db.prepare("INSERT INTO memory_organization_progress(memory_id,source_revision,next_offset,memo,next_attempt) SELECT id,COALESCE(topic_revision,updated_at),0,'','3000-01-01' FROM memories WHERE id=?").run(original);
     const before=await prepare(f);assert.equal(before.sources.length,1);assert.equal(before.sources[0].id,checkpoint);
     const raw='{"sessionId":"unsafe-cp","turn":9007199254740993,"part":1}';
-    // Retain the source revision deliberately, so the numeric membership guard,
-    // rather than the ordinary revision guard, has to stop publication.
     f.db.prepare('UPDATE memories SET metadata_json=? WHERE id=?').run(raw,original);
     assert.equal((await f.api('/v4/organize/commit',payload(before))).status,409);
     assert.equal(f.db.prepare('SELECT metadata_json FROM memories WHERE id=?').get(original).metadata_json,raw);

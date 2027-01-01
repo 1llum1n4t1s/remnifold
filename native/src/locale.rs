@@ -1,17 +1,3 @@
-// 人が読む固定文言（CLI の出力・ヘルプ・フックの通知・索引の見出し）を、利用者の言語設定に合わせて出す。
-//
-// 判定順:
-// 1. REMNIFOLD_LANGUAGE（明示の上書き。テストや、OS と別の言語で使いたい利用者向け）
-// 2. POSIX の LC_ALL → LC_MESSAGES → LANG（C / POSIX は「未設定」とみなして次へ進む）
-//    Windows でも Claude Code のフックは Git Bash 経由で起動され、Git Bash は Windows の
-//    利用者ロケールから LANG を設定するため、同じ判定で揃う。
-// 3. OS の表示言語（Windows は GetUserDefaultUILanguage、macOS は AppleLanguages の先頭）
-// 4. どれも判定できない・未対応の言語なら英語
-//
-// 対応言語は ja・en・zh-CN・zh-TW・ko・es・fr・de・pt-BR の9つ。文言は言語ごとの JSON 辞書
-// （`locales/<タグ>.json`）に持ち、コードはキーで参照する。辞書に無いキーは英語、英語にも無ければキーそのものを返す。
-// AI が読む文言（MCP ツールの説明など）と、保存データ・識別子・技術的なエラー詳細は訳さない。
-// 1プロセスで判定は1回だけ行い（macOS は子プロセスを使うため）、結果を使い回す。
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -88,7 +74,6 @@ pub fn current() -> Language {
 }
 
 fn detect() -> Language {
-    // 明示の上書きと POSIX のロケール変数は、空・C・POSIX 以外なら最初に見つかった値で決める。
     for name in ["REMNIFOLD_LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"] {
         if let Some(language) = std::env::var(name).ok().as_deref().and_then(parse) {
             return language;
@@ -117,7 +102,6 @@ pub fn parse(value: &str) -> Option<Language> {
     Some(match primary {
         "ja" | "japanese" => Language::Japanese,
         "zh" => chinese(&rest),
-        // Windows の英語名ロケール（`Chinese (Traditional)_Taiwan.950` など）。
         name if name.starts_with("chinese") => {
             if ["traditional", "taiwan", "hong kong", "macao", "macau"]
                 .iter()
@@ -154,7 +138,6 @@ fn chinese(rest: &[&str]) -> Language {
 
 #[cfg(windows)]
 fn os_language() -> Option<Language> {
-    // LANGID の下位10bitが主言語、上位6bitが副言語。中国語は副言語で簡体字・繁体字を分ける。
     let id = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() };
     Some(language_from_langid(id))
 }
@@ -168,10 +151,8 @@ fn language_from_langid(id: u16) -> Language {
         0x0a => Language::Spanish,
         0x0c => Language::French,
         0x07 => Language::German,
-        // pt-PT（0x0816）も pt-BR として扱う。
         0x16 => Language::PortugueseBrazil,
         0x04 => {
-            // 副言語: 0x01 台湾・0x03 香港・0x05 マカオ・0x1f（zh-Hant 0x7c04）は繁体字。
             match id >> 10 {
                 0x01 | 0x03 | 0x05 | 0x1f => Language::ChineseTraditional,
                 _ => Language::ChineseSimplified,
@@ -183,8 +164,6 @@ fn language_from_langid(id: u16) -> Language {
 
 #[cfg(target_os = "macos")]
 fn os_language() -> Option<Language> {
-    // GUI から起動された Codex などでは LANG が無いことがあるため、OS の言語順の先頭を読む。
-    // 出力は `(\n    "ja-JP",\n    "en-JP"\n)` の形式。
     let output = std::process::Command::new("/usr/bin/defaults")
         .args(["read", "-g", "AppleLanguages"])
         .stdin(std::process::Stdio::null())
@@ -507,7 +486,6 @@ mod tests {
         let pattern = regex::Regex::new(r#"\btr(?:_with)?\(\s*"([A-Za-z0-9_.]+)""#).unwrap();
         let mut keys = BTreeSet::new();
         for file in files {
-            // この辞書の実装・テスト自身（上のテキスト）は走査しない。
             if file.file_name().is_some_and(|name| name == "locale.rs") {
                 continue;
             }

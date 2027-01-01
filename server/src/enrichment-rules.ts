@@ -1,4 +1,3 @@
-// 事実・分類・統合要約の検証と整形のうち、入力だけから決まるもの。I/O（D1・AI）を持たない。
 import { truncateUtf16 } from "./shared/unicode-text.ts";
 import { HttpError, type JsonObject, isObject } from "./http-rules.ts";
 
@@ -123,7 +122,6 @@ export function cosineSimilarity(left: number[], right: number[]): number {
 
 export function parseEnrichmentPayload(contentJson: string): ExtractedEnrichment {
   const parsed: unknown = JSON.parse(contentJson);
-  // 抽出はトピックだけを要求するので、facts は無くてよい。
   const facts: unknown = isObject(parsed) && parsed.facts !== undefined ? parsed.facts : [];
   if (!isObject(parsed) || !Array.isArray(facts) || !Array.isArray(parsed.topics)) {
     throw new Error("Workers AI returned an invalid enrichment payload");

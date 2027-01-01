@@ -12,8 +12,6 @@ const row = (overrides = {}) => ({
   created_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-02T00:00:00.000Z", ...overrides,
 });
 
-// ---- scopeFilter ----
-
 const scope = (value, extra = {}) => ({ key: "sm_scope", filterType: "metadata", value, ...extra });
 
 test("scopeFilter: a body without filters", () => {
@@ -40,8 +38,6 @@ for (const [name, entry] of [
     assert.equal(scopeFilter({ filters: { AND: [entry, scope("kept")] } }), "kept");
   });
 }
-
-// ---- buildFtsQuery ----
 
 test("buildFtsQuery: an empty string", () => {
   assert.equal(buildFtsQuery(""), null);
@@ -96,8 +92,6 @@ test("buildFtsQuery: at most twenty-four terms", () => {
   assert.equal(buildFtsQuery(words.join(" ")), expected);
 });
 
-// ---- searchQueryTerms ----
-
 test("searchQueryTerms: an empty query", () => {
   assert.deepEqual(searchQueryTerms(""), []);
 });
@@ -131,8 +125,6 @@ test("searchQueryTerms: Japanese words separated by a space are not compounded",
 test("searchQueryTerms: a Japanese word next to a Latin word is not compounded", () => {
   assert.deepEqual(searchQueryTerms("検索D1"), ["検索", "d1"]);
 });
-
-// ---- excerpt ----
 
 test("excerpt: content within the limit is returned as is", () => {
   assert.equal(excerpt("short text", "short", 10), "short text");
@@ -174,8 +166,6 @@ test("excerpt: a lowercase form that changes the length still finds the original
   const content = `${"İ".repeat(10)}${"x".repeat(5)}needle${"y".repeat(50)}`;
   assert.equal(excerpt(content, "needle", 30), `…${"İ".repeat(5)}${"x".repeat(5)}needle${"y".repeat(14)}…`);
 });
-
-// ---- memoryResult ----
 
 const basicResult = (overrides = {}) => ({
   id: "abcdefgh-1234", memory: "body", content: "body", similarity: 0, score: 0, lexicalSimilarity: null,
@@ -266,8 +256,6 @@ test("memoryResult: compact metadata is ignored when not index-only", () => {
   assert.deepEqual(memoryResult(row({ metadata_json: JSON.stringify(metadata) }), "body", [], false, true).metadata, metadata);
 });
 
-// ---- searchConditions ----
-
 const visible = (alias, enabled = true) => organizationVisible(alias, enabled);
 
 test("searchConditions: no filters", () => {
@@ -313,8 +301,6 @@ test("searchConditions: index-only in a manual context keeps manual-only rows", 
     parameters: [],
   });
 });
-
-// ---- projectionSearchConditions ----
 
 test("projectionSearchConditions: no filters", () => {
   assert.deepEqual(projectionSearchConditions(undefined, undefined, false), { clause: "1 = 1", parameters: [] });
@@ -364,8 +350,6 @@ test("projectionSearchConditions: index-only hides unrecallable and manual-only 
 test("projectionSearchConditions: index-only in a manual context keeps manual-only rows", () => {
   assert.deepEqual(projectionSearchConditions(undefined, undefined, true, true), { clause: "p.recallable = 1", parameters: [] });
 });
-
-// ---- indexQueryPatterns ----
 
 const patterns = (terms) => JSON.parse(indexQueryPatterns(terms));
 
@@ -422,8 +406,6 @@ test("indexQueryPatterns: several terms keep their order", () => {
   assert.deepEqual(patterns(["ab", "cd"]).map((entry) => entry.pattern), ["*ab*", "*cd*"]);
 });
 
-// ---- querySearchExcerpt ----
-
 test("querySearchExcerpt: no terms", () => {
   assert.equal(querySearchExcerpt("some content", []), "");
 });
@@ -459,8 +441,6 @@ test("querySearchExcerpt: a start inside a surrogate pair moves past it", () => 
   const content = `😀${"b".repeat(59)}needle`;
   assert.equal(querySearchExcerpt(content, ["needle"]), `…${content.slice(2)}`);
 });
-
-// ---- parseSessionFilter ----
 
 test("parseSessionFilter: no session arguments", () => {
   assert.equal(parseSessionFilter({ q: "x" }), undefined);

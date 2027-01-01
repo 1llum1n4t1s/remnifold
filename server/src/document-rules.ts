@@ -1,5 +1,3 @@
-// 文書の保存・一覧・更新・忘却・再補強の要求の検証と、応答の組み立てのうち、入力だけから決まるもの。
-// I/O（D1・AI）を持たない。index.ts がここの結果に従って動く。
 import {
   HttpError, type JsonObject, assertOptionalBoolean, isObject, metadataJson, optionalString, positiveInteger, stringValue,
 } from "./http-rules.ts";
@@ -11,13 +9,11 @@ import { MAX_CONTAINER_TAG_LENGTH, MAX_LIMIT } from "./search-request-rules.ts";
 export type DocumentProjection = "full" | "index" | "ids" | "capture";
 const PROJECTIONS: readonly string[] = ["full", "index", "ids", "capture"];
 
-// 保存・更新の直後に各段階へ置く状態。補強しないなら disabled、明示トピックがあれば補強の有無によらず pending。
 export function initialEnrichmentStatuses(shouldEnrich: boolean, explicitTopics: string[] | undefined) {
   const stage = shouldEnrich ? "pending" : "disabled";
   return { enrichment: stage, vector: stage, topic: explicitTopics ? "pending" : stage };
 }
 
-// 既存の取り込みの再利用は、project 単位の Codex v2 capture（customId が captureKey から決まる）だけに許す。
 export function assertReusableCapture(containerTag: string, requestedCustomId: string | undefined, metadata: JsonObject): {
   captureKey: string; projectId: string; customId: string;
 } {
@@ -82,8 +78,6 @@ export function parseListDocumentsRequest(body: JsonObject): ListDocumentsReques
   };
 }
 
-// 一覧の絞り込み。直近作業は射影テーブルの recent_eligible（想起可能条件を含む）で絞るため、想起可能条件を重ねない。
-// 束縛値の順序は、直近作業の除外セッション、コンテナー、トピックの順（SQL の ? の並びと同じ）。
 export function documentListFilters(request: ListDocumentsRequest): {
   conditions: string[]; parameters: (string | number)[]; recentConditions: string[];
 } {
@@ -126,7 +120,6 @@ export function documentListFilters(request: ListDocumentsRequest): {
   return { conditions, parameters, recentConditions };
 }
 
-// D1 の集計列は数値でも文字列でも返り得る。行が無い・オブジェクトでない・列が null のときは 0。
 export function readTotal(row: unknown, key: string): number {
   const value = isObject(row) ? row[key] : 0;
   return typeof value === "number" ? value : Number(value ?? 0);
@@ -196,12 +189,10 @@ export function parseForgetRequest(body: JsonObject): { containerTag: string; co
   return { containerTag, content, documentId };
 }
 
-// 保存済みの metadata.topics のうち文字列だけ（検証はしない）。
 export function storedTopicStrings(metadata: JsonObject): string[] {
   return Array.isArray(metadata.topics) ? metadata.topics.filter((topic): topic is string => typeof topic === "string") : [];
 }
 
-// 再補強の計画。統合は事実を作らないため事実の段階を disabled にし、明示トピックは保存と同時に done になる。
 export function enrichmentRetryPlan(metadata: JsonObject, explicitTopics: string[] | undefined) {
   const skipFacts = metadata.sm_consolidation === true;
   return {

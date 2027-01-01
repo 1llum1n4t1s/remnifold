@@ -22,7 +22,6 @@ pub fn dispatch() -> Option<Result<()>> {
                 }
                 Some("immediate") => {}
                 Some("stdout-grandchild") => {
-                    // 親が終了しても孫がpipeを保持する。孫自身は必ず10秒で終了する。
                     std::process::Command::new(std::env::current_exe()?)
                         .arg("stdin-ignore")
                         .stdin(std::process::Stdio::null())

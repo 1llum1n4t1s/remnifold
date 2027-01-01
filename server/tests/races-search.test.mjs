@@ -10,8 +10,6 @@ function indexMetadata(title, overrides = {}) {
   return { version: 1, title, description: "別件の索引", sections: ["別件"], recallable: true, sourceKind: "conversation", ...overrides };
 }
 
-// ---- compact projections (indexOnly / list projection) ----
-
 const PROJECTION_METADATA = {
   title: "Projection index",
   filepath: "docs/projection.md",
@@ -154,8 +152,6 @@ test("indexOnly search of a legacy document summarizes the matching tail without
   });
 });
 
-// ---- FTS ranking ----
-
 async function rankedPair(env) {
   const stronger = await save(env, idle, { containerTag: "bm25-order", customId: "stronger", content: "RankNeedle ".repeat(30) });
   const weaker = await save(env, idle, { containerTag: "bm25-order", customId: "weaker", content: `RankNeedle ${"unrelated padding ".repeat(200)}` });
@@ -281,21 +277,17 @@ test("indexOnly falls back to exact matching when normalized FTS accepts only an
   });
 });
 
-// ---- indexOnly SQL projects v1 content away ----
-
 const V1_CONTENT = "FtsNeedle Qz v1 private body";
 const LEGACY_CONTENT = "FtsNeedle Qz legacy body retained for summary";
 const BOOLEAN_CONTENT = "FtsNeedle Qz boolean version remains legacy";
 const UNKNOWN_CONTENT = "FtsNeedle Qz unknown version remains legacy";
 
-// v1 の索引を持つ記録と、持たない（版が不正な）3 件を保存し、D1 が返す content の列を記録する。
 async function contentProjection(DB) {
   const selected = [];
   const fixtureIds = new Set();
   DB.interceptAll((_sql, rows, values) => {
     const fixtureRows = rows.filter((row) => fixtureIds.has(row.id) && Object.hasOwn(row, "content"));
     if (fixtureRows.length > 0) {
-      // 後段の全文取得は、選抜済み文書 ID だけを束ねて渡す。候補取得はスコープ等も渡す。
       const hydration = values.length === fixtureIds.size && new Set(values).size === fixtureIds.size &&
         values.every((value) => fixtureIds.has(value));
       selected.push({ hydration, rows: fixtureRows.map(({ id, content }) => ({ id, content })) });
@@ -408,8 +400,6 @@ test("indexOnly vector hydration projects the v1 content away in SQL for every V
   });
 });
 
-// ---- list and semantic fallback ----
-
 async function classificationSpace(env, database) {
   const eligible = await save(env, idle, { containerTag: "classification-space", customId: "eligible", content: "Older enrichment target." });
   const excluded = await save(env, idle, { containerTag: "classification-space", customId: "excluded", content: "Newer manual-only target.", metadata: { memoryIndex: { version: 1, title: "Manual only", recallable: false } } });
@@ -517,7 +507,6 @@ test("Vectorize hits are hydrated even when the speculative D1 fallback query fa
     const failingDB = {
       ...DB,
       prepare(sql) {
-        // 非表示行がない場合の fallback は状態で絞る（IN 句）ため、本体の SQL を embedding_json の条件で特定する。
         if (sql.includes("embedding_json IS NOT NULL")) {
           return {
             bind() { return this; },
@@ -545,7 +534,6 @@ test("Vectorize hits are hydrated even when the speculative D1 fallback query fa
   });
 });
 
-// 埋め込みは、記録の revision が Vectorize の hit と食い違う（古い・欠落）ときだけ D1 から運ぶ。
 const HYDRATION_SCENARIOS = [
   { name: "current", revision: "current", hits: ["current"], projected: false, score: 0.8 },
   { name: "stale", revision: "current", hits: ["stale"], projected: true, score: 0 },
@@ -584,7 +572,6 @@ for (const scenario of HYDRATION_SCENARIOS) {
   });
 }
 
-// 8文書と重複ヒットを1回の検索で流す。ヒットは1回の D1 呼び出しでまとめて運ばれ、ID ごとの問い合わせにならない。
 test("vector hydration of all eight documents runs once and projects embeddings only for stale or missing revisions", async () => {
   await withDatabase(async ({ database, DB }) => {
     const scenarios = HYDRATION_SCENARIOS.map((scenario) => ({ ...scenario }));
@@ -627,8 +614,6 @@ test("vector hydration of all eight documents runs once and projects embeddings 
   });
 });
 
-// ---- recent tasks ----
-
 async function recentTaskSpace(env) {
   const content = "😀あ".repeat(2000);
   const metadata = { type: "conversation", sessionId: "shared", sm_project_id: "project", extra: "large".repeat(8000), sourceTimestamp: "2026-10-20T10:00:00Z", turn: 1, part: 1 };
@@ -666,11 +651,8 @@ test("recent tasks page 2 holds the older session's representative with its larg
   });
 });
 
-// ---- recallable false ----
-
 const MANUAL_METADATA = { memoryIndex: { version: 1, title: "Manual memory", recallable: false }, topics: ["Manual topic"] };
 
-// AI とベクターを呼ぶ回数を数える環境。recallable: false の文書は、どちらも呼ばない。
 async function manualDocument(database, DB) {
   const counts = { ai: 0, vector: 0 };
   const work = collector();

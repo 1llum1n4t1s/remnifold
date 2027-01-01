@@ -91,7 +91,6 @@ pub fn verify_package(package: &Path) -> Result<()> {
     }
     #[cfg(target_os = "linux")]
     {
-        // 署名は検証しない（モジュールの説明の信頼モデル）。置き場の健全性と中身の形だけを確かめる。
         linux::verify_package(package)
     }
 }
@@ -146,8 +145,6 @@ mod linux {
             bail!("The pending update package is not a regular file.");
         }
         let mut checked = vec![(package.to_path_buf(), file)];
-        // packages フォルダーと、その親（`<packId>` フォルダー）。`/var/tmp/velopack` 自体は最初に使った
-        // 利用者のものなので確かめない（`<packId>` を差し替えられても、ここで所有者の違いとして気づく）。
         for directory in package.ancestors().skip(1).take(2) {
             checked.push((
                 directory.to_path_buf(),
@@ -216,7 +213,6 @@ mod macos {
     const MAX_EXTRACTED: u64 = 1024 * 1024 * 1024;
 
     pub fn verify_package(package: &Path, team_id: &str) -> Result<()> {
-        // 名前とサイズを先に確かめる（展開前に、曖昧な名前と巨大な展開を拒否する）。
         let mut archive = zip::ZipArchive::new(std::fs::File::open(package)?)
             .map_err(|_| anyhow::anyhow!("The update package is not a readable archive."))?;
         let mut entries = Vec::with_capacity(archive.len());
@@ -228,7 +224,6 @@ mod macos {
         if mac_package_names(&entries)? > MAX_EXTRACTED {
             bail!("The update package is too large.");
         }
-        // 検査は私的な一時フォルダー（0700）で行い、結果にかかわらず消す。
         let work =
             std::env::temp_dir().join(format!("remnifold-update-verify-{}", uuid::Uuid::new_v4()));
         std::fs::DirBuilder::new().mode(0o700).create(&work)?;
@@ -238,8 +233,6 @@ mod macos {
     }
 
     fn verify_in(package: &Path, work: &Path, team_id: &str) -> Result<()> {
-        // .app としての名前で展開する（codesign はバンドルとして扱う）。展開は UpdateMac と同じ関数で行い、
-        // 実際に導入先へ入れ替わる中身（.__symlink の復元や実行権限の付与を含む）を検証する。
         let app: PathBuf = work.join("Remnifold.app");
         let bundle = velopack::bundle::load_bundle_from_file(package).map_err(|_| {
             anyhow::anyhow!("The update package is not a readable Velopack package.")
@@ -335,7 +328,6 @@ mod macos {
                 .output()
                 .unwrap();
             assert!(signed.status.success());
-            // ad-hoc 署名は署名としては有効だが、Developer ID の要件を満たさない。
             assert!(
                 Command::new("/usr/bin/codesign")
                     .args(["--verify", "--deep", "--strict"])
@@ -358,7 +350,6 @@ mod macos {
             let app = PathBuf::from(app);
             verify_app(&app, EXPECTED_TEAM_ID).unwrap();
             assert!(verify_app(&app, "AAAAAAAAAA").is_err());
-            // 署名は正しいが公証されていない .app（`REMNIFOLD_TEST_UNNOTARIZED_APP`）は拒否される。
             if let Some(unnotarized) = std::env::var_os("REMNIFOLD_TEST_UNNOTARIZED_APP") {
                 assert!(verify_app(&PathBuf::from(unnotarized), EXPECTED_TEAM_ID).is_err());
             }
@@ -439,7 +430,6 @@ mod windows {
             names.push(archive.by_index_raw(index)?.name()?.into_owned());
         }
         let entries = package_pe_entries(&names)?;
-        // 検査する実体は、検査のために取り出した私的な一時ファイル。検査後に必ず消す。
         for index in entries {
             let temporary = std::env::temp_dir().join(format!(
                 "remnifold-update-verify-{}.bin",
@@ -451,7 +441,6 @@ mod windows {
                     .write(true)
                     .create_new(true)
                     .open(&temporary)?;
-                // 展開サイズを制限する（zip 爆弾で一時領域を使い切られないため）。
                 let copied =
                     std::io::copy(&mut entry.by_ref().take(512 * 1024 * 1024 + 1), &mut file)?;
                 if copied > 512 * 1024 * 1024 {
@@ -553,7 +542,6 @@ mod windows {
                 {
                     return None;
                 }
-                // CERT_INFO を指すポインタを含むため、8 バイト境界の領域に取る。
                 let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
                 if CryptMsgGetParam(
                     message,
@@ -612,7 +600,6 @@ mod windows {
 
         #[test]
         fn unsigned_executable_is_rejected() {
-            // このテスト実行ファイル自身は未署名。
             let me = std::env::current_exe().unwrap();
             assert!(verify_file(&me, EXPECTED_SIGNER_COMMON_NAME).is_err());
         }
@@ -652,7 +639,6 @@ mod tests {
             "lib/app/x.dll",
             "lib/app/README.md",
         ];
-        // 検査するのは全ての .exe と .dll（README は対象外）。
         assert_eq!(package_pe_entries(&names(&base)).unwrap(), vec![1, 2, 3]);
         assert!(package_pe_entries(&names(&["lib/app/x.dll", "lib/app/Squirrel.exe"])).is_err());
         assert!(package_pe_entries(&names(&["lib/app/remnifold.exe"])).is_err());
@@ -699,7 +685,6 @@ mod tests {
         assert!(linux_package_names(&with(&["lib/app/RemnifoldApp.AppImage"])).is_ok());
         assert!(linux_package_names(&with(&[])).is_err());
         assert!(linux_package_names(&with(&["lib/app/A.AppImage", "lib/app/B.appimage"])).is_err());
-        // 入れ子の AppImage は数えない。
         assert!(linux_package_names(&with(&["lib/app/x/A.AppImage"])).is_err());
         for bad in ["lib/app/../x", "/abs", "lib\\app\\x", "C:/x"] {
             assert!(
@@ -707,8 +692,6 @@ mod tests {
                 "{bad}"
             );
         }
-        // 所有者・権限: 自分の所有で 0755/0644 は可。other が書ける・他人の所有は不可。
-        // グループが書ける場合は、そのグループが自分の主グループのときだけ可（umask 002 の利用者別グループ）。
         assert!(owned_and_private(1000, 1000, 0o40755, 1000, 1000));
         assert!(owned_and_private(1000, 1000, 0o100664, 1000, 1000));
         assert!(!owned_and_private(1000, 50, 0o40775, 1000, 1000));

@@ -1,5 +1,4 @@
 #!/bin/bash
-# 信頼した GitHub ソースから取得して実行する初回取得用。既定ではインストールしない。
 set -euo pipefail
 umask 077
 repo=1llum1n4t1s/remnifold
@@ -32,7 +31,6 @@ case "$(uname -s)/$(uname -m)" in
   Linux/aarch64|Linux/arm64) target=aarch64-unknown-linux-gnu ;;
   *) fail 'unsupported platform' ;;
 esac
-# /tmp 自体がリンクの macOS では既定の親だけを物理パスに解決する。
 if [ -z "$work" ]; then work="$(cd "${TMPDIR:-/tmp}" && pwd -P)/remnifold-bootstrap"; fi
 [[ "$work" = /* ]] && [[ "$work" != *$'\n'* ]] && [[ "$work" != *$'\r'* ]] || fail 'absolute work root required'
 case "$work/" in *'/../'*|*'/./'*|*'//'*) fail 'noncanonical work root' ;; esac
@@ -42,8 +40,6 @@ check_links() {
 }
 check_acl() {
   if [ "$(uname -s)" = Darwin ]; then
-    # macOS の標準 home にある everyone deny delete は権限を増やさない。
-    # 曖昧な形式や allow は、mode にかかわらず拒否する。
     local entries ace
     entries=$(ls -lde "$1" | sed '1d') || fail 'cannot inspect directory ACL'
     while IFS= read -r ace; do
@@ -76,7 +72,6 @@ codex_home=${CODEX_HOME:-"${USERPROFILE:-$HOME}/.codex"}
 codex_home=${codex_home%/}
 case "$codex_home/" in *'/../'*|*'/./'*|*'//'*) fail 'noncanonical Codex home' ;; esac
 check_links "$codex_home"
-# 既存親の物理パスで比較する。明示されたリンク経由の work root は上で拒否。
 overlap() { case "$1/" in "$2/"*) return 0;; esac; case "$2/" in "$1/"*) return 0;; esac; return 1; }
 scan=$script_dir
 while :; do
@@ -101,9 +96,7 @@ case "$(uname -s)" in Darwin) mode=$(stat -f '%Mp%Lp' "$work");; *) mode=$(stat 
 session=$(mktemp -d "$work/bootstrap.XXXXXXXX")
 check_acl "$session"
 printf '%s\n' "Bootstrap state retained at $session"
-# 初回取得物・診断を保持。既存データを削除しない。実行中の子だけ停止する。
 active=
-# 各子を独立したプロセスグループにして、期限切れ時の孫プロセスも停止する。
 set -m
 stop_child() {
   if [ -n "${active:-}" ]; then
@@ -207,8 +200,6 @@ query "actions/runs/$publication_run/attempts/$publication_attempt" "if $identit
 archive="$session/archive.tar.gz"
 url="$origin/${selected_key//+/%2B}"
 download_archive() {
-  # 古い curl の chunked 応答でも、実ストリームを最大値+1 バイトで止める。
-  # pipefail により curl の失敗/SIGPIPE も拒否し、stderr の 200 だけを成功とする。
   curl -q --proto '=https' --proto-redir '=https' --max-redirs 0 --connect-timeout 20 --max-time 120 --max-filesize 134217728 --fail --silent --show-error --write-out '%{stderr}%{http_code}' "$url" | head -c 134217729
 }
 run_bound 134217728 150 "$archive" download_archive
@@ -232,7 +223,6 @@ run_bound 134217728 120 "$binary" tar -xOzf "$archive" "$member"
 chmod 700 "$binary"
 printf '%s\n' "Verified $target archive from CI $witness_run attempt $witness_attempt, publisher job $job."
 if [ "$apply" = 1 ]; then
-  # 検証済みの実行ファイル自身で、単独アプリとして導入する（受領証は導入先に残る）。
   run_bound 1048576 600 "$session/check-published.txt" "$binary" install --version "$version" --work-root "$session/update" --check-published
   run_bound 1048576 600 "$session/apply.txt" "$binary" install --version "$version" --work-root "$session/update" --apply
   run_bound 1048576 600 "$session/verify-only.txt" "$binary" install --version "$version" --work-root "$session/update" --verify-only

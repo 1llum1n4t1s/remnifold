@@ -249,7 +249,6 @@ impl VersionIndex {
         Ok(())
     }
 }
-// serde's map visitor rejects duplicate fields, including nested target names.
 struct Unique(serde_json::Value);
 impl<'de> Deserialize<'de> for Unique {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {

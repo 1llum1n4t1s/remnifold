@@ -62,8 +62,6 @@ fn setup(
     let mut accepted = Vec::new();
     let mut failed = Vec::new();
     if o.apply {
-        // Capture one finite page. No loop over newly eligible records or automatic
-        // retries: the server owns enrichment policy, revision guards and opt-outs.
         for id in &ids {
             if request("/v4/enrich", Some(json!({"id":id}))).is_ok() {
                 accepted.push(id);

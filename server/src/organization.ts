@@ -8,14 +8,11 @@ type Summary = { id: string; revision: string; memoryId: string; partition: stri
 type GroupState = { id: string; generation: number; phase: string; partition: string | null; reason?: string };
 type Snapshot = { sources: Omit<Source, 'content' | 'metadata' | 'memo'>[]; summaries: Omit<Summary, 'content' | 'metadata'>[]; group?: GroupState };
 type Environment = { DB: D1Database; AI_ENRICHMENT_MODE?: string };
-// 整理で隠された原本を除く条件。id 式を直接受け取る版は、memories 以外（検索用の射影テーブルなど）の
-// 記憶 ID 列で同じ判定をするために使う。生成される SQL は alias 版と同じ形にし、判定の意味を一か所に保つ。
 const visibleId = (idExpression: string, semanticEnabled = true) => `NOT EXISTS(SELECT 1 FROM ${semanticEnabled ? 'memory_organization_hidden' : 'memory_organization_complete'} h WHERE h.memory_id=${idExpression})`;
 const visible = (alias: string, semanticEnabled = true) => visibleId(`${alias}.id`, semanticEnabled);
 export const organizationVisible = visible;
 export const organizationVisibleId = visibleId;
 const eligible = `m.is_forgotten=0 AND NOT EXISTS(SELECT 1 FROM memory_organization_versions v WHERE v.memory_id=m.id)`;
-// バッチ先頭の UPDATE（lease と revision を検査して request_json を書く）が成立したことを、同じバッチの後続文へ伝える条件。受領（response_json）の書込み後は成立しなくなる。
 const live = `EXISTS(SELECT 1 FROM memory_organization_batches WHERE id=? AND request_json=? AND response_json IS NULL)`;
 const databaseNow = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
 const captureParts = (alias:string)=>`CASE WHEN json_type(${alias}.metadata_json,'$.sessionId')='text'
@@ -35,8 +32,6 @@ const blockedProgress=(alias:string)=>`EXISTS(SELECT 1 FROM memory_organization_
   AND ((known.defer_reason='capture-hash-unverifiable' AND EXISTS(SELECT 1 FROM memory_organization_capture_conflicts c WHERE c.id=${alias}.id))
     OR ${currentConflict(alias)}))`;
 const capturePrefix=(alias:string)=>{
-  // captureGroupのbody hashにはコロンを許さない。BLOBの位置計算でNULと
-  // Unicodeのsession IDを保ち、prefixの一意索引を使って検索する。
   const key=`CAST(json_extract(${alias}.metadata_json,'$.captureKey') AS BLOB)`;
   const start=`length(CAST(json_extract(${alias}.metadata_json,'$.sessionId')||':'||CAST(json_extract(${alias}.metadata_json,'$.turn') AS INTEGER)||':' AS BLOB))`;
   return `CAST(substr(${key},1,${start}+instr(substr(${key},${start}+1),x'3a')-1) AS TEXT)`;
@@ -93,8 +88,6 @@ async function captureGroup(row: CaptureRow, env: Environment): Promise<{sources
     return {sources:[],group:{id:group.id,generation:group.generation,phase:'deferred',partition:group.partition_key,reason:'Duplicate or conflicting capture identity'}};
   }
   if(group.status==='active') {
-    // Recover a finite graph lazily when a visible member is rediscovered. Vector
-    // readiness is separate: pending embeddings do not invalidate coverage.
     const invalid=`(NOT EXISTS(SELECT 1 FROM memory_organization_group_summaries WHERE group_id=g.id)
       OR EXISTS(SELECT 1 FROM memory_organization_group_summaries l
         LEFT JOIN memory_organization_summaries s ON s.id=l.summary_id LEFT JOIN memories m ON m.id=s.memory_id
@@ -144,7 +137,6 @@ async function captureGroup(row: CaptureRow, env: Environment): Promise<{sources
   if (group.status==='active') return {sources:[],group:state()};
   if (group.status==='deferred') return {sources:[],group:state()};
   if (group.status==='discovering') {
-    // An indexed session/turn window bounds discovery even if the session has other captures.
     const rows=await env.DB.prepare(`SELECT id,metadata_json,is_forgotten,COALESCE(topic_revision,updated_at) AS revision FROM memories
       WHERE json_extract(metadata_json,'$.sessionId')=? AND json_extract(metadata_json,'$.turn')=? AND id>? ORDER BY id LIMIT 20`)
       .bind(metadata.sessionId,Number(metadata.turn),group.discovery_cursor).all<{id:string;metadata_json:string;revision:string;is_forgotten:number}>();
@@ -249,8 +241,6 @@ async function summaries(env: Environment, query = '', sources: Source[] = []): 
       selected.push(...lexical.results.map(row=>row.id));
     }
   }
-  // Recent summaries are a bounded hint, including titles absent from the body.
-  // Neither preparation nor explicit lookup promises a complete archive search.
   if(selected.length<8) {
     const recent=await env.DB.prepare(`SELECT id FROM memory_organization_summaries WHERE status='active'
       AND id NOT IN(SELECT value FROM json_each(?)) ORDER BY updated_at DESC,id LIMIT ?`)
@@ -273,12 +263,8 @@ async function summaries(env: Environment, query = '', sources: Source[] = []): 
   return result;
 }
 type Candidate = {id:string;parts:number|null;attempt:string};
-// 日数指定の走査窓。1回の prepare で読む行数を RANGE_WINDOW×RANGE_WINDOWS に抑える。
 const RANGE_WINDOW=512;
 const RANGE_WINDOWS=8;
-// 発見窓（主キー窓、または日数指定時の作成日時範囲）から、既存の適格性・可視性・
-// リース・延期条件を満たす最大20件を、途中読み→未処理→改訂済みの順に公平に選ぶ。
-// windowSql はコード内の固定SQLだけを渡し、利用者入力は bind で渡す。
 async function rankedCandidates(env:Environment, windowSql:string, bind:string):Promise<Candidate[]> {
   const rows = await env.DB.prepare(`WITH window AS MATERIALIZED (${windowSql}),
     candidates AS (SELECT m.id,COALESCE(m.topic_revision,m.updated_at) AS revision,p.source_revision AS progress_revision,
@@ -339,21 +325,17 @@ async function fairCandidates(env:Environment, fresh:()=>Promise<Candidate[]>):P
   }
   return [];
 }
-// 読み取り文を1回の batch で実行し、文ごとの先頭行（無ければ null）を順に返す。
 async function batchRows(env: Environment, statements: D1PreparedStatement[]): Promise<unknown[]> {
   if (!statements.length) return [];
   return (await env.DB.batch(statements)).map(result => result.results[0] ?? null);
 }
 async function prepare(body: ObjectValue, env: Environment): Promise<ObjectValue> {
-  // days の範囲の基準時刻はクライアント時計ではなくDB時刻から計算し、時差やずれを避ける。
   const {requested,days,rangeStart}=prepareRequest(body);
   let range:{cursor:string|null;exhausted:boolean}|undefined;
   if(requested) {
     const found=await env.DB.prepare('SELECT id FROM memories WHERE id IN(SELECT value FROM json_each(?))').bind(JSON.stringify(requested)).all<{id:string}>();
     if(found.results.length!==requested.length)fail('Unknown sourceIds');
   }
-  // Advance over a raw primary-key window before any eligibility predicates.
-  // Even a window of entirely completed/leased records makes bounded progress.
   await env.DB.prepare(`DELETE FROM memory_organization_batches WHERE id IN (
     SELECT id FROM memory_organization_batches WHERE response_json IS NULL AND expires_at<=${databaseNow}
     ORDER BY expires_at,id LIMIT 32)`).run();
@@ -366,11 +348,6 @@ async function prepare(body: ObjectValue, env: Environment): Promise<ObjectValue
   if((advanced.meta.changes??0)!==1) throw new Failure(409,'Organization discovery cursor advanced; retry prepare');
   return rankedCandidates(env,'SELECT value AS id FROM json_each(?)',JSON.stringify(window.results.map(row => row.id)));
   };
-  // 日数指定時は全体の発見カーソルと公平性レーンを動かさず、作成日時の範囲だけから選ぶ。
-  // 1回の prepare が読む範囲は (created_at,id) 順の512件窓を最大8窓までに制限する。
-  // 候補が見つかった窓では開始位置を進めずに返す。完了・延期・リース中の行は述語で外れるため、
-  // 同じ窓を繰り返し使っても候補は減り続け、候補が尽きた窓だけを越えて先へ進む。
-  // 途中読み(partial)の記録も同じ窓に残るので、次の呼び出しで続きを読める。
   const ranged=async()=>{
     let after=rangeStart;
     for(let step=0;step<RANGE_WINDOWS;step++) {
@@ -385,7 +362,6 @@ async function prepare(body: ObjectValue, env: Environment): Promise<ObjectValue
       const last=rows.at(-1)!;
       after=[last.created_at,last.id];
     }
-    // 走査上限に達した。候補はまだ無いが範囲は残っているため、続きの位置を返す。
     range={cursor:encodeRangeCursor(after!),exhausted:false};
     return [];
   };
@@ -425,7 +401,6 @@ async function prepare(body: ObjectValue, env: Environment): Promise<ObjectValue
       .all<CaptureRow & {progress_revision:string;next_offset:number;memo:string;has_embedding:number}>();
     selectedRows=loaded.results;
   }
-  // 読み取る行と範囲を先に確定し、行ごとの判定は2回の batch にまとめて D1 の往復を抑える。
   const targets:{row:(typeof selectedRows)[number];metadata:ObjectValue;partition:string;partitionSupported:boolean;offset:number;end:number}[]=[];
   let remaining = 48000;
   for (const row of selectedRows) {
@@ -510,7 +485,6 @@ async function commit(body: ObjectValue, env: Environment): Promise<ObjectValue>
   const batch = await env.DB.prepare('SELECT expires_at,snapshot_json,request_json,response_json FROM memory_organization_batches WHERE id=?').bind(batchId)
     .first<{expires_at: string; snapshot_json: string; request_json: string | null; response_json: string | null}>();
   if (!batch) throw new Failure(409, 'Unknown organization batch');
-  // Receipts retain a digest rather than a second copy of forgotten source text.
   const request = [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonical(body))))]
     .map(byte => byte.toString(16).padStart(2, '0')).join('');
   if (batch.response_json !== null) {
@@ -551,7 +525,6 @@ async function commit(body: ObjectValue, env: Environment): Promise<ObjectValue>
   const partitions = new Map<string, {key: string; containerTag: string; provenance: ObjectValue; recallClass: RecallClass; filepath?: string}>();
   const verifiedSources=new Set<string>();
   const current:{row:(typeof sourceRows.results)[number];metadata:ObjectValue;key:string;source:Snapshot['sources'][number]}[]=[];
-  // 不一致の行より前の証明検査を先に済ませ、行順のエラー優先順位を保つ。
   let rejected:{error:unknown}|undefined;
   for (const row of sourceRows.results) {
     try {
@@ -576,7 +549,6 @@ async function commit(body: ObjectValue, env: Environment): Promise<ObjectValue>
       ...(typeof metadata.filepath === 'string' && metadata.filepath.trim() && metadata.filepath.length <= 2048 ? {filepath: metadata.filepath} : {})});
   }
   if (rejected) throw rejected.error;
-  // Additional read-only lookup results carry their exact revision back to commit.
   const lookupIds=new Set(incoming.flatMap(value => typeof value.id === 'string' && !previousMap.has(value.id) ? [value.id] : []));
   const looked=await batchRows(env,[...lookupIds].map(id => env.DB.prepare(`SELECT s.id,s.revision,s.memory_id AS memoryId,m.content,m.metadata_json,m.container_tag
       FROM memory_organization_summaries s JOIN memories m ON m.id=s.memory_id
@@ -648,7 +620,6 @@ async function commit(body: ObjectValue, env: Environment): Promise<ObjectValue>
           OR EXISTS(SELECT 1 FROM memory_organization_capture_conflicts WHERE id=m.id))))`);
     values.push(snapshot.group.id,snapshot.group.generation,batchId,snapshot.group.partition??'');
   }
-  // JSON keeps D1 bind counts bounded even for a historical checkpoint's complete membership.
   guards.push(`NOT EXISTS(SELECT 1 FROM json_each(?) e LEFT JOIN memories m ON m.id=json_extract(e.value,'$.id')
     WHERE m.id IS NULL OR m.is_forgotten<>0 OR COALESCE(m.topic_revision,m.updated_at)<>json_extract(e.value,'$.revision')
       OR (json_extract(e.value,'$.organizationComplete')=1 AND (
@@ -723,7 +694,6 @@ async function commit(body: ObjectValue, env: Environment): Promise<ObjectValue>
   return committedResponse(env, batchId, request, 'Sources or summaries changed before publication');
 }
 
-// env.DB.batch の直後に、この要求の受領が書かれたかを読み戻す。書かれていなければ guard が外れている。
 async function committedResponse(env: Environment, batchId: string, request: string, message: string) {
   const result = await env.DB.prepare('SELECT request_json,response_json FROM memory_organization_batches WHERE id=?').bind(batchId).first<{request_json: string | null; response_json: string | null}>();
   if (result?.request_json !== request || !result.response_json) throw new Failure(409, message);
@@ -742,7 +712,6 @@ export async function organization(request: Request, env: Environment, action: s
     return Response.json(result);
   } catch (error) {
     if (error instanceof Failure) return Response.json({ error: { message: error.message } }, { status: error.status });
-    // Database failures must not echo submitted memory or SQL bind values.
     return Response.json({ error: { message: 'Organization operation failed' } }, { status: 500 });
   }
 }

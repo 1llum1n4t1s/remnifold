@@ -25,7 +25,6 @@ function seedRelation(database, { id, containerTag, from, to, memoryId, confiden
   ).run(id, containerTag, from, to, memoryId, confidence, NOW);
 }
 
-// 再試行が内容を読んだ後、同じミリ秒に内容の patch が入る。割り込みの中では値を記録するだけにする。
 async function retryRacingContentPatch() {
   const restoreDate = freezeDate("2026-09-11T00:00:00.000Z");
   try {
@@ -130,7 +129,6 @@ const CAPTURE_KEY = "capture-session:forgotten:0123456789abcdef";
 const CAPTURE_ID = `codex-turn-v2:${CAPTURE_KEY}`;
 const CAPTURE_METADATA = { captureVersion: 2, captureKey: CAPTURE_KEY, sm_project_id: "forgotten-project" };
 
-// 別プロジェクトで忘れた旧 capture があるまま、共有コンテナへ同じ capture を保存して再利用する。
 async function reuseNextToForgottenLegacy(database, DB) {
   const env = baseEnvironment(DB);
   const legacy = await save(env, idle, { containerTag: "forgotten-project", customId: CAPTURE_ID, content: "Forgotten legacy capture.", metadata: CAPTURE_METADATA });
@@ -168,7 +166,6 @@ test("capture reuse: the forgotten legacy row stays forgotten and distinct from 
   });
 });
 
-// 忘れた共有 capture へ reuseExistingCapture 付きで保存し直す。
 async function saveAgainAfterForget(DB) {
   const key = "capture-session:restore:fedcba9876543210";
   const customId = `codex-turn-v2:${key}`;
@@ -222,7 +219,6 @@ test("patch rejects forgotten documents without changing them", async () => {
   });
 });
 
-// patch が最初の読み取りを終えた後、同じミリ秒に忘却が入る。
 async function patchRacingForget() {
   const restoreDate = freezeDate("2026-09-11T01:00:00.000Z");
   try {
@@ -309,7 +305,6 @@ test("enrichment with only empty normalized topics: explicit topics are stored a
   });
 });
 
-// 前の記録の事実を、対象の記録の事実が置き換えた状態を作る。
 async function seedSupersededColor(database, env, suffix) {
   const previous = await save(env, idle, { containerTag: "fact-updates", customId: "previous", content: "The color was green." });
   const target = await save(env, idle, { containerTag: "fact-updates", customId: "target", content: "The color is blue." });
@@ -354,7 +349,6 @@ test("patch without enrichment clears the derived facts and relations and restor
   });
 });
 
-// 古い enrichment の結果が戻る直前に、内容の patch と新しい事実の書き込みが入る。
 async function staleEnrichmentRace() {
   return withDatabase(async ({ database, DB }) => {
     const { ctx, settle } = collector();
@@ -442,6 +436,7 @@ test("fact replacement limits candidates before relation classification and supe
            created_at, updated_at
          ) VALUES (?, 'fact-candidates', ?, 'User', ?, ?, 'user', ?, ?, 0, 0.8, 'active', ?, ?)`,
       ).run(`fact-${customId}`, id, predicate, object, predicate, object, at, at);
+      database.prepare("UPDATE memories SET updated_at = ? WHERE id = ?").run(at, id);
     }
     const target = await save(plainEnv, idle, { containerTag: "fact-candidates", customId: "target", content: "Current durable facts.", metadata: { topics: ["Facts"] } });
     const { ctx, settle } = collector();

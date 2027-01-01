@@ -6,7 +6,6 @@ import test from "./support/test.mjs";
 import worker from "../src/index.ts";
 import { handleMcpRequest } from "../src/mcp.ts";
 import { adapter } from "./d1-adapter.mjs";
-// entry.mjs は読み取り専用のため、MCP とそこから使う共有モジュールの単体テストはここから登録する。
 
 function fixture(withOAuth = true) {
   const db = new DatabaseSync(":memory:");

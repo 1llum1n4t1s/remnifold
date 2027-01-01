@@ -1,6 +1,5 @@
 import { base64, bearerToken, csrfCookie, escapeHtml, isTokenShape, isVerifierShape, parseRegistration, registrationIdentity, validAuthorizeParams } from "./mcp-oauth-rules.ts";
 
-// OAuth credentials are separate from the memory database's document identities.
 const ACCESS_SECONDS = 3600;
 const REFRESH_SECONDS = 30 * 86400;
 const CODE_SECONDS = 300;
@@ -16,6 +15,7 @@ type Code = Omit<Grant, "family" | "revoked"> & { redirect_uri: string; challeng
 
 function random(): string { return base64(crypto.getRandomValues(new Uint8Array(32))); }
 async function hash(value: string): Promise<string> { return base64(new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(value)))); }
+export function ownerKey(env: Env): string { return typeof env.MEMORY_API_KEY === "string" ? env.MEMORY_API_KEY.trim() : ""; }
 async function fingerprint(env: Env): Promise<string> { return hash(`remnifold-oauth-key\0${env.MEMORY_API_KEY}`); }
 async function signature(key: string, value: string): Promise<string> {
   const imported = await crypto.subtle.importKey("raw", encoder.encode(key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
@@ -33,7 +33,6 @@ function json(value: unknown, status = 200): Response { return new Response(JSON
 function error(code: string, status = 400): Response { return json({ error: code }, status); }
 function resource(url: URL): string { return `${url.origin}/mcp`; }
 function html(body: string, status = 200, cookie?: string, headContent = ""): Response {
-  // フォーム POST の Origin を維持し、外部へのリファラー送信は抑止する。
   const h = new Headers({ ...headers(), "referrer-policy": "same-origin", "content-type": "text/html; charset=utf-8", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'" });
   if (cookie) h.set("set-cookie", cookie);
   return new Response(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Remnifold authorization</title>${headContent}<style>body{font:16px system-ui;max-width:38rem;margin:3rem auto;padding:0 1rem;line-height:1.5}label,input{display:block}input{box-sizing:border-box;width:100%;padding:.65rem;margin:.5rem 0 1rem}button{padding:.6rem 1rem;margin-right:.5rem}</style></head><body><main>${body}</main></body></html>`, { status, headers: h });
@@ -124,7 +123,7 @@ async function authorizePost(request: Request, env: Env): Promise<Response> {
   const result = new URL(data.redirect);
   if (data.state !== null) result.searchParams.set("state", data.state);
   if (p.get("decision") === "deny") result.searchParams.set("error", "access_denied");
-  else if (p.get("decision") === "allow" && equal(await hash((p.get("key") ?? "").trim()), await hash(env.MEMORY_API_KEY.trim()))) {
+  else if (p.get("decision") === "allow" && equal(await hash((p.get("key") ?? "").trim()), await hash(ownerKey(env)))) {
     const code = random();
     const time = now();
     const results = await env.DB.batch([
@@ -134,7 +133,6 @@ async function authorizePost(request: Request, env: Env): Promise<Response> {
     if (!results[0]?.meta.changes || !results[1]?.meta.changes) return error("invalid_request");
     result.searchParams.set("code", code);
   } else return html("<h1>Authorization failed</h1><p>Unable to authorize this request. Start again from your application.</p>", 403);
-  // POST の遷移列を同一オリジンの文書で終え、アプリ側の追加転送を form-action から切り離す。
   const target = escapeHtml(result.href);
   const response = html(`<h1>Authorization finished</h1><p>Returning to your application.</p><p><a href="${target}" rel="noreferrer">Continue to your application</a></p>`, 200, "mcp_oauth_csrf=; Path=/oauth/authorize; Max-Age=0; HttpOnly; Secure; SameSite=Lax", `<meta http-equiv="refresh" content="0; url=${target}">`);
   response.headers.set("referrer-policy", "no-referrer");

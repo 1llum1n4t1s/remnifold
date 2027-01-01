@@ -3,7 +3,6 @@ import { applyMigrations } from "./migrations.mjs";
 import { DatabaseSync } from "./sqlite.mjs";
 import worker from "../../src/index.ts";
 
-// D1 の呼び出しを途中で差し込める adapter。割り込みの関数は値を記録するだけにし、検証は呼び出しの後で行う。
 export function d1Adapter(database) {
   let beforeFirst;
   let beforeAll;
@@ -61,7 +60,6 @@ export function d1Adapter(database) {
   };
 }
 
-// 移行を当てた DB を開き、run の終わりに閉じる。
 export async function withDatabase(run) {
   const database = new DatabaseSync(":memory:");
   try {
@@ -73,7 +71,6 @@ export async function withDatabase(run) {
   }
 }
 
-// 時計を固定し、元へ戻す関数を返す。
 export function freezeDate(fixedTime) {
   const OriginalDate = globalThis.Date;
   globalThis.Date = class extends OriginalDate {
@@ -129,7 +126,6 @@ export function request(path, body, method = "POST") {
   });
 }
 
-// waitUntil に渡された仕事を集め、settle で全部の完了を待つ。
 export function collector() {
   const waits = [];
   let scheduled = 0;
@@ -146,7 +142,6 @@ export function send(env, ctx, path, body, method = "POST") {
   return worker.fetch(request(path, body, method), env, ctx);
 }
 
-// 保存は 201 で成功する前提の準備。ステータスの検証はここで行い、テスト本文は結果だけを確かめる。
 export async function save(env, ctx, body) {
   const response = await send(env, ctx, "/v3/documents", body);
   assert.equal(response.status, 201, "document save");
@@ -175,12 +170,10 @@ export async function list(env, ctx, body) {
   return response.json();
 }
 
-// cron を始めるだけで、完了は待たない。
 export function startReconcile(env, ctx, event = {}) {
   worker.scheduled(event, env, ctx);
 }
 
-// cron を 1 回走らせ、予約された仕事の完了を待つ。
 export async function reconcile(env, event = {}) {
   const waits = [];
   worker.scheduled(event, env, { waitUntil: (promise) => waits.push(promise) });

@@ -139,7 +139,7 @@ fn mach_header_matches(b: &[u8], arm: bool) -> Result<bool> {
         && u32::from_le_bytes(b[4..8].try_into()?) == if arm { 0x0100000c } else { 0x01000007 })
 }
 /// ファイル先頭（最大 4096 バイト）が、対象 target の実行ファイルの形式・アーキテクチャと一致するか。
-fn header_matches(head: &[u8], target: &str) -> Result<bool> {
+pub(crate) fn header_matches(head: &[u8], target: &str) -> Result<bool> {
     let arm = target.starts_with("aarch64");
     if target.contains("windows") {
         pe_header_matches(head)
@@ -416,7 +416,6 @@ fn install(
             let _ = e;
         }
         Err(e) => {
-            // 後始末の失敗より、rename の失敗を呼び出し元へ伝える。
             let _ = fs::remove_dir_all(&stage);
             return Err(e.into());
         }
@@ -534,6 +533,7 @@ mod tests {
         #[test]
         fn a_windows_x64_pe_file() {
             assert!(header_matches(&pe([0x64, 0x86]), WINDOWS).unwrap());
+            assert!(!header_matches(&pe([0x64, 0x86]), LINUX_X64).unwrap());
         }
         #[test]
         fn a_pe_file_for_another_machine() {
@@ -546,22 +546,11 @@ mod tests {
             assert!(!header_matches(&b, WINDOWS).unwrap());
         }
         #[test]
-        fn a_file_shorter_than_a_pe_header() {
-            assert!(!header_matches(&pe([0x64, 0x86])[..63], WINDOWS).unwrap());
-        }
-        #[test]
         fn an_elf_file_for_each_linux_architecture() {
             assert!(header_matches(&elf(62), LINUX_X64).unwrap());
             assert!(!header_matches(&elf(62), LINUX_ARM).unwrap());
             assert!(header_matches(&elf(183), LINUX_ARM).unwrap());
             assert!(!header_matches(&elf(183), LINUX_X64).unwrap());
-        }
-        #[test]
-        fn an_elf32_file_and_a_short_elf_file() {
-            let mut b = elf(62);
-            b[4] = 1;
-            assert!(!header_matches(&b, LINUX_X64).unwrap());
-            assert!(!header_matches(&elf(62)[..19], LINUX_X64).unwrap());
         }
         #[test]
         fn a_mach_o_file_for_each_macos_architecture() {
@@ -571,9 +560,22 @@ mod tests {
             assert!(!header_matches(&mach([7, 0, 0, 1]), MAC_ARM).unwrap());
         }
         #[test]
-        fn an_empty_file_for_every_platform() {
-            for target in [WINDOWS, LINUX_X64, MAC_ARM] {
-                assert!(!header_matches(&[], target).unwrap());
+        fn empty_short_and_elf32_headers() {
+            let mut elf32 = elf(62);
+            elf32[4] = 1;
+            for (head, target) in [
+                (&[][..], WINDOWS),
+                (&[][..], LINUX_X64),
+                (&[][..], MAC_ARM),
+                (&pe([0x64, 0x86])[..63], WINDOWS),
+                (&elf(62)[..19], LINUX_X64),
+                (&elf32[..], LINUX_X64),
+            ] {
+                assert!(
+                    !header_matches(head, target).unwrap(),
+                    "{target}: {} bytes",
+                    head.len()
+                );
             }
         }
     }
@@ -680,43 +682,22 @@ mod tests {
         use super::*;
 
         #[test]
-        fn the_20001st_file_exceeds_the_count_limit() {
-            let mut budget = ExtractionBudget::default();
-            for _ in 0..20000 {
-                budget.charge(1).unwrap();
+        fn count_file_size_total_and_overflow_limits() {
+            const LIMIT: Option<&str> = Some("tool archive extraction limit exceeded");
+            for (count, total, size, expected) in [
+                (19999, 0, 1, None),
+                (20000, 0, 1, LIMIT),
+                (0, 0, MAX_ARCHIVE, None),
+                (1, MAX_ARCHIVE, MAX_ARCHIVE + 1, LIMIT),
+                (0, MAX_UNPACKED, 1, LIMIT),
+                (0, u64::MAX, 1, Some("archive size overflow")),
+            ] {
+                let error = ExtractionBudget { count, total }
+                    .charge(size)
+                    .err()
+                    .map(|error| error.to_string());
+                assert_eq!(error.as_deref(), expected, "{count} {total} {size}");
             }
-            assert_eq!(
-                budget.charge(1).unwrap_err().to_string(),
-                "tool archive extraction limit exceeded"
-            );
-        }
-        #[test]
-        fn a_file_larger_than_the_archive_limit() {
-            let mut budget = ExtractionBudget::default();
-            budget.charge(MAX_ARCHIVE).unwrap();
-            assert!(budget.charge(MAX_ARCHIVE + 1).is_err());
-        }
-        #[test]
-        fn a_total_past_the_unpacked_limit() {
-            let mut budget = ExtractionBudget {
-                count: 0,
-                total: MAX_UNPACKED,
-            };
-            assert_eq!(
-                budget.charge(1).unwrap_err().to_string(),
-                "tool archive extraction limit exceeded"
-            );
-        }
-        #[test]
-        fn a_total_that_overflows() {
-            let mut budget = ExtractionBudget {
-                count: 0,
-                total: u64::MAX,
-            };
-            assert_eq!(
-                budget.charge(1).unwrap_err().to_string(),
-                "archive size overflow"
-            );
         }
     }
 
@@ -816,16 +797,12 @@ mod tests {
             assert_eq!(entry, dir.join("package/index.d.ts"));
         }
         #[test]
-        fn a_receipt_for_another_target() {
-            let (dir, package) = cache(b"declare const x: 1;");
+        fn a_receipt_for_another_target_or_package_version() {
+            let (dir, mut package) = cache(b"declare const x: 1;");
             let error = verify(&dir, WINDOWS, &package, "cloudflare_types")
                 .unwrap_err()
                 .to_string();
             assert_eq!(error, "tool cache receipt mismatch");
-        }
-        #[test]
-        fn a_receipt_for_another_package_version() {
-            let (dir, mut package) = cache(b"declare const x: 1;");
             package.version = "2.0.0".into();
             assert_eq!(error_of(&dir, &package), "tool cache receipt mismatch");
         }

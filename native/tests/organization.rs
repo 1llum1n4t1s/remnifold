@@ -47,7 +47,6 @@ fn invoke(args: &[&str], input: &[u8]) -> std::process::Output {
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
-    // Private mode may close the pipe immediately, before any input is consumed.
     let _ = stdin.write_all(input);
     drop(stdin);
     let deadline = Instant::now() + Duration::from_secs(10);

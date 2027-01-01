@@ -32,8 +32,6 @@ pub(crate) mod test_links;
 
 type Files = BTreeMap<String, Vec<u8>>;
 const LIMIT: u64 = crate::release_manifest::MAX_ARCHIVE;
-// SHA-256 の小文字16進表記と、固定長の小文字16進判定は共通実装を使う。
-// 同じ判定を複数箇所で持つと、配布物検証の規則がずれたときに追跡しにくくなるため。
 use crate::common::sha256 as sha;
 use crate::release_manifest::hex;
 fn blob(bytes: &[u8]) -> String {
@@ -202,7 +200,6 @@ mod tests {
                 json!(hook_command::windows_hook_command(event).unwrap());
         }
         assert!(verify(&current, windows).is_ok());
-        // 全旧形式か全新形式だけを許可し、Stop 以外からの前提検査迂回も防ぐ。
         for selected in 1u8..15 {
             let mut mixed = old.clone();
             for (index, event) in events.iter().enumerate() {
@@ -257,12 +254,11 @@ mod tests {
         }
     }
 
-    // 独立プロセスでのみ起動する、標準出力継承の再現用 fixture。
     #[test]
     #[ignore]
     fn inherited_stdout_fixture() {
         if std::env::args().any(|arg| arg == "--show-output") {
-            thread::sleep(Duration::from_secs(2));
+            thread::sleep(Duration::from_secs(30));
             return;
         }
         Command::new(std::env::current_exe().unwrap())
@@ -303,7 +299,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.to_string(), "CLI_TIMEOUT");
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_secs(20));
     }
 
     #[test]

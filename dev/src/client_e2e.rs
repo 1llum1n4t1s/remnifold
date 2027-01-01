@@ -41,14 +41,10 @@ pub(crate) fn command(binary: &Path, home: &Path, project: &Path, endpoint: &str
     command
         .env("REMNIFOLD_API_URL", endpoint)
         .env("REMNIFOLD_API_KEY", API_KEY)
-        // Remnifold 自身の設定・状態も同じフォルダに隔離する（実環境の設定フォルダへ書かない）。
-        // 親プロセスの REMNIFOLD_* を外した後に設定する。
         .env("REMNIFOLD_HOME", home)
-        // 人が読む文言は実行環境の言語で変わるため、検証は英語に固定する。
         .env("REMNIFOLD_LANGUAGE", "en")
         .env("NO_PROXY", "*")
         .env("LOCALAPPDATA", home.join("local-app-data"));
-    // PATHをOS付属ツールだけに制限し、成功した子プロセスからNodeを起動できなくする。
     #[cfg(windows)]
     command.env(
         "PATH",
@@ -330,7 +326,6 @@ fn packaged_windows_fixture(binary: &Path, work: &Path) -> Result<std::path::Pat
     let plugin = work.join("native hook 日本語 ! & %PATH% $(unused) ' ;");
     fs::create_dir_all(plugin.join("bin"))?;
     fs::copy(binary, plugin.join("bin/remnifold.exe"))?;
-    // 固定の Git installation を使い、cwd の同名 exe を起動しない。
     fs::copy(binary, work.join("sh.exe"))?;
     let input =
         json!({"tool_name":"mcp__remnifold__getDocument","tool_input":{"id":"日本語 😀 ! & %"}});
@@ -564,7 +559,6 @@ fn short_key_capture(
                 }
             }
         };
-        // このローカルfixtureだけで認証を変換し、本文は実Workerへそのまま渡す。
         let response = client
             .post(destination)
             .bearer_auth(API_KEY)
@@ -885,8 +879,6 @@ pub fn run(repo: &Path, tools: &Toolchain, work: &Path, binary: &Path) -> Result
         "capture disclosed secrets/commentary"
     );
     checks.push("native Stop captures final-only Unicode/NUL content, sanitizes keys, suppresses acknowledged retries");
-    // Claude Code 形式の会話記録でも、同じ Stop フックが依頼と最終回答だけを保存し、
-    // 思考・ツール入出力・API要求の写しを除外して、受領済みの再送を抑止することを確認する。
     let claude_session = "native-claude-capture-session";
     let claude_dir = home.join("claude-projects");
     fs::create_dir_all(&claude_dir)?;
@@ -958,7 +950,6 @@ pub fn run(repo: &Path, tools: &Toolchain, work: &Path, binary: &Path) -> Result
             && claude_content.contains("VegaClaude final answer"),
         "Claude capture content: {claude_read}"
     );
-    // 出所メタデータは MCP の投影に含まれないため、Worker の REST 応答で直接確認する。
     let claude_raw: Value = client
         .get(format!(
             "{endpoint}/v3/documents/{}",
@@ -972,7 +963,6 @@ pub fn run(repo: &Path, tools: &Toolchain, work: &Path, binary: &Path) -> Result
         claude_raw["metadata"]["sm_source"] == "claude-code"
             && claude_raw["metadata"]["sessionId"] == claude_session
             && claude_raw["metadata"]["turn"] == 1
-            // サーバーは保存時に customId=codex-turn-v2:<captureKey> を検証済み。
             && claude_raw["metadata"]["captureKey"]
                 .as_str()
                 .is_some_and(|key| key.starts_with("native-claude-capture-session:1:")),
@@ -993,8 +983,6 @@ pub fn run(repo: &Path, tools: &Toolchain, work: &Path, binary: &Path) -> Result
         "Claude capture disclosed internal rows or secrets"
     );
     checks.push("native Stop captures Claude Code transcripts final-only with claude-code provenance and suppresses acknowledged retries");
-    // セッションイベント文書（圧縮要約・途中発言・質問回答）は turns と別系統で保存され、
-    // sessionId 付きの手動検索で同じセッションのものだけが返る。recallable:false の要約も本文の語で引ける。
     let events_session = "native-claude-events-session";
     let events_other = "native-claude-events-other";
     for session in [events_session, events_other] {
@@ -1094,9 +1082,6 @@ pub fn run(repo: &Path, tools: &Toolchain, work: &Path, binary: &Path) -> Result
         "session events appeared in recentTasks: {recent}"
     );
     checks.push("native Stop stores session-event documents after turns, resends nothing, and sessionId search returns the three kinds (recallable:false checkpoint by body-only word) without leaking other sessions or recentTasks");
-    // 既定の recallScope=session で、再開前の同じ会話（旧 ID A）の記録だけが、A の時刻の上限以下に限って注入されること。
-    // クライアントが transcript の timestamp（ミリ秒付き ISO 8601・Z）をそのまま sessionUntil として送り、
-    // 実 workerd のサーバーが julianday() で射影の source_date と比べる。書式が噛み合わなければ 0 件になるため、実物の書式で通す。
     let turn_rows = |session: &str, marker: &str, start: &str, end: &str| {
         [
             json!({"type":"user","sessionId":session,"cwd":project,"timestamp":start,"origin":{"kind":"human"},"message":{"role":"user","content":format!("ZephyrQuill {marker} capture request")}}),
@@ -1113,7 +1098,6 @@ pub fn run(repo: &Path, tools: &Toolchain, work: &Path, binary: &Path) -> Result
     let late = turn_rows("resume-parent-a", "LateAlphaMark", "2026-03-01T10:30:00.000Z", "2026-03-01T10:30:04.000Z");
     let child = turn_rows("resume-child-b", "ChildBetaMark", "2026-03-01T11:00:00.789Z", "2026-03-01T11:00:03.000Z");
     let stranger = turn_rows("resume-stranger-c", "StrangerGammaMark", "2026-03-01T10:10:00.000Z", "2026-03-01T10:10:02.000Z");
-    // 親 A は、フォーク前（上限以下）とフォーク後（上限より後）のターンを保存する。
     let mut parent_rows = early.to_vec();
     parent_rows.extend(late);
     for (id, rows) in [
@@ -1136,7 +1120,6 @@ pub fn run(repo: &Path, tools: &Toolchain, work: &Path, binary: &Path) -> Result
             "resume fixture capture {id}: {saved}"
         );
     }
-    // 再開後の B の transcript: A の行（再開でコピーされたもの。最後の行が上限）に続いて B の行が来る。
     let resumed_path = claude_dir.join("resume-child-b-resumed.jsonl");
     let mut resumed_rows = early.to_vec();
     resumed_rows.extend(child);
@@ -1172,7 +1155,6 @@ pub fn run(repo: &Path, tools: &Toolchain, work: &Path, binary: &Path) -> Result
         everything.contains("StrangerGammaMark") && everything.contains("LateAlphaMark"),
         "recallScope all keeps the cross-session behavior: {everything}"
     );
-    // 以降のケースは従来どおり all で動かす。
     fs::write(
         home.join("remnifold.json"),
         serde_json::to_vec(
@@ -1312,8 +1294,6 @@ fn organization_contracts(
         );
         serde_json::from_slice(&output.stdout).context("organization JSON output")
     };
-    // 手動整理の日数指定(prepare --days)が実Workerまで渡り、直近の記録を選ぶことを確認する。
-    // 従来の {} prepare は後続の別シナリオで引き続き検証する。
     let batch: Value = {
         let mut cmd = command(binary, home, project, endpoint);
         cmd.args(["memory-organize", "prepare", "--days", "7"]);
@@ -1624,7 +1604,6 @@ fn organization_checkpoint_journey(
     endpoint: &str,
     client: &reqwest::blocking::Client,
 ) -> Result<()> {
-    // Only fixture setup uses SQL; the entire read journey uses the real native MCP.
     let mut ids = Vec::new();
     for n in 0..9 {
         let content = if n < 7 {
@@ -3307,7 +3286,7 @@ fn recall_contracts(
                 "result",
                 json!({"parent_thread_id":"000-unicode"}),
             )?;
-            fs::write(sessions.join("malformed.jsonl"), b"not json\n")?;
+            fs::write(sessions.join("malformed.jsonl"), b"not json\n\xff\n")?;
             let import = || -> Result<std::process::Output> {
                 let mut cmd = command(binary, &isolated, project, endpoint);
                 cmd.args([
@@ -3352,7 +3331,21 @@ fn recall_contracts(
                         .contains("smaller duplicate"),
                 "largest earliest root candidate was not selected"
             );
-            fs::write(sessions.join("unreadable-metadata.jsonl"), [0xff, b'\n'])?;
+            let unreadable = sessions.join("unreadable-metadata.jsonl");
+            fs::write(&unreadable, b"{}\n")?;
+            #[cfg(windows)]
+            let _exclusive = {
+                use std::os::windows::fs::OpenOptionsExt;
+                fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(&unreadable)?
+            };
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000))?;
+            }
             f.clear_counts()?;
             let failed = import()?;
             ensure!(

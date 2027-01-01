@@ -4,7 +4,7 @@ import packageMetadata from "../package.json" with { type: "json" };
 import { handleMcpRequest } from "./mcp.ts";
 import { organization, organizationVisible, organizationVisibleId } from "./organization.ts";
 import { organizationSourcePage } from "./organization-sources.ts";
-import { authorizeMcp, oauthChallenge, routeOAuth } from "./mcp-oauth.ts";
+import { authorizeMcp, oauthChallenge, ownerKey, routeOAuth } from "./mcp-oauth.ts";
 import {
   consolidationInput, consolidationInvalidLog, consolidationLimits, consolidationRecord, scheduledConsolidationTargets,
 } from "./consolidation-rules.ts";
@@ -51,7 +51,6 @@ const FACT_MODEL = "@cf/zai-org/glm-4.7-flash" as const;
 
 type DocumentUpdateRow = Pick<MemoryRow, "container_tag" | "content" | "metadata_json" | "updated_at" | "topic_revision">;
 
-// 表示APIはベクトル値を公開しない。状態・モデル・日時は従来どおり取得する。
 const DOCUMENT_DISPLAY_COLUMNS = `m.id, m.custom_id, m.container_tag, m.content, m.metadata_json, m.entity_context,
   m.status, m.is_forgotten, m.embedding_status, m.fact_status, m.embedding_model,
   m.fact_model, m.embedded_at, m.facts_extracted_at, m.enrichment_error,
@@ -107,10 +106,11 @@ async function digest(value: string): Promise<ArrayBuffer> {
 async function isAuthorized(request: Request, env: Env): Promise<boolean> {
   const authorization = request.headers.get("authorization") ?? "";
   const provided = authorization.startsWith("Bearer ") ? authorization.slice(7) : "";
-  if (!provided || typeof env.MEMORY_API_KEY !== "string" || !env.MEMORY_API_KEY.trim()) return false;
+  const expected = ownerKey(env);
+  if (!provided || !expected) return false;
   const [providedHash, expectedHash] = await Promise.all([
     digest(provided),
-    digest(env.MEMORY_API_KEY),
+    digest(expected),
   ]);
   return hashesEqual(providedHash, expectedHash);
 }
@@ -140,8 +140,6 @@ function memoryIndexV1Sql(metadataColumn: string): string {
            json_extract(${metadataColumn}, '$.memoryIndex.version') = 1)`;
 }
 
-// 索引を持つ行だけ分類を読み、検索語に一致しない索引行を除く。
-// 読んだ分類は呼び出し元へ返し、同じ行の分類を同じ段階で読み直さないようにする。
 async function filterIndexLexicalRows(
   rows: RankedMemoryRow[],
   terms: string[],
@@ -157,9 +155,6 @@ async function filterIndexLexicalRows(
   }) };
 }
 
-// known には同じ段階で既に読んだ分類を渡せる。known にある行（分類なしの空配列も「読み取り済み」）は
-// 読み直さず、無い行だけを D1 から読む。読み取り時点の違いで分類が変わらないよう、
-// 本文の再読込（indexSearchRows）をまたいで渡さないこと。
 async function topicsByMemory(
   rows: Array<Pick<MemoryRow, "id">>,
   env: Env,
@@ -168,7 +163,6 @@ async function topicsByMemory(
   const byMemory = new Map(rows.map((row) => [row.id, known?.has(row.id) ? [...known.get(row.id)!] : [] as string[]]));
   const missing = known ? rows.filter((row) => !known.has(row.id)) : rows;
   if (missing.length === 0) return byMemory;
-  // Cloudflare D1 accepts at most 100 bound parameters per statement.
   for (let offset = 0; offset < missing.length; offset += 90) {
     const chunk = missing.slice(offset, offset + 90);
     const placeholders = chunk.map(() => "?").join(", ");
@@ -192,7 +186,6 @@ export function excerpt(content: string, query: string, maxLength: number): stri
   const lower = firstTerm ? content.toLocaleLowerCase() : "";
   let matchAt = firstTerm ? lower.indexOf(firstTerm) : -1;
   if (matchAt >= 0 && lower.length !== content.length) {
-    // locale依存の結合文字の除去も保ち、変換済みprefix長から原文位置を探す。
     let low = 0;
     let high = content.length;
     while (low < high) {
@@ -217,7 +210,6 @@ export function memoryResult(
   compactMetadata = false,
 ): JsonObject {
   const hasRank = typeof row.rank === "number" && Number.isFinite(row.rank);
-  // SQLite FTS5のbm25は小さい値ほど強い。atanで順位方向を保ったまま0..1へ写像する。
   const lexicalSimilarity = hasRank
     ? 0.5 - Math.atan(row.rank ?? 0) / Math.PI
     : row.lexicalMatch ? 0 : null;
@@ -265,7 +257,6 @@ export function memoryResult(
   };
 }
 
-// Node.js 24のUnicode小文字変換で、通常のupper逆写像では戻せない単文字の対応。
 const SEARCH_LOWER_VARIANTS: Record<string, string> = {
   "ǆ": "ǅ", "ǉ": "ǈ", "ǌ": "ǋ", "ǳ": "ǲ", "θ": "ϴ", "ß": "ẞ",
   "ᾀ": "ᾈ", "ᾁ": "ᾉ", "ᾂ": "ᾊ", "ᾃ": "ᾋ", "ᾄ": "ᾌ", "ᾅ": "ᾍ", "ᾆ": "ᾎ", "ᾇ": "ᾏ",
@@ -274,12 +265,8 @@ const SEARCH_LOWER_VARIANTS: Record<string, string> = {
   "ᾳ": "ᾼ", "ῃ": "ῌ", "ῳ": "ῼ", "ω": "Ω", "k": "K", "å": "Å",
 };
 
-// D1 は LIKE/GLOB のパターンを UTF-8 で 50 バイトまでに制限し、超えると検索全体が失敗する。
-// https://developers.cloudflare.com/d1/platform/limits/
 const D1_PATTERN_MAX_BYTES = 50;
 
-// 両端の `*` を含めて上限に収める。収まらない語は末尾を落として先頭部分の一致にする。
-// 1文字分の断片（`[..]` を含む）を単位に切るので、文字クラスやコードポイントは分断しない。
 export function boundedGlobPattern(fragments: string[]): string {
   const encoder = new TextEncoder();
   let body = "";
@@ -293,7 +280,6 @@ export function boundedGlobPattern(fragments: string[]): string {
 }
 
 export function indexQueryPatterns(terms: string[]): string {
-  // SQLite lowerはASCIIだけを畳む。非ASCIIの大小文字はUnicode文字クラスで候補に戻す。
   const patterns = terms.map((term) => ({ weight: Math.min(12, term.length), pattern: boundedGlobPattern([...term].map((letter) => {
     if (letter === "*") return "[*]";
     if (letter === "?") return "[?]";
@@ -305,10 +291,8 @@ export function indexQueryPatterns(terms: string[]): string {
   return JSON.stringify(patterns);
 }
 
-// 回答本文の該当箇所を検索入口として返す。要約や新しい事実は生成しない。
 export function querySearchExcerpt(content: string, terms: string[]): string {
   const lower = content.toLowerCase();
-  // 小文字化でUTF-16長が変わるときだけ、検索位置を原文へ対応付ける。
   let sourceOffsets: Uint32Array | undefined;
   if (lower.length !== content.length) {
     sourceOffsets = new Uint32Array(lower.length);
@@ -355,7 +339,6 @@ export function sortByQueryCoverage(
   rows: RankedMemoryRow[], topics: Map<string, string[]>, terms: string[],
   compareIndexCoverage = false, preferCheckpoints = false,
 ): RankedMemoryRow[] {
-  // 各段階の最新rowから一度だけ算出し、同じIDを持つ別rowも個別に扱う。
   const ranked = rows.map((row) => {
     const metadata = parseMetadata(row.metadata_json);
     return {
@@ -449,7 +432,6 @@ async function extractConsolidation(
 ): Promise<ConsolidationPayload> {
   const CONSOLIDATION_MODEL = "@cf/zai-org/glm-4.7-flash" as const;
   const { baseline, records } = consolidationInput(previousSummary, sources);
-  // 通常の出力も予算内に抑え、切断・不正JSON時だけ同じ入力で短い出力を一度再生成する。
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const compact = attempt === 1;
     const { titleLength, overviewLength, maxItems, itemLength } = consolidationLimits(compact);
@@ -499,7 +481,6 @@ async function extractConsolidation(
       if (choice?.finish_reason === "length") throw new Error("Consolidation output reached the token limit");
       return parseConsolidationPayload(contentJson);
     } catch {
-      // JSON例外に含まれる本文やAI出力はログに残さない。
       console.warn(JSON.stringify(consolidationInvalidLog(attempt, choice?.finish_reason, contentJson.length, sources.length)));
       if (compact) throw new Error("Workers AI returned invalid consolidation JSON after compact retry");
     }
@@ -514,10 +495,6 @@ const CONSOLIDATION_PROJECT_KEY_SQL = `CASE
   ELSE 'container:' || m.container_tag
 END`;
 
-// 統合の実行時期の判定。未完了の初回バックフィル、未統合20件以上、または前回成功（なければ最古の未統合）から
-// 3日経過のいずれかで due とする。集計結果の行に対する純関数なので、集計を取り直さずに再利用できる。
-// initialBackfillCompleted は厳密に 0 のときだけ真（プロジェクト行が無い null は対象外）、
-// 解釈できない日時は経過条件を満たさない、という既存の扱いを保つ。
 function isConsolidationDue(target: ConsolidationTarget, now: Date): boolean {
   const CONSOLIDATION_AFTER_MS = 3 * 24 * 60 * 60 * 1_000;
   const CONSOLIDATION_MIN_MEMORIES = 20;
@@ -528,10 +505,6 @@ function isConsolidationDue(target: ConsolidationTarget, now: Date): boolean {
     (Number.isFinite(referenceTime) && referenceTime <= now.getTime() - CONSOLIDATION_AFTER_MS);
 }
 
-// projectKey 指定なしの集計。射影（忘却済みを持たない）から候補を絞り、memories は残った行だけを rowid で引く。
-// 絞り込みの条件は旧文（下の projectKey 指定時の文）と同じ。射影の recallable は json_extract(...) IS NOT 0 と同じ式で、
-// memory_rowid は memories.rowid。LIMIT -1 OFFSET 0 は候補をマテリアライズし、結合順を保つ。
-// 最終の SELECT・GROUP BY・ORDER BY は旧文と同じ。集計は MAX/MIN/COUNT とグループキー順なので走査順は結果に出ない。
 const CONSOLIDATION_TARGETS_ALL_SQL = `WITH candidate AS (
        SELECT p.memory_rowid, COALESCE(p.topic_revision, p.updated_at) AS source_revision
        FROM memory_search_projection AS p
@@ -582,7 +555,7 @@ async function consolidationTargets(env: Env, now: Date, projectKey?: string): P
          AND json_extract(m.metadata_json, '$.memoryIndex.recallable') IS NOT 0
          AND json_extract(m.metadata_json, '$.sm_consolidation') IS NOT 1
          AND NOT EXISTS(SELECT 1 FROM memory_organization_versions WHERE memory_id=m.id)
-         ${projectKey === undefined ? "" : `AND ${CONSOLIDATION_PROJECT_KEY_SQL} = ?`}
+         AND ${CONSOLIDATION_PROJECT_KEY_SQL} = ?
      ), unconsolidated AS (
        SELECT raw.* FROM raw
        WHERE NOT EXISTS (
@@ -601,7 +574,7 @@ async function consolidationTargets(env: Env, now: Date, projectKey?: string): P
      LEFT JOIN memory_consolidation_projects AS project ON project.project_key = u.project_key
      GROUP BY u.project_key, project.last_success_at, project.initial_backfill_completed
      ORDER BY oldestUnconsolidatedAt ASC`,
-  ).bind(...(projectKey === undefined ? [] : [projectKey])).all<ConsolidationTarget>();
+  ).bind(projectKey).all<ConsolidationTarget>();
   return result.results.filter((target) => isConsolidationDue(target, now));
 }
 
@@ -663,7 +636,6 @@ async function releaseConsolidationLease(projectKey: string, token: string, env:
 
 async function newConsolidationSources(projectKey: string, env: Env): Promise<ConsolidationSource[]> {
   const MAX_NEW_CONSOLIDATION_SOURCES = 40;
-  // AI入力は最大5000 UTF-16単位。SQLのNUL終端だけは全文を渡し、既存の切詰めに任せる。
   const result = await env.DB.prepare(
     `SELECT m.id, m.container_tag AS containerTag,
             CASE WHEN instr(m.content, char(0)) > 0 THEN m.content ELSE substr(m.content, 1, 5000) END AS content,
@@ -696,7 +668,6 @@ type ActiveConsolidation = {
 };
 
 async function activeConsolidation(projectKey: string, env: Env): Promise<ActiveConsolidation | null> {
-  // 旧checkpointもAIへ渡す最大20000 UTF-16単位だけを取得する。NULはSQL切詰めを避ける。
   return await env.DB.prepare(
     `SELECT consolidation.id, consolidation.memory_id AS memoryId,
             CASE WHEN instr(memory.content, char(0)) > 0 THEN memory.content ELSE substr(memory.content, 1, 20000) END AS content,
@@ -947,8 +918,6 @@ async function consolidateMemoryProject(
   assertOptionalBoolean(body, "force");
   const target = await unconsolidatedTarget(env, projectId);
   if (!target) return json({ status: "no_unconsolidated_memories", projectId });
-  // target は同じ集計（遠い未来の now で全件 due 扱い）から得た行なので、現在時刻で判定し直すだけでよい。
-  // 以前は同じ集計を現在時刻でもう一度実行していた。
   if (body.force !== true && !isConsolidationDue(target, new Date())) {
     return json({ status: "not_due", projectId });
   }
@@ -987,7 +956,6 @@ async function runScheduledConsolidations(env: Env, ctx: ExecutionContext): Prom
   }
 }
 
-// 呼出元の新しい版を選ぶSQLを無効化条件へ組み込み、原文変更と同じbatchで確定する。
 function dependentConsolidationStatements(
   env: Env,
   sourceSql: string,
@@ -1041,8 +1009,6 @@ async function cleanupInvalidatedConsolidations(
   await removeInvalidatedConsolidations(invalidated.results, env, ctx);
 }
 
-// 無効化済みチェックポイントの派生記憶を片付ける。addMemory は対象行を書込み batch 内で読むため、
-// 行の取得方法とは分けてこの後処理だけを共有する。
 async function removeInvalidatedConsolidations(
   rows: readonly { memoryId: string; containerTag: string }[],
   env: Env,
@@ -1068,8 +1034,6 @@ async function hardDeleteMemory(id: string, env: Env, ctx: ExecutionContext): Pr
   if (!current) throw new HttpError(404, "Document not found");
   const now = new Date().toISOString();
   const results = await env.DB.batch([
-    // 消える記録の事実が直接置き換えていた事実を、DELETE の前に同じ batch で戻す。
-    // 存在しない ID では事実が無く、何も変えない。
     restoreUnsupportedFactsStatement(env, current.container_tag, now, {
       sql: "SELECT id FROM memories WHERE id = ?",
       values: [id],
@@ -1077,7 +1041,6 @@ async function hardDeleteMemory(id: string, env: Env, ctx: ExecutionContext): Pr
     ...dependentConsolidationStatements(env, "SELECT ?", [id], now),
     env.DB.prepare("DELETE FROM memories WHERE id = ?").bind(id),
   ]);
-  // 末尾の DELETE memories。先頭に文を足しても添字がずれないよう末尾で数える。
   if ((results.at(-1)?.meta.changes ?? 0) === 0) throw new HttpError(404, "Document not found");
   const invalidated = await env.DB.prepare(
     `SELECT consolidation.memory_id AS memoryId, memory.container_tag AS containerTag
@@ -1085,7 +1048,6 @@ async function hardDeleteMemory(id: string, env: Env, ctx: ExecutionContext): Pr
      JOIN memories AS memory ON memory.id = consolidation.memory_id
      WHERE consolidation.status = 'invalid' AND consolidation.updated_at = ?`,
   ).bind(now).all<{ memoryId: string; containerTag: string }>();
-  // 旧checkpointの事実が別コンテナの原文を抑制していた状態も復帰する。
   for (const containerTag of new Set([current.container_tag, ...invalidated.results.map((row) => row.containerTag)])) {
     await restoreUnsupportedFacts(env, containerTag);
   }
@@ -1100,12 +1062,8 @@ async function hardDeleteMemory(id: string, env: Env, ctx: ExecutionContext): Pr
   return new Response(null, { status: 204 });
 }
 
-// 版付きの経路が消す自分の記録（0件なら何も変えない）。sql は記録IDを返す版ガード込みの SELECT。
 type CurrentMemory = { sql: string; values: readonly (string | number)[] };
 
-// 復帰の判定条件は全件版と同じ。current があるときは、消える自分の排他的な事実と同じ
-// (container, subject_key, predicate_key) の組だけを見直す。DELETE の前に同じ batch で実行し、
-// 自分の事実が消える前なので、自分の事実は置き換え元として数えない。
 function restoreUnsupportedFactsStatement(
   env: Env,
   containerTag: string,
@@ -1146,7 +1104,6 @@ async function restoreUnsupportedFacts(env: Env, containerTag: string): Promise<
 }
 
 type ReplaceFactsOptions = {
-  // facts.updated_at だけに使う（既定は now）。
   factUpdatedAt?: string;
 };
 
@@ -1158,8 +1115,6 @@ function sourceProjectExpression(alias: string): string {
   END`;
 }
 
-// 事実の新旧は元記録の (updated_at, id) で決める。抽出が遅れた古い記録が新しい事実を上書きしない。
-// 同じ組の active が4件以上あるときは、順方向が上位3件に限られるため完全な順序独立にはならない（既知の制約）。
 async function replaceFacts(
   memory: EnrichmentMemory,
   facts: ExtractedFact[],
@@ -1276,7 +1231,6 @@ async function replaceFacts(
   }
   statements.push(...supersedeStatements);
   if (facts.length > 0) {
-    // 自分より新しい（元記録の (updated_at, id)）排他的な事実が既にあるなら、自分が置き換えられる。
     statements.push(
       env.DB.prepare(
         `INSERT OR IGNORE INTO fact_relations(
@@ -1304,7 +1258,6 @@ async function replaceFacts(
         memory.id,
         memory.topicRevision,
       ),
-      // restoreUnsupportedFactsStatement の正確な裏返し（往復を防ぐ）。updated_at は変えない。
       env.DB.prepare(
         `UPDATE facts INDEXED BY idx_facts_source SET status = 'superseded'
          WHERE source_memory_id = ? AND status = 'active' AND EXISTS (
@@ -1400,7 +1353,6 @@ async function enrichMemory(memory: EnrichmentMemory, env: Env): Promise<void> {
       error: diagnosticError(error, env),
     }));
     try {
-      // 完了した段階を保ち、中断した段階だけを再試行可能な失敗状態にする。
       await env.DB.prepare(
         `UPDATE memories
          SET embedding_status = CASE WHEN embedding_status IN ('pending', 'processing') THEN 'failed' ELSE embedding_status END,
@@ -1424,12 +1376,11 @@ async function enrichMemory(memory: EnrichmentMemory, env: Env): Promise<void> {
 
 function diagnosticError(error: unknown, env: Env): string {
   const message = error instanceof Error ? error.message : String(error);
-  const secret = env.MEMORY_API_KEY;
+  const secret = ownerKey(env);
   return truncateUtf16(secret ? message.replaceAll(secret, "[redacted]") : message, 2_000);
 }
 
 function organizationAttemptFence(memory: EnrichmentMemory): string {
-  // 同じ文書版の再試行でも、古い実行の結果を次のclaimへ書き込ませない。
   return memory.organizationAttempt ? ` AND is_forgotten=0 AND EXISTS(
     SELECT 1 FROM memory_organization_embedding_attempts a JOIN memory_organization_summaries s ON s.memory_id=a.memory_id
     WHERE a.memory_id=memories.id AND a.source_revision=memories.topic_revision AND a.token=? AND s.status='active'
@@ -1526,7 +1477,6 @@ async function runMemoryEnrichment(memory: EnrichmentMemory, env: Env): Promise<
     .bind(memory.skipFacts ? 1 : 0, memory.explicitTopics ? 1 : 0, memory.id, memory.updatedAt, memory.topicRevision)
     .run();
 
-  // 埋め込みは完了した時点で保存する。抽出が遅くて応答後の実行が打ち切られても、終わった埋め込みを失わない。
   const embedAndPersist = async (): Promise<{ result: PromiseSettledResult<number[]>; errors: string[] | null }> => {
     const result = await embedText(memory.content, env).then(
       (value): PromiseSettledResult<number[]> => ({ status: "fulfilled", value }),
@@ -1539,7 +1489,6 @@ async function runMemoryEnrichment(memory: EnrichmentMemory, env: Env): Promise<
     embedAndPersist(),
     extractEnrichment(memory.content, env),
   ]);
-  // 保存連鎖の例外は、従来どおり事実を保存せず enrichMemory へ再送出する。
   if (embeddedResult.status === "rejected") throw embeddedResult.reason;
   const embedded = embeddedResult.value;
   const embeddingResult = embedded.result;
@@ -1547,8 +1496,6 @@ async function runMemoryEnrichment(memory: EnrichmentMemory, env: Env): Promise<
 
   const errors = embedded.errors;
 
-  // Consolidated checkpoints derive from source memories, so publishing their
-  // extracted facts would duplicate and potentially supersede source facts.
   const facts = factStage(memory.skipFacts, enrichmentResult);
   if (facts.action === "replace") {
     try {
@@ -1636,22 +1583,9 @@ async function recentMemories(
   return result.results;
 }
 
-// 照合対象（索引タイトル・保存タイトル・説明・節・現行改訂の分類を改行などで連結し小文字化したもの）は、
-// migration 0014 のビュー memory_search_projection_source が唯一の定義で、射影テーブルの index_text 列に保存されている。
-// 以前は検索のたびに全行で JSON 抽出と分類の相関サブクエリを評価しており、本番 D1 で1入力あたり約1.2秒かかっていた。
-// 分類は改行で区切る。検索語は Intl.Segmenter の語要素から作るため改行を含まず、
-// `*語*` 形式の GLOB が区切りをまたいで一致することはない。よって「索引一致 OR いずれかの分類一致」と同値になる。
-// 式を変えるときは、ビューを作り直して全行を再度埋め戻す新しいマイグレーションが必要（server/tests/search-projection.test.mjs 参照）。
-
 async function indexedMemories(getPattern: () => string, containerTag: string | undefined, scope: string | undefined, env: Env, indexOnly: boolean, manualContext = false, session?: SessionFilter): Promise<RankedMemoryRow[]> {
   const { clause, parameters } = projectionSearchConditions(containerTag, scope, indexOnly, manualContext, "p.container_tag", session);
   const patterns = indexPatternList(getPattern());
-  // 分類・索引だけの一致はVectorize topKや本文FTSの順位に依存させない。
-  // 照合対象は射影テーブルの保存済みの値を読むだけで、memories の metadata（embedding を含む大きな行）や分類は読まない。
-  // `LIMIT -1 OFFSET 0` は SQLite のサブクエリ平坦化を止める境界で、重みを1行1回だけ計算させる。
-  // 非表示判定は重みが正の行だけに行う（AND なので結果は同じで、判定回数が全行から一致行に減る）。
-  // 同点は走査順（rowid昇順）と同じ順にするため row_order を最後の並べ替えキーに置き、
-  // 上限内の行だけを rowid で読み直して本文・metadata の一時保持を避ける。
   const result = await env.DB.prepare(
     `SELECT m.id, m.container_tag, ${searchContentColumn(true, "m")}, m.metadata_json, m.created_at, m.updated_at, m.topic_revision
      FROM (
@@ -1666,7 +1600,6 @@ async function indexedMemories(getPattern: () => string, containerTag: string | 
      CROSS JOIN memories AS m ON m.rowid = ranked.row_order
      WHERE ranked.weight > 0 AND ${organizationVisibleId("ranked.memory_id", enrichmentEnabled(env))}
      ORDER BY ranked.weight DESC, ranked.updated_at DESC, ranked.row_order LIMIT ?`,
-  // 重みの GLOB は文中で検索条件より前に現れるため、束縛値も検索語、条件、上限の順に渡す。
   ).bind(...patterns.map(({ pattern }) => pattern), ...parameters, MAX_LIMIT).all<RankedMemoryRow>();
   return result.results.map((row) => ({ ...row, lexicalMatch: true }));
 }
@@ -1690,18 +1623,7 @@ async function lexicalMemories(
       ? projectionSearchConditions(containerTag, scope, true, manualContext, "p.container_tag", session)
       : searchConditions(containerTag, scope, indexOnly, "m", manualContext, enrichmentEnabled(env), session);
     try {
-      // 索引優先の判定は射影テーブルの保存済みの版・照合対象で行い、一致行の memories は読まない。
-      // fts（平坦化を止める境界つき）で絞り込み・非表示判定・bm25 を求め、selected で優先度・順位の上位だけに切ってから、
-      // その行だけを rowid で memories から読み直す。読み直した後も同じキーで並べ直す。
-      // 同点の最後のキーは row_order（rowid）にする。FTS5 の走査は rowid 昇順なので、従来の「走査順のまま」と同じ並びになる
-      // （server/tests/search-projection.test.mjs が bm25 の同点を作って旧文と比べている）。
-      // 束縛値の順序（FTS 語、条件、索引語、上限）を従来と同じに保つため、? が文面のこの順に現れる CTE の形にしている。
-      // CROSS JOIN は FTS を外側に固定し、射影の全走査から FTS を引く計画を選ばせないためのもの。
-      // セッション絞り込みのときだけ向きを逆にし、射影を外側に固定する。task_session の索引（migration 0015）で少数の行に絞り、
-      // その行の rowid で FTS を引く（FTS 全体の一致を走査しない）。索引が無い（未適用の）サーバーでは射影の走査になり、遅いだけで結果は同じ。
-      // 全文検索だけの経路は従来の文をそのまま使う。
       const patterns = indexOnly ? indexPatternList(getPattern()) : [];
-      // セッション絞り込みでは射影を外側に置く（索引で行を絞り、その rowid で FTS を引く）。指定がなければ従来の文面のまま。
       const ftsFrom = session
         ? `FROM memory_search_projection AS p
              CROSS JOIN memories_fts ON memories_fts.rowid = p.memory_rowid`
@@ -1734,7 +1656,6 @@ async function lexicalMemories(
           .all<RankedMemoryRow>();
       if (result.results.length > 0) {
         if (!indexOnly || query.normalize("NFKC") === query) return result.results;
-        // FTSの正規化で別表記だけが一致しても、元の表記の本文一致を見落とさない。
         normalizedFtsRows = result.results;
       }
     } catch (error) {
@@ -1747,18 +1668,11 @@ async function lexicalMemories(
       ? projectionSearchConditions(containerTag, scope, true, manualContext, "m.container_tag", session)
       : searchConditions(containerTag, scope, indexOnly, "", manualContext, enrichmentEnabled(env), session);
     const patterns = indexOnly ? indexPatternList(getPattern()) : [];
-    // セッション絞り込みでは射影を外側に置く（task_session の索引で行を絞り、その rowid で memories を読む）。指定がなければ従来の文面のまま。
     const instrFrom = session
       ? `FROM memory_search_projection AS p
              CROSS JOIN memories AS m ON m.rowid = p.memory_rowid`
       : `FROM memories AS m
              CROSS JOIN memory_search_projection AS p ON p.memory_rowid = m.rowid`;
-    // 本文の部分一致は memories の本文を読むしかないため memories を外側に置き、本文が一致した行だけ射影を rowid で引く
-    // （条件の文面上の順序は束縛値の順序を従来と同じに保つためのもので、評価の順序は SQLite が列の依存から決める）。
-    // コンテナ指定は memories 側の列で書き、従来どおり idx_memories_container_updated で読む行を絞る。
-    // 射影には content 列が無いので、修飾なしの content は memories の本文を指す（既存テストが文面で分岐を見分けている）。
-    // 絞り込み・索引の版・照合対象は射影の保存済みの値を使い、metadata の JSON 抽出と分類の読み取りをしない。
-    // 同点は従来どおり走査順（rowid 昇順）にし、それを row_order で明示する。
     const result = await env.DB.prepare(indexOnly
         ? `SELECT id, container_tag, content, metadata_json, created_at, updated_at, topic_revision
            FROM (
@@ -1782,11 +1696,6 @@ async function lexicalMemories(
   return [];
 }
 
-// 非表示行（整理済みで隠された原本）のベクトルが Vectorize に残っている可能性を判定する。
-// 非表示行は必ず memory_organization_coverage か memory_organization_group_members に含まれる（migration 0009）。
-// vector_status='disabled' かつ vector_attempted_at ありは「削除済みで照合済み」なので topK を占有しない。
-// CROSS JOIN は読む順序を固定して memories の全走査を避けるためのもので、OR で1文にまとめると読み取り行数が急増するため分けている。
-// 判定に失敗したときは安全側（可能性あり）に倒し、従来どおり状態で絞らない。
 async function hiddenVectorsMayRemain(env: Env): Promise<boolean> {
   const pending = `(hidden_memory.vector_status <> 'disabled' OR hidden_memory.vector_attempted_at IS NULL)
         AND EXISTS(SELECT 1 FROM memory_organization_hidden AS h WHERE h.memory_id = hidden_source.memory_id)`;
@@ -1822,16 +1731,10 @@ async function semanticMemories(
   const MAX_D1_VECTOR_SCAN = 200;
   if (!enrichmentEnabled(env)) return [];
   try {
-    // 非表示行のベクトルが残り得るかの判定は埋め込み生成と並行して始める（scope 指定時は不要）。
     const hiddenVectorsPending = scope ? Promise.resolve(false) : hiddenVectorsMayRemain(env);
     const vector = await embedText(query, env);
     const rowLimit = candidateLimit(limit);
     const { clause, parameters: fallbackParameters } = searchConditions(containerTag, scope, indexOnly, "", manualContext, enrichmentEnabled(env), session);
-    // sessionId 指定も同じ扱いにする。Vectorize の topK は他セッションの記録で埋まり得るため、
-    // 指定セッションの記録は D1 の embedding_json から直接候補に戻す（updated_at の新しい順に MAX_D1_VECTOR_SCAN 件まで）。
-    // Vectorizeはsm_scopeで絞れないため、scope検索ではD1のindexed行も候補に戻す。
-    // 非表示行のベクトルが削除済み・照合済みなら topK を占有しないので、未索引状態の行だけを D1 から探す。
-    // CHECK 制約上 IN 句は `<> 'indexed'` と同値で、索引を直接使える。
     const hiddenPending = await hiddenVectorsPending;
     const vectorStatusClause = semanticVectorStatusClause(scope, session, hiddenPending);
     fallbackParameters.push(MAX_D1_VECTOR_SCAN);
@@ -1923,7 +1826,6 @@ async function semanticMemories(
 }
 
 async function registeredManualOnlyIds(rows: Array<{id:string;metadata_json:string}>,env:Env): Promise<Set<string>> {
-  // marker自体は利用者の任意metadata。生成版の正本にあるIDだけを採用する。
   const candidates=rows.filter(row=>row.metadata_json.includes('"sm_organization_manual_only"') && parseMetadata(row.metadata_json).sm_organization_manual_only===true).map(row=>row.id);
   if(!candidates.length)return new Set();
   const registered=await env.DB.prepare("SELECT memory_id FROM memory_organization_versions WHERE memory_id IN(SELECT value FROM json_each(?))")
@@ -1932,7 +1834,6 @@ async function registeredManualOnlyIds(rows: Array<{id:string;metadata_json:stri
 }
 async function indexSearchRows(rows: RankedMemoryRow[], getTerms: () => string[], env: Env, indexOnly = true): Promise<RankedMemoryRow[]> {
   if (rows.length === 0) return rows;
-  // 選ばれた候補だけの全文を読む。旧文書も保存済み文書も、追加HTTPなしで同じ入口を作る。
   const terms = getTerms();
   const projected: RankedMemoryRow[] = [];
   for (let offset = 0; offset < rows.length; offset += MAX_LIMIT) {
@@ -1986,14 +1887,11 @@ async function searchMemories(body: JsonObject, env: Env): Promise<JsonObject & 
       semanticMemories(query, containerTag, limit, scope, env, indexOnly, manualContext, session),
       indexOnly || allContainers ? indexedMemories(getPattern, containerTag, scope, env, indexOnly, manualContext, session) : Promise.resolve([]),
     ]);
-    // RRFの重複加点で索引一致を切り捨てず、分類・原文の関連度を判定してから最終上限に絞る。
     rows = mergeRankedMemories([...lexical, ...indexed], semantic, indexOnly || allContainers ? MAX_LIMIT * 3 : limit);
   }
 
   if (indexOnly) {
     const { clause, parameters } = searchConditions(containerTag, scope, true, "m", manualContext, enrichmentEnabled(env), session);
-    // A relevant older checkpoint must not disappear merely because the shared
-    // container has more than one page of newer project checkpoints.
     parameters.push(MAX_INDEX_LEXICAL_SCAN);
     const active = await env.DB.prepare(
       `SELECT m.id, m.container_tag, ${searchContentColumn(true, "m")}, json_remove(m.metadata_json, '$.sourceMemoryIds') AS metadata_json, m.topic_revision,
@@ -2003,7 +1901,6 @@ async function searchMemories(body: JsonObject, env: Env): Promise<JsonObject & 
        WHERE consolidation.status = 'active' AND ${clause}
        ORDER BY consolidation.updated_at DESC LIMIT ?`,
     ).bind(...parameters).all<RankedMemoryRow>();
-    // 絞り込みで読んだ索引行の分類はそのまま使い、索引を持たない行の分類だけを追加で読む。
     const filtered = query ? await filterIndexLexicalRows(active.results, getTerms(), env) : { rows: active.results, topics: undefined };
     const relevant = filtered.rows;
     const activeTopics = await topicsByMemory(relevant, env, filtered.topics);
@@ -2046,7 +1943,6 @@ async function searchMemories(body: JsonObject, env: Env): Promise<JsonObject & 
     const manualOnly=await registeredManualOnlyIds(rows,env);
     rows=rows.map(row=>manualOnly.has(row.id)?{...row,metadata_json:JSON.stringify(manualOnlyMetadata(parseMetadata(row.metadata_json),true))}:row);
   }
-  // 本文の再読込後に読んだ分類（rankedTopics）があれば、絞り込み後の行はその部分集合なので読み直さない。
   const topics = await topicsByMemory(rows, env, rankedTopics);
   const containers = allContainers ? await env.DB.prepare(
     "SELECT DISTINCT container_tag AS tag FROM memories WHERE is_forgotten = 0 ORDER BY container_tag",
@@ -2093,8 +1989,6 @@ async function addMemory(request: Request, env: Env, ctx: ExecutionContext): Pro
   const generatedId = crypto.randomUUID();
   const customId = requestedCustomId ?? generatedId;
   if (requestedCustomId) {
-    // 生成要約と生成チェックポイントの事前確認を1往復にまとめる。EXISTS は常に1行返すため列値で判定し、
-    // 従来どおり要約の拒否を優先する。公開後の競合は下の upsert の NOT EXISTS 条件が最終的に拒否する。
     const generated = await env.DB.prepare(
       `SELECT
          EXISTS(SELECT 1 FROM memory_organization_versions s JOIN memories m ON m.id=s.memory_id
@@ -2115,8 +2009,6 @@ async function addMemory(request: Request, env: Env, ctx: ExecutionContext): Pro
   } = initialEnrichmentStatuses(shouldEnrich, explicitTopics);
   const topicRevision = crypto.randomUUID();
 
-  // 先頭2文の位置は固定（memoryWrite と競合テストの割込み条件が依存する）。保存行の ID と、この保存で
-  // 無効化したチェックポイントは、batch 末尾の SELECT で同じトランザクションの確定状態から読む。
   const writeResults = await env.DB.batch([
     env.DB.prepare(
       `INSERT INTO container_tags(tag, name, created_at, updated_at) VALUES (?, ?, ?, ?)
@@ -2188,7 +2080,6 @@ async function addMemory(request: Request, env: Env, ctx: ExecutionContext): Pro
     env.DB.prepare(
       "SELECT id FROM memories WHERE container_tag = ? AND custom_id = ?",
     ).bind(containerTag, customId),
-    // cleanupInvalidatedConsolidations と同じ条件。原文 ID は上の行と同じ (container_tag, custom_id) で引く。
     env.DB.prepare(
       `SELECT consolidation.memory_id AS memoryId, memory.container_tag AS containerTag
        FROM memory_consolidations AS consolidation
@@ -2204,11 +2095,9 @@ async function addMemory(request: Request, env: Env, ctx: ExecutionContext): Pro
   ]);
   const memoryWrite = writeResults[1];
 
-  // 事前確認の後に公開されたcheckpointも、同じ書込みSQLの正本条件で拒否する。
   if ((memoryWrite?.meta.changes ?? 0) === 0) {
     throw new HttpError(409, "Generated checkpoints cannot be edited; update their source documents instead");
   }
-  // 同一トランザクションで upsert が成功していれば行は必ずあるため、欠落は応答不備として扱う。
   const storedId = (writeResults.at(-2)?.results?.[0] as { id?: unknown } | undefined)?.id;
   const invalidated = writeResults.at(-1)?.results as { memoryId: string; containerTag: string }[] | undefined;
   if (typeof storedId !== "string" || !invalidated) {
@@ -2280,7 +2169,6 @@ async function profile(request: Request, env: Env): Promise<Response> {
   }
 
   const { clause, parameters } = searchConditions(containerTag, scope, false, "", false, enrichmentEnabled(env));
-  // SQLはコードポイント単位。末尾判定用の1文字とNUL時の全文でUTF-16のexcerpt契約を保つ。
   const rows = await env.DB.prepare(
     `SELECT CASE WHEN instr(content, char(0)) > 0 THEN content ELSE substr(content, 1, 1201) END AS content
      FROM memories WHERE ${clause}
@@ -2328,7 +2216,6 @@ async function retryEnrichment(
   if (!enrichmentEnabled(env)) throw new HttpError(409, "AI enrichment is disabled");
   const body = await readJson(request);
   const id = stringValue(body.id, "id", 64);
-  // 本文は埋め込み(最大60000 UTF-16単位)と事実・トピック抽出だけが消費する。
   const row = await env.DB.prepare(
     `SELECT id, container_tag,
             CASE WHEN instr(content, char(0)) > 0 THEN content ELSE substr(content, 1, ${MAX_EMBEDDING_CONTENT_LENGTH}) END AS content,
@@ -2358,7 +2245,6 @@ async function retryEnrichment(
     SELECT 1 FROM memory_consolidation_sources AS source
     WHERE source.consolidation_id = consolidation.id AND source.memory_id = ?
   )`;
-  // 再強化の版更新と依存checkpointの無効化を同じトランザクションで確定する。
   const results = await env.DB.batch([
     env.DB.prepare(
       `UPDATE memories
@@ -2453,9 +2339,6 @@ async function getVectorsByIds(env: Env, ids: string[]): Promise<VectorizeVector
 async function reconcileForgottenVectors(env: Env): Promise<void> {
   const MAX_FORGOTTEN_VECTOR_SCAN = 100;
   const result = await env.DB.prepare(
-    // 忘却済み（is_forgotten=1）と非表示の2枝を枝ごとに LIMIT して併合する。2枝が重ならず重複も出ないのは、
-    // memory_organization_hidden が 0009 のビュー定義で is_forgotten=0 の行だけを返すことが前提（変更時は同値を確かめ直す）。
-    // 同点の順は旧文の走査順（rowid）に揃える。
     `SELECT id FROM (
        SELECT * FROM (SELECT id, COALESCE(vector_attempted_at, updated_at) AS k, rowid AS r
          FROM memories WHERE is_forgotten = 1
@@ -2534,7 +2417,6 @@ async function vectorStatus(env: Env): Promise<Response> {
 }
 
 async function retryOrganizationEmbeddings(env: Env, selectedIds?: string[], force = false): Promise<void> {
-  // 一般enrichmentの再試行契約を保ち、まとめの埋め込みだけを排他的に取得する。
   if (!enrichmentEnabled(env) || selectedIds?.length === 0) return;
   const rows = await env.DB.prepare(`SELECT m.id,m.container_tag,m.content,m.metadata_json,m.updated_at,m.topic_revision
     FROM memory_organization_summaries s JOIN memories m ON m.id=s.memory_id
@@ -2600,8 +2482,6 @@ const EMBEDDING_RETRY_MAX_ATTEMPTS = 5;
 const EMBEDDING_RETRY_TIMEOUT_MS = 60_000;
 const SQL_NOW = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
 
-// 埋め込みが無いまま残った行の候補条件。通常の補強が動いている行（更新20分以内）、整理のまとめ、整理で隠れた行、
-// recallable:false、topic_revision なしは対象にしない。非表示判定は一括評価の形（束縛 id にしない）にする。
 function embeddingRetryCandidate(alias: string): string {
   return `${alias}.is_forgotten=0 AND ${alias}.embedding_json IS NULL AND ${alias}.embedding_status IN ('pending','processing','failed')
     AND ${alias}.topic_revision IS NOT NULL AND ${alias}.updated_at<strftime('%Y-%m-%dT%H:%M:%fZ','now','-20 minutes')
@@ -2610,8 +2490,6 @@ function embeddingRetryCandidate(alias: string): string {
     AND ${organizationVisible(alias, true)}`;
 }
 
-// 拾い直しの権利を AI の前に確保する。試行回数と次回時刻（15分、1時間、6時間、24時間）を1文で更新し、changes=0 なら呼ばない。
-// 版が変わった行は1回目に戻す。
 async function claimEmbeddingRetry(row: Pick<MemoryRow, "id" | "updated_at" | "topic_revision">, env: Env): Promise<boolean> {
   const attempts = `CASE WHEN memory_embedding_retries.source_revision=excluded.source_revision THEN memory_embedding_retries.attempts+1 ELSE 1 END`;
   const result = await env.DB.prepare(
@@ -2646,7 +2524,6 @@ async function retryMissingEmbedding(
       (value): PromiseSettledResult<number[]> => ({ status: "fulfilled", value }),
       (reason): PromiseSettledResult<number[]> => ({ status: "rejected", reason }),
     ),
-    // 打ち切った後に遅れて返った埋め込みは、結果として使わず保存しない。
     new Promise<PromiseSettledResult<number[]>>((resolve) => {
       timer = setTimeout(
         () => resolve({ status: "rejected", reason: new Error(`embedding retry timed out after ${EMBEDDING_RETRY_TIMEOUT_MS / 1000}s`) }),
@@ -2654,11 +2531,8 @@ async function retryMissingEmbedding(
       );
     }),
   ]).finally(() => clearTimeout(timer));
-  // 処理中に版が変わった・忘却された・recallable:false になった行へは書かない。
   if (!enrichmentEnabled(env) || !(await memoryStillCurrent(memory, env))) return;
   if (result.status === "rejected") {
-    // 失敗は persistMemoryEmbedding を通さない。/v4/enrich は updated_at を変えずに新しい版・pending へ進めるため、
-    // 並走した通常側が先に保存した埋め込みを failed に戻さないよう、版・生存・埋め込み未保存・claim 済みを条件にする。
     const message = diagnosticError(`embedding: ${String(result.reason)}`, env);
     console.error(JSON.stringify({ event: "embedding_retry_failed", memoryId: memory.id, revision: memory.topicRevision, error: message }));
     await env.DB.prepare(
@@ -2672,8 +2546,6 @@ async function retryMissingEmbedding(
   await env.DB.prepare("DELETE FROM memory_embedding_retries WHERE memory_id=? AND source_revision=?")
     .bind(memory.id, memory.topicRevision).run();
   if (errors.length === 0) {
-    // 埋め込み由来（"embedding: " だけ）の記録だけを消す。事実・トピックなど他の段階の記録（"; " 連結）や、
-    // 2,000字で切り詰められた記録は残す。
     await env.DB.prepare(
       `UPDATE memories SET enrichment_error=NULL
        WHERE id=? AND updated_at=? AND topic_revision=? AND is_forgotten=0 AND embedding_json IS NOT NULL
@@ -2710,32 +2582,24 @@ async function retryMissingEmbeddings(env: Env): Promise<void> {
   if (failures[0]) throw failures[0].reason;
 }
 
-// 抽出（事実・トピック）の拾い直しの設定。Workers AI の消費を抑える値をここだけに置く。
-// 件数を減らすときは EXTRACTION_RETRY_INTERVAL_MINUTES を大きくする（30分に1件＝48件/日、60分なら24件/日）。
 const EXTRACTION_RETRY_INTERVAL_MINUTES = 30;
 const EXTRACTION_RETRY_CRON_PERIOD_MINUTES = 15;
-// その日（UTC）の新規がこの件数以上なら、通常の補強で無料枠を使うため拾わない。
 const EXTRACTION_RETRY_BUSY_DAY_THRESHOLD = 300;
 const EXTRACTION_RETRY_MAX_ATTEMPTS = 3;
 const EXTRACTION_RETRY_TIMEOUT_MS = 180_000;
 const EXTRACTION_RETRY_CONTENT_LENGTH = 8_000;
 const EXTRACTION_PENDING_STATUSES = "('pending','processing','failed')";
-// 期限付き一括モード（env.EXTRACTION_BACKLOG_UNTIL）。滞留を一時的に早く片付ける。期限の7日前から有効になる。
 const EXTRACTION_BACKLOG_BATCH_SIZE = 20;
 const EXTRACTION_BACKLOG_CONCURRENCY = 4;
 const EXTRACTION_BACKLOG_START_LIMIT_MS = 8 * 60_000;
 
-// scheduledTime の15分枠のうち、間隔に当たる枠（既定は毎時15分と45分）の枠番号を返す。当たらなければ null。
-// EXTRACTION_RETRY_CRON_PERIOD_MINUTES は wrangler.jsonc の cron（*/15）と合わせる前提。切り上げるので設定した間隔より頻繁にならない。
 function extractionRetrySlot(scheduledTime: number): number | null {
   if (!Number.isFinite(scheduledTime)) return null;
   const slots = Math.max(1, Math.ceil(EXTRACTION_RETRY_INTERVAL_MINUTES / EXTRACTION_RETRY_CRON_PERIOD_MINUTES));
   const period = Math.floor(scheduledTime / (EXTRACTION_RETRY_CRON_PERIOD_MINUTES * 60_000));
-  // 枠番号は15分枠の開始時刻（分）。間隔の定数を変えても減らないので、確保が止まらない。
   return period % slots === slots - 1 ? period * EXTRACTION_RETRY_CRON_PERIOD_MINUTES : null;
 }
 
-// 同じ枠（同じ scheduledTime の重複起動を含む）で AI を2回呼ばないよう、枠番号を1文で確保する。大きい時だけ更新し、changes=0 なら呼ばない。
 async function claimExtractionRetrySlot(slot: number, env: Env): Promise<boolean> {
   const result = await env.DB.prepare(
     `INSERT INTO memory_extraction_retry_slot(id,slot) VALUES(1,?)
@@ -2752,8 +2616,6 @@ async function extractionRetryBusyDay(env: Env, scheduledTime: number): Promise<
   return (row?.n ?? 0) >= EXTRACTION_RETRY_BUSY_DAY_THRESHOLD;
 }
 
-// 抽出が未完了のまま残った行の候補条件（部分索引 idx_memories_extraction_backlog と同じ条件を含める）。
-// 通常の補強と /v4/enrich の埋め込み（20分以内）、整理のまとめ、recallable:false、topic_revision なしは対象にしない。
 function extractionRetryCandidate(alias: string): string {
   return `${alias}.is_forgotten=0 AND ${alias}.embedding_status='done'
     AND (${alias}.fact_status IN ${EXTRACTION_PENDING_STATUSES} OR ${alias}.topic_status IN ${EXTRACTION_PENDING_STATUSES})
@@ -2775,7 +2637,6 @@ type ExtractionRetryRow = {
   topic_status: string;
 };
 
-// 拾い直しの権利を AI の前に確保する。試行回数と次回時刻（6時間、24時間）を1文で更新し、changes=0 なら呼ばない。
 async function claimExtractionRetry(row: Pick<ExtractionRetryRow, "id" | "updated_at" | "topic_revision">, env: Env): Promise<boolean> {
   const attempts = `CASE WHEN memory_extraction_retries.source_revision=excluded.source_revision THEN memory_extraction_retries.attempts+1 ELSE 1 END`;
   const result = await env.DB.prepare(
@@ -2792,7 +2653,6 @@ async function claimExtractionRetry(row: Pick<ExtractionRetryRow, "id" | "update
   return (result.meta.changes ?? 0) > 0;
 }
 
-// extractEnrichment を1回だけ呼ぶ。打ち切った後に遅れて返った結果は使わず、タイマーは必ず片付ける。
 async function extractWithTimeout(content: string, env: Env): Promise<PromiseSettledResult<ExtractedEnrichment>> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([
@@ -2809,7 +2669,6 @@ async function extractWithTimeout(content: string, env: Env): Promise<PromiseSet
   ]).finally(() => clearTimeout(timer));
 }
 
-// 未完了の側だけを書く。done・disabled の側は変えない。失敗した側は版条件付きで failed にし、エラー文を返す。
 async function persistExtractionRetry(
   memory: EnrichmentMemory,
   needs: { facts: boolean; topics: boolean },
@@ -2863,7 +2722,6 @@ async function finishExtractionRetry(memory: EnrichmentMemory, errors: string[],
     await env.DB.prepare("DELETE FROM memory_extraction_retries WHERE memory_id=? AND source_revision=?")
       .bind(memory.id, memory.topicRevision).run();
   }
-  // 抽出由来（"fact " / "topic classification: "）の記録だけを書き換える。埋め込みなど他の段階の記録は残す。
   await env.DB.prepare(
     `UPDATE memories SET enrichment_error=?
      WHERE id=? AND updated_at=? AND topic_revision=? AND is_forgotten=0
@@ -2885,7 +2743,6 @@ async function retryMissingExtraction(row: ExtractionRetryRow, env: Env): Promis
     projectId: typeof metadata.sm_project_id === "string" ? metadata.sm_project_id : undefined,
   };
   const needs = { facts: extractionPending(row.fact_status), topics: extractionPending(row.topic_status) };
-  // 明示トピックはAIなしで保存する。残りが無ければAIを呼ばない。
   if (needs.topics && explicitTopics) {
     if (!enrichmentEnabled(env) || !(await memoryStillCurrent(memory, env))) return;
     await replaceTopics(memory, explicitTopics, null, env);
@@ -2914,8 +2771,6 @@ function extractionRetrySelect(limit: number): string {
      ORDER BY m.updated_at DESC LIMIT ${limit}`;
 }
 
-// 一括モード: 15分枠ごとに最大 BATCH 件を同時 CONCURRENCY 件で処理する。忙しい日の判定は飛ばし、cron の処理開始（前段を含む）から8分を過ぎたら新しい行を始めない。
-// 候補・行の確保・3回・180秒・書き込みは通常の retryMissingExtraction をそのまま使う。1件の失敗で残りを止めず、最初の例外を最後に再送出する。
 async function retryMissingExtractionsBacklog(env: Env, scheduledTime: number, startedAt: number): Promise<void> {
   const slot = Math.floor(scheduledTime / (EXTRACTION_RETRY_CRON_PERIOD_MINUTES * 60_000)) * EXTRACTION_RETRY_CRON_PERIOD_MINUTES;
   const rows = (await env.DB.prepare(extractionRetrySelect(EXTRACTION_BACKLOG_BATCH_SIZE)).all<ExtractionRetryRow>()).results;
@@ -2937,8 +2792,6 @@ async function retryMissingExtractionsBacklog(env: Env, scheduledTime: number, s
   if (failures.length > 0) throw failures[0];
 }
 
-// 1枠に最大1件。AI有効 → 時刻枠 → 忙しい日 → 候補1件 → 枠の確保 → 行の確保 → AI 1回の順に絞る。
-// 期限付きの一括モード（EXTRACTION_BACKLOG_UNTIL）の間だけ、上を飛ばして一括で処理する。
 async function retryMissingExtractions(env: Env, scheduledTime: number, startedAt: number): Promise<void> {
   if (enrichmentEnabled(env) && extractionBacklogActive(env.EXTRACTION_BACKLOG_UNTIL, scheduledTime)) return retryMissingExtractionsBacklog(env, scheduledTime, startedAt);
   const slot = extractionRetrySlot(scheduledTime);
@@ -2947,7 +2800,6 @@ async function retryMissingExtractions(env: Env, scheduledTime: number, startedA
   if (row && await claimExtractionRetrySlot(slot, env)) await retryMissingExtraction(row, env);
 }
 
-// 15分 cron: 前段が失敗しても次の段を実行し、最初の例外を最後に再送出する。
 async function runVectorMaintenance(env: Env, scheduledTime = Number.NaN): Promise<void> {
   const startedAt = Date.now();
   let failure: { error: unknown } | undefined;
@@ -3171,11 +3023,6 @@ async function listDocuments(request: Request, env: Env): Promise<Response> {
   const body = await readJson(request);
   const listRequest = parseListDocumentsRequest(body);
   const { projection, recentTasks, page, limit, offset } = listRequest;
-  // 直近作業は、射影テーブル p の保存済みの値で絞る（migration 0014）。
-  // recent_eligible は従来の5条件（想起可能・チェックポイント以外・会話・空白以外の文字列 sessionId）をまとめた値で、
-  // 忘却済みの行は射影に無い。enrichmentEligible の想起可能条件は recent_eligible に含まれるため、重ねて書かない
-  // （書くと部分索引に無い列を読むことになり、索引だけで候補を作れなくなる）。
-  // `p.recent_eligible = 1` は部分索引 idx_memory_search_projection_recent の条件と文字どおり同じ形にしておく。
   const { conditions, parameters, recentConditions } = documentListFilters(listRequest);
   const where = conditions.join(" AND ");
   const columns = projection === "index"
@@ -3186,10 +3033,6 @@ async function listDocuments(request: Request, env: Env): Promise<Response> {
       : projection === "capture"
         ? "m.id, m.metadata_json"
         : DOCUMENT_DISPLAY_COLUMNS;
-  // 直近作業のキー（元の作業日時・プロジェクト・セッション・turn/part）は射影テーブルに保存済みの値を使う。
-  // 元の作業日時は再importによるupdated_atの更新を最近の作業と誤認しないためのもので、timezoneの正規化・
-  // 日付の繰上がりと非文字列の除外・作成日時へのフォールバックを含めて、式はビュー memory_search_projection_source にある。
-  // 候補は部分索引 idx_memory_search_projection_recent だけで作れる（窓関数の PARTITION BY / ORDER BY と同じ列順）。
   const recentWhere = recentConditions.join(" AND ");
   const recentPrefix = recentTasks ? `WITH candidates AS (
     SELECT p.memory_id AS id, p.created_at, p.updated_at, p.task_turn, p.task_part, p.source_date, p.task_project, p.task_session
@@ -3207,9 +3050,6 @@ async function listDocuments(request: Request, env: Env): Promise<Response> {
   ) ` : "";
   const table = "memories";
   const selection = recentTasks ? "1 = 1" : where;
-  // 直近タスクの総数は、グループ化済みの同じ走査から窓関数で求める（LIMIT/OFFSET より前に評価される）。
-  // 以前は同じ全件走査を件数用にもう一度行っており、プロンプトごとの D1 負荷が2倍になっていた。
-  // D1 は1データベースを単一スレッドで処理するため、同時セッションが重なると過負荷で失敗しやすい。
   const countStatement = env.DB.prepare(recentTasks
     ? `SELECT COUNT(*) AS total FROM (SELECT 1 FROM memory_search_projection AS p WHERE ${recentWhere} GROUP BY p.task_project, p.task_session)`
     : `SELECT COUNT(*) AS total FROM ${table} AS m WHERE ${selection}`).bind(...parameters);
@@ -3221,7 +3061,6 @@ async function listDocuments(request: Request, env: Env): Promise<Response> {
   let rowsResult: D1Result<Record<string, unknown>>;
   if (recentTasks) {
     rowsResult = await rowsStatement.all();
-    // 範囲外のページでは行が無く総数を得られないため、そのときだけ従来の件数文で補う。
     total = rowsResult.results.length
       ? readTotal(rowsResult.results[0], "recent_total")
       : readTotal((await countStatement.all()).results[0], "total");
@@ -3349,7 +3188,6 @@ async function updateDocument(
     .bind(id)
     .first<DocumentUpdateRow>();
   if (!current) throw new HttpError(404, "Document not found");
-  // メタデータの差し替えでも生成物の識別を迂回できないよう正本を照合する。
   if (await env.DB.prepare("SELECT summary_id FROM memory_organization_versions WHERE memory_id=?").bind(id).first()) {
     throw new HttpError(409, "Generated summaries cannot be edited");
   }
@@ -3641,7 +3479,7 @@ async function route(request: Request, env: Env, ctx: ExecutionContext): Promise
       response = await handleMcpRequest(request, {
         api: inner => worker.fetch(inner, env, ctx),
         version: packageMetadata.version,
-        apiKey: env.MEMORY_API_KEY,
+        apiKey: ownerKey(env),
       });
     }
     const headers = new Headers(response.headers);
@@ -3696,7 +3534,6 @@ async function route(request: Request, env: Env, ctx: ExecutionContext): Promise
     return addMemory(request, env, ctx);
   }
   if (url.pathname === "/v3/documents/list" && request.method === "POST") return listDocuments(request, env);
-  // /v3/search は旧クライアント互換の別名で、/v4/search と同じ処理・応答を返す。
   if ((url.pathname === "/v3/search" || url.pathname === "/v4/search") && request.method === "POST") {
     const result = await searchMemories(await readJson(request), env);
     return json({ ...result, total: result.results.length });
@@ -3731,7 +3568,6 @@ async function route(request: Request, env: Env, ctx: ExecutionContext): Promise
   throw new HttpError(404, "Not found");
 }
 
-// 不正な % 列は未知ルートと同じ 404 にする（URIError を 500 にしない）。
 function decodePathSegment(segment: string): string {
   try {
     return decodeURIComponent(segment);
@@ -3756,7 +3592,6 @@ const worker = {
         }),
       );
       if (overloaded) {
-        // D1 の過負荷は一時的なため、再試行可能な 503 と待ち時間を返す。本文は固定文言にする。
         const response = json({ error: { message: "Memory database is temporarily overloaded; retry later" } }, 503);
         response.headers.set("Retry-After", "10");
         return response;

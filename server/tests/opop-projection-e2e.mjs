@@ -1,8 +1,3 @@
-// 失敗条件: SQL/JSの文字数差・NULで本文/ellipsis/AI入力が変わる、scope/同時刻順序/40件境界が変わる、
-// metadata/embeddingが欠落する、PATCHの生成物/競合ガードが弱まる、取得量が減らない。
-// 再強化のembedding/facts/topics入力が変わる、非同期中の版更新/forget/除外で古い結果を保存する、保存全文を切り詰める。
-// 既存の長いcheckpoint引継ぎでAIのpreviousCheckpoint/累積membership/置換動作が変わる。
-// 実行: cargo xtask server-test
 import test, { assert, recordMetrics } from "./support/test.mjs";
 import { DatabaseSync } from "./support/sqlite.mjs";
 import observed from "./support/observed.mjs";
@@ -82,7 +77,6 @@ function verifyReadContract(name,result,f){
   "a".repeat(5500) + "\0tail", "q".repeat(200_000)];
 
 const profileExpected=['short','a'.repeat(1200),'界'.repeat(1200)+'…','a'.repeat(1199)+'…','😀'.repeat(600),'😀'.repeat(600)+'…','界'.repeat(1200)+'…','a'.repeat(1200)+'…','before\0'+'界'.repeat(1193)+'…','a'.repeat(1200)+'…','q'.repeat(1200)+'…'];
-// Scalar iteration gives an independent UTF-16 boundary oracle for these transport fixtures.
 function prefixWithin(text,limit){let result='';for(const scalar of text){if(result.length+scalar.length>limit)break;result+=scalar}return result}for (const [index, content] of contents.entries()) compare(`profile UTF-16/NUL boundary ${index}`, async (f) => {
   f.seed("profile", content, { metadata: { padding: "m".repeat(20_000), sm_scope: "private" } });
   const result = await f.api("/v4/profile", { containerTag: "memories", q: "  ", filters: privateFilters });

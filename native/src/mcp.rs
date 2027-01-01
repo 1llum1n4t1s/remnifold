@@ -1,4 +1,3 @@
-// JSONスキーマは既存のMCP公開契約を維持する。
 fn tools() -> serde_json::Value {
     serde_json::from_str(r###"[{"name":"search_memory","description":"Search concise memory indexes by topic across every nonempty Remnifold space, independent of the current work folder. Returns document IDs, source spaces and dates; use getDocument for details. An explicit containerTag restricts the search to that space.","inputSchema":{"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":1000},"includeProfile":{"type":"boolean","default":false,"description":"Compatibility option. true adds the searched-space index, never extracted factual profiles."},"containerTag":{"type":"string","minLength":1,"maxLength":160,"description":"Optional memory space tag"},"sessionId":{"type":"string","minLength":1,"maxLength":160,"description":"Search only the records of the session with this ID. \"current\" is resolved by the Remnifold Claude Code hook to the current session."}},"required":["query"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},{"name":"add_memory","description":"Save or forget a memory in the user's Cloudflare D1 database. Saves use the shared memories container by default; sourceFolder optionally records workspace provenance. Forget accepts a documentId from search/list/getDocument or exact stored content, and is always restricted to one explicit or default container.","inputSchema":{"type":"object","properties":{"content":{"type":"string","minLength":1,"maxLength":200000,"description":"Content to save, or exact stored content to forget when documentId is unavailable"},"documentId":{"type":"string","minLength":1,"maxLength":64,"description":"Document ID returned by search_memory, listDocuments, or getDocument; valid only for forget"},"action":{"type":"string","enum":["save","forget"],"default":"save"},"containerTag":{"type":"string","minLength":1,"maxLength":160,"description":"Optional memory space tag"},"sourceFolder":{"type":"string","minLength":1,"maxLength":4096,"description":"Absolute current workspace folder. Use when the MCP client does not provide exactly one workspace root."}},"anyOf":[{"required":["content"]},{"properties":{"action":{"const":"forget"}},"required":["action","documentId"]}],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":false}},{"name":"consolidate_memory","description":"Create or refresh the consolidated checkpoint for one project immediately. Originals are retained; sourceFolder identifies the current project when projectId is omitted.","inputSchema":{"type":"object","properties":{"projectId":{"type":"string","minLength":1,"maxLength":160,"description":"Project provenance ID. Omit to derive it from sourceFolder or the MCP workspace root."},"sourceFolder":{"type":"string","minLength":1,"maxLength":4096,"description":"Absolute current workspace folder. Use when the MCP client does not provide exactly one workspace root."}},"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},{"name":"listMemories","description":"List recent memory indexes across all physical spaces; use getDocument for full details. An exact topic filters by content label, and an explicit containerTag restricts the physical space.","inputSchema":{"type":"object","properties":{"page":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1,"maximum":50},"containerTag":{"type":"string","minLength":1,"maxLength":160,"description":"Optional memory space tag"},"topic":{"type":"string","minLength":1,"maxLength":80,"description":"Optional exact topic label; use __unclassified__ for documents without a topic"}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},{"name":"listDocuments","description":"List stored document indexes with topic and provenance across all physical spaces; use getDocument for full details. An exact topic filters by content label, and an explicit containerTag restricts the physical space.","inputSchema":{"type":"object","properties":{"page":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1,"maximum":50},"containerTag":{"type":"string","minLength":1,"maxLength":160,"description":"Optional memory space tag"},"topic":{"type":"string","minLength":1,"maxLength":80,"description":"Optional exact topic label; use __unclassified__ for documents without a topic"}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},{"name":"getDocument","description":"Read one memory document from Cloudflare D1. Organization summaries include source IDs; pass nextCursor as sourceCursor for the next page. Cursor pages contain source identities only, without document content. Continue while hasMore is true, including empty pages.","inputSchema":{"type":"object","properties":{"documentId":{"type":"string","minLength":1},"sourceCursor":{"type":"string","minLength":1,"maxLength":2048,"description":"Organization source page cursor; returns source identities without document content"}},"required":["documentId"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},{"name":"listTopics","description":"List content topics across all legacy and shared memory spaces, including the count of unclassified documents.","inputSchema":{"type":"object","properties":{"page":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},{"name":"listSpaces","description":"List physical memory spaces and legacy project-folder provenance tags for compatibility. Use listTopics for ordinary browsing.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},{"name":"whoAmI","description":"Show the active self-hosted Remnifold context. sourceFolder can identify the current workspace when client roots are unavailable.","inputSchema":{"type":"object","properties":{"sourceFolder":{"type":"string","minLength":1,"maxLength":4096,"description":"Absolute current workspace folder. Use when the MCP client does not provide exactly one workspace root."}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}]"###).expect("static tool schemas")
 }
@@ -196,7 +195,6 @@ fn single_root_folder(response: &Value) -> Option<std::path::PathBuf> {
 /// roots/list の応答から作業プロジェクトの文脈を決める。
 fn roots_workspace(config: &Config, response: &Value) -> Option<Value> {
     let folder = single_root_folder(response)?;
-    // インストール先そのものを作業プロジェクトとして記録しない。
     let executable_root = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent()?.parent().map(Path::to_path_buf))
@@ -442,17 +440,13 @@ fn call_tool(server: &Server, name: &str, args: &Value) -> Result<Value> {
 }
 
 pub fn start() -> Result<()> {
-    // Setup（Velopack）導入版では、確認と取得を別スレッドで行う（適用はログオン時の update-apply だけ）。
-    // 管理外のビルドでは何もしない。標準出力は MCP 専用のため、このスレッドは何も出力しない。
     crate::app_update::spawn_background();
     let server = Arc::new(Server::default());
     let mut workers = Vec::new();
-    // 読み取りは常時このスレッドに残し、roots応答をAPI処理と独立して受信する。
     let mut input = io::stdin().lock();
     let mut buffer = Vec::new();
     loop {
         buffer.clear();
-        // 1MiBを超える行は保存せず末尾まで消費する。
         let mut oversized = false;
         loop {
             let available = input.fill_buf()?;
@@ -552,7 +546,6 @@ pub fn start() -> Result<()> {
     Ok(())
 }
 
-// 入力・URL・HTTP例外の本文をクライアントへ転送しない。
 fn safe_error(error: &anyhow::Error) -> String {
     let message = error.to_string();
     let known = [
@@ -861,11 +854,6 @@ mod tests {
         }
 
         #[test]
-        fn a_relative_folder() {
-            assert_eq!(rejected(json!("relative/path")), FAILURE);
-        }
-
-        #[test]
         fn a_folder_that_is_not_a_string() {
             assert_eq!(rejected(json!(3)), FAILURE);
         }
@@ -883,7 +871,6 @@ mod tests {
             assert_eq!(rejected(json!(file.to_string_lossy())), FAILURE);
         }
 
-        // Git 管理外のフォルダーを実体と違う大文字小文字で渡しても、フック（get_project_context）と同じ識別になる。
         #[cfg(windows)]
         #[test]
         fn a_folder_outside_git_gets_the_same_tag_as_the_hook() {
@@ -979,7 +966,6 @@ mod tests {
             assert_eq!(single_root_folder(&response), Some(here));
         }
 
-        // 実体と大文字小文字が違う字面でも、識別はフックと同じく字面のまま作る。
         #[cfg(windows)]
         #[test]
         fn a_root_keeps_the_letter_case_the_client_sent() {
@@ -989,7 +975,6 @@ mod tests {
             assert_eq!(single_root_folder(&response), Some(upper));
         }
 
-        // フックが受け取る cwd と同じ形にそろえる（Windows の canonicalize は `\\?\` を付ける）。
         #[test]
         fn a_root_is_reported_without_the_extended_length_prefix() {
             let here = std::env::current_dir().unwrap().canonicalize().unwrap();

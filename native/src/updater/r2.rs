@@ -101,7 +101,6 @@ pub(super) fn latest_ci(context: &Context, commit: &str, version: &str) -> Resul
     let runs = runs["workflow_runs"]
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("RELEASE_CI_NOT_SUCCESSFUL"))?;
-    // ページ上限に達した一覧だけでは最新の CI を確定できない。
     ensure!(runs.len() < 100, "RELEASE_CI_DISCOVERY_LIMIT");
     let run = runs
         .iter()
@@ -243,7 +242,6 @@ fn anchor_status(
     index: &protocol::VersionIndex,
     mut fetch: impl FnMut(u32) -> Result<Value>,
 ) -> Result<()> {
-    // commit status は新しい順。同じ公開実行の最新状態が失敗なら、古い成功で復活させない。
     let wanted_url = protocol::status_url(index.run_id, index.run_attempt);
     for page in 1..=10 {
         let statuses = fetch(page)?;
@@ -300,7 +298,6 @@ fn download(
             && url.fragment().is_none(),
         "INVALID_DISTRIBUTION_URL"
     );
-    // GitHub の認証ヘッダー・Cookie・資格情報を渡さず、転送も追従しない。
     if client.is_none() {
         *client = Some(
             reqwest::blocking::Client::builder()

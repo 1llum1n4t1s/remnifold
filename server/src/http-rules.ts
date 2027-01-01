@@ -1,8 +1,5 @@
-// HTTP 層の入力検証と行の型判定のうち、入力だけから決まるもの。I/O（D1・AI・時計）を持たない。
-// readJson は Request の本文だけを読む。index.ts がここの結果に従って動く。
 export type JsonObject = Record<string, unknown>;
 
-// JSON escapingを含む最大長のcontent、entityContext、metadataをまとめて収容する。
 export const MAX_BODY_BYTES = 2 * 1024 * 1024;
 
 export type MemoryRow = {
@@ -99,8 +96,6 @@ export function isDocumentIndexRow(value: unknown): value is DocumentIndexRow {
     typeof value.content_preview === "string";
 }
 
-// 省略可能な真偽値オプションの検証。undefined（省略）だけを許し、null を含む他の値は 400 にする。
-// 値の利用側は従来どおり `=== true` で判定する。
 export function assertOptionalBoolean(body: JsonObject, name: string): void {
   if (body[name] !== undefined && typeof body[name] !== "boolean") throw new HttpError(400, `${name} must be a boolean`);
 }
@@ -162,7 +157,6 @@ export async function readJson(request: Request): Promise<JsonObject> {
       while (true) {
         const { value, done } = await reader.read();
         if (done) break;
-        // Request.text()と同じBOM除去・置換後の長さを、巨大chunkでも小分けに数える。
         for (let offset = 0; offset < value.byteLength; offset += 16_384) {
           append(decoder.decode(value.subarray(offset, offset + 16_384), { stream: true }));
         }
@@ -170,7 +164,6 @@ export async function readJson(request: Request): Promise<JsonObject> {
       append(decoder.decode());
       if (pending) parts.push(pending);
     } catch (error) {
-      // 上流のcancel完了が遅くても、既に確定した413応答を待たせない。
       void reader.cancel().catch(() => undefined);
       throw error;
     } finally {
@@ -213,9 +206,6 @@ export function automaticEnrichmentAllowed(metadata: JsonObject): boolean {
   return !isObject(memoryIndex) || memoryIndex.recallable !== false;
 }
 
-// D1 の過負荷（キュー滞留・10秒窓の資源超過など）を示す公式エラー文言だけを判定する。
-// 出典: https://developers.cloudflare.com/d1/observability/debug-d1/
-// 例外の cause に包まれて届く場合もあるため、たどれる範囲の message を確認する。
 export function isD1Overload(error: unknown): boolean {
   for (let current: unknown = error, depth = 0; current && depth < 4; depth++) {
     const message = current instanceof Error ? current.message : typeof current === "string" ? current : "";

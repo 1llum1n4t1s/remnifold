@@ -116,16 +116,10 @@ mod tests {
             assert!(scope.contains("github.repository == '1llum1n4t1s/remnifold'"));
             assert!(scope.contains("github.workflow_ref == format('{0}/.github/workflows/ci.yml@{1}', github.repository, github.ref)"));
         }
-        // r2-staging は release/* だけに許可する（main を許可しない）。main への push は
-        // Windows を含む全ターゲットが秘密情報を持たない validation Environment で検証だけを行う。
-        // main を名指しするのは rust-cache の保存条件（save-if）だけに限る。Environment の選択・ステージ・
-        // 公開の条件に main が入らないことを、行単位で確かめる。
         for line in workflow
             .lines()
             .filter(|line| line.contains("refs/heads/main"))
         {
-            // main を名指しするのは、キャッシュの保存条件と、実行量を絞る条件（concurrency）だけ。
-            // どれも資格情報・Environment・ステージ・公開には関わらない。
             let line = line.trim();
             assert!(
                 line == "save-if: ${{ github.ref == 'refs/heads/main' }}"
@@ -178,9 +172,6 @@ mod tests {
         assert!(publisher.contains("cargo xtask r2-publish --apply"));
     }
 
-    // 検証 job は並列に走る。公開（publish-r2）は publish-r2 以外の全 job を needs に並べ、if で各 job の
-    // result が success であることを確かめる。job を追加しても needs への追加漏れ（= テスト失敗のまま公開）を
-    // 汎用に検出できるよう、job ID の一覧から検査する。
     #[test]
     fn publisher_needs_every_job_and_contract_jobs_hold_no_credentials() {
         let workflow = include_str!("../../.github/workflows/ci.yml");
@@ -190,7 +181,6 @@ mod tests {
         unique.sort_unstable();
         unique.dedup();
         assert_eq!(unique.len(), ids.len(), "job IDs must be unique");
-        // 速い検査の job（main の push を含む全 event で走る）と、job ID に対応する runs-on。
         const FAST_JOBS: [(&str, &str); 3] = [
             ("server-contracts", "ubuntu-24.04"),
             ("windows-native-contracts", "windows-latest"),
@@ -224,7 +214,6 @@ mod tests {
         );
         assert_publisher_requires_each_job(publisher, &needs, &others);
 
-        // 新しい検証 job は資格情報・Environment を持たず、名前が公開 witness の job 名と重ならない。
         for (id, runner) in FAST_JOBS {
             assert_fast_job_contract(job(&blocks, id), id, runner);
         }
@@ -232,7 +221,6 @@ mod tests {
         assert!(server.contains("run: cargo xtask type-check\n"));
         assert!(server.contains("run: cargo xtask server-test "));
         assert!(server.contains("run: git diff --check\n"));
-        // Linux 側は Windows 専用の cygpath・.exe を使わない。
         assert!(!server.contains("cygpath") && !server.contains("node.exe"));
         let native = job(&blocks, "windows-native-contracts");
         assert!(native.contains("run: cargo xtask native-test\n"));
@@ -256,8 +244,6 @@ mod tests {
     fn assert_fast_job_contract(block: &str, id: &str, runner: &str) {
         assert!(block.contains(&format!("\n    name: {id}\n")));
         assert!(block.contains(&format!("\n    runs-on: {runner}\n")));
-        // main の push の CI を速い検査だけにするため、これらの job は条件なしで全 event で走る。
-        // job の if を書くと main や feature ブランチで検査が黙って外れるので禁止する。
         assert!(
             !block.contains("\n    if:"),
             "{id} must run for every event without a job condition"
@@ -289,7 +275,6 @@ mod tests {
         assert!(block.contains("remnifold-ci-paths.exe\" reports \"$CI_ROOT/validation\""));
     }
 
-    // 各検証コマンドはちょうど1回だけ走る（分割で落としたり重複させたりしない）。
     fn assert_each_verification_command_runs_once(workflow: &str) {
         for command in [
             "cargo xtask type-check",
@@ -309,11 +294,6 @@ mod tests {
         block.split("\n      - name: ").skip(1).collect()
     }
 
-    // Setup（Velopack）の配信ワークフローの契約。main のコミットに付けた版タグ v<x.y.z> の push（またはそのタグを
-    // ref にした手動起動）で起動し、公開バケットへ書くのは、gate がタグと「同じコミットの main の ci.yml の成功」を
-    // 確かめた後の 4 チャネル（win・osx・linux-x64・linux-arm64）の配信 job だけ。gate は Secrets・Environment を
-    // 持たない。厳格な install 経路は 1.0.32 で凍結したので publish-r2 の成功は求めない。ci.yml に署名を持ち込まない
-    // ことも併せて確かめる。
     #[test]
     fn release_velopack_starts_on_version_tags_only_after_the_gate() {
         let workflow = include_str!("../../.github/workflows/release-velopack.yml");
@@ -327,9 +307,7 @@ mod tests {
                 "{forbidden} must not start the release"
             );
         }
-        // concurrency はワークフロー直下ではなく配信 job ごとに掛ける（gate の待機で枠を占有しない）。
         assert!(!workflow.contains("\nconcurrency:"));
-        // 実行可能な Actions を使わない。
         assert!(!workflow.lines().any(|line| {
             line.trim_start()
                 .trim_start_matches("- ")
@@ -387,8 +365,6 @@ mod tests {
         }
     }
 
-    // 配信 job: gate だけを needs に持ち（互いに独立）、タグに限り、Secrets を使う step より前に版タグを照合し、
-    // 配信済みのチャネルは飛ばす。concurrency はチャネルごと（同じ group に入れると待機中の job が取り消される）。
     #[test]
     fn release_velopack_delivery_jobs_need_only_the_gate_and_check_the_tag_before_secrets() {
         let blocks = job_blocks(VELOPACK_WORKFLOW);
@@ -469,7 +445,6 @@ mod tests {
         let windows = job(&blocks, "windows-installer");
         assert!(windows.contains("runs-on: windows-latest"));
         assert!(windows.contains("-Channel win"));
-        // Sigilune は移動タグ v1 を git で取得する（Action とリポジトリ変数の版指定は使わない）。
         assert!(windows.contains("1llum1n4t1s/Sigilune.git refs/tags/v1"));
         assert!(!workflow.contains("vars.SIGILUNE_VERSION"));
         assert!(windows.contains("secrets.SIGILUNE_EMAIL"));
@@ -491,7 +466,6 @@ mod tests {
         assert!(!macos.contains("--pack-id") && !macos.contains("--binary"));
         assert!(macos.contains("-Channel osx"));
         assert!(macos.contains("security delete-keychain"));
-        // Apple の Secrets はキーチェーンの準備 step にだけ渡す。
         let apple_steps: Vec<&str> = steps(macos)
             .into_iter()
             .filter(|step| step.contains("secrets.APPLE_"))
@@ -520,7 +494,6 @@ mod tests {
 
     #[test]
     fn ci_workflow_holds_no_signing() {
-        // 署名は ci.yml へ入れない。
         let ci = include_str!("../../.github/workflows/ci.yml").to_ascii_lowercase();
         assert!(!ci.contains("sigilune") && !ci.contains("authenticode"));
     }
@@ -536,7 +509,6 @@ mod tests {
         assert!(script.contains("workflows/ci.yml/runs"));
         assert!(script.contains("r.get(\"head_branch\") == branch"));
         assert!(script.contains("head_sha"));
-        // 失敗・取消は待たずに即失敗にする。厳格な公開（publish-r2）は求めない。
         assert!(script.contains("concluded"));
         assert!(!script.contains("attempts/$run_attempt/jobs"));
         assert!(!script.contains("== \"publish-r2\""));
@@ -573,7 +545,6 @@ mod tests {
         ] {
             assert!(release_tag_identity(&json!("1.0.33"), reference, "tag").is_err());
         }
-        // ref の名前が合っていても、ブランチなら拒否する。
         assert!(release_tag_identity(&json!("1.0.33"), "refs/tags/v1.0.33", "branch").is_err());
         assert!(release_tag_identity(&json!("1.0.33"), "refs/tags/v1.0.33", "").is_err());
         for version in [
@@ -600,9 +571,9 @@ mod tests {
         assert!(workflow.contains("remnifold-ci-paths.exe\" reports \"$CI_ROOT/validation\""));
         assert!(workflow.contains("cargo xtask ci-release-branch"));
         assert!(!workflow.contains("shell: 'remnifold_ci.exe"));
-        let install = workflow.find("rustup toolchain install 1.100.1").unwrap();
+        let install = workflow.find("rustup toolchain install 1.101.0").unwrap();
         let helper = workflow
-            .find("rustup run 1.100.1 rustc --edition 2024 dev/src/ci_runner.rs")
+            .find("rustup run 1.101.0 rustc --edition 2024 dev/src/ci_runner.rs")
             .unwrap();
         let configure = workflow
             .find("remnifold-ci-paths.exe\" ensure-directory")
@@ -672,13 +643,13 @@ mod tests {
             "Action must skip release runs"
         );
         if id == "native-package" {
-            assert!(condition.contains("matrix.target == 'x86_64-pc-windows-msvc' &&"));
+            assert!(condition.contains(
+                "(matrix.target == 'x86_64-pc-windows-msvc' || matrix.target == 'x86_64-unknown-linux-gnu') &&"
+            ));
         }
         assert!(step.contains("save-if: ${{ github.ref == 'refs/heads/main' }}"));
     }
 
-    // ci.yml の Action は許可リストのものだけを 40 桁のコミット SHA で固定して使う。その step は release 以外の
-    // run だけで動き（release の run は R2 の資格情報を持つ）、publish-r2 と secrets を参照する step には置かない。
     #[test]
     fn ci_actions_are_allowlisted_sha_pinned_and_kept_out_of_release_credentials() {
         let workflow = include_str!("../../.github/workflows/ci.yml");
@@ -690,9 +661,21 @@ mod tests {
             .count();
         assert_eq!(
             pinned, 4,
-            "rust-cache runs in the Windows package and the three contract jobs"
+            "rust-cache runs in the x64 package targets and the three contract jobs"
         );
-        // 固定 target（キャッシュ対象）は release 以外の run だけ。release は run/attempt 別の build を使う。
+        for (id, key) in [
+            ("server-contracts", "contracts-linux-x64"),
+            ("windows-native-contracts", "contracts-windows-x64"),
+        ] {
+            assert!(job(&blocks, id).contains(&format!("          shared-key: {key}\n")));
+            assert!(job(&blocks, "native-package").contains(&format!("'{key}'")));
+        }
+        let package = job(&blocks, "native-package");
+        for (name, shipped, light) in [("LTO", "thin", "off"), ("CODEGEN_UNITS", "1", "16")] {
+            assert!(package.contains(&format!(
+                "          CARGO_PROFILE_RELEASE_{name}: ${{{{ github.event_name == 'push' && '{shipped}' || '{light}' }}}}\n"
+            )));
+        }
         assert_eq!(
             workflow
                 .matches("if [[ \"$GITHUB_REF\" != refs/heads/release/* ]]; then build=")
@@ -717,11 +700,7 @@ mod tests {
                 1
             );
         }
-        // Action の許可・固定・配置は ci_actions_are_allowlisted_sha_pinned_and_kept_out_of_release_credentials が検査する。
         assert!(!workflow.contains("setup-node") && !workflow.contains("upload-artifact"));
-        // 4 ターゲットは GitHub 提供ランナーがネイティブにビルドする。target と runs-on の対応を厳密に照合する
-        // （Linux x64 は glibc の下限を保つため ubuntu-latest ではなく ubuntu-24.04 に固定）。
-        // matrix は固定の4件（式・fromJSON・縮小行列を使わない）。feature ブランチの Linux 1構成への縮小は廃止した。
         for (os, target) in [
             ("windows-latest", "x86_64-pc-windows-msvc"),
             ("macos-latest", "aarch64-apple-darwin"),
@@ -739,13 +718,9 @@ mod tests {
         assert!(workflow.contains("      matrix:\n        # "));
         assert!(!workflow.contains("fromJSON") && !workflow.contains("{\"os\":"));
         assert!(!workflow.contains("target: x86_64-apple-darwin"));
-        // 手元ビルドの local-input 方式は廃止した。
         assert!(!workflow.contains("local-input"));
         let blocks = job_blocks(workflow);
         let matrix = job(&blocks, "native-package");
-        // 全ターゲットのパッケージ作成は、main・feature ブランチの push では走らせない。PR・手動実行・release/* の push・
-        // 版タグの push のときだけ。job の if の式は一字一句固定する（緩めると main の CI が重くなり、
-        // 絞りすぎると配信後の事後確認や strict 公開が止まる）。
         assert!(matrix.contains(
             "\n    if: ${{ github.event_name != 'push' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/tags/v') }}\n"
         ));
@@ -756,7 +731,6 @@ mod tests {
             1,
             "only native-package carries a job-level push filter"
         );
-        // 4 つの step は全ターゲットで無条件に動く（PR・手動実行・release/*・版タグでは実際にビルドと検証を行う）。
         for name in [
             "Prepare pinned native build tools",
             "Build native consumer archive",
@@ -772,14 +746,12 @@ mod tests {
                 .unwrap();
             assert!(!step.contains("if:"), "{name} must run for every target");
         }
-        // ステージは r2-stage を 1 回だけ、ターゲットで分岐せずに呼ぶ。
         let stage = matrix
             .split_once("      - name: Stage verified native archive")
             .unwrap()
             .1;
         assert_eq!(stage.matches("cargo xtask r2-stage").count(), 1);
         assert!(!stage.contains("$CI_TARGET\" ==") && !stage.contains("if [["));
-        // ランナーの取り違えは、toolchain の導入直後（ビルド前）に host と matrix.target の一致で防ぐ。
         let install = matrix
             .find("      - name: Install locked Rust toolchain")
             .unwrap();
@@ -791,15 +763,12 @@ mod tests {
             .unwrap();
         assert!(install < assert_host && assert_host < prepare);
         assert!(workflow.contains("absolute executable paths are not intercepted"));
-        // SHA 固定の Action は Dependabot（github-actions）が SHA と版コメントを更新する。
         assert!(
             include_str!("../../.github/dependabot.yml")
                 .contains("  - package-ecosystem: github-actions\n    directory: /\n")
         );
     }
 
-    // main の push の CI は速い検査だけで、配信の関門（wait-main-ci.sh）はその run の成功を待つ。版タグの push では
-    // 全構成を事後確認として走らせる。トリガーと concurrency が崩れると、関門が待つ run が消える・全構成が走らなくなる。
     #[test]
     fn ci_triggers_run_version_tags_and_never_cancel_the_gate_run() {
         let workflow = include_str!("../../.github/workflows/ci.yml");
@@ -814,7 +783,6 @@ mod tests {
         assert!(header.contains("    branches-ignore:\n      - 'dependabot/**'\n"));
         assert!(header.contains("\n  workflow_dispatch:\n"));
         assert!(!header.contains("schedule:"));
-        // 同じ SHA の別 event（手動実行・タグ・PR）が、待機中の main の run と同じ group に入って取り消さない。
         let group = header
             .lines()
             .find_map(|line| line.trim().strip_prefix("group: "))
@@ -834,8 +802,6 @@ mod tests {
         }
     }
 
-    // Literal command inspection complements the PATH guard. It intentionally does
-    // not claim to prove the value of dynamically calculated executable paths.
     fn native_commands(source: &str) -> bool {
         let compact: String = source.chars().filter(|c| !c.is_whitespace()).collect();
         compact.split("Command::new(").skip(1).all(|tail| {

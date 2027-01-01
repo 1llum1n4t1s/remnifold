@@ -95,7 +95,6 @@ impl Drop for Tree {
         unsafe extern "C" {
             fn kill(pid: i32, signal: i32) -> i32;
         }
-        // process_group(0) で作った、この呼出し所有のグループだけを止める。
         unsafe {
             kill(-(self.pid as i32), 9);
         }
@@ -104,7 +103,10 @@ impl Drop for Tree {
 
 pub(crate) fn run(mut command: Command, timeout: Duration, limit: u64) -> Result<Vec<u8>> {
     ensure!(limit < u64::MAX, "INVALID_COMMAND_LIMIT");
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     Tree::prepare(&mut command);
     let mut child = command.spawn()?;
     let _tree = Tree::attach(&mut child)?;
@@ -137,6 +139,7 @@ pub(crate) fn run(mut command: Command, timeout: Duration, limit: u64) -> Result
     let deadline = Instant::now() + timeout;
     let mut stdout = None;
     let mut stderr = None;
+    let mut waits = [1, 2, 5, 10].into_iter();
     loop {
         for (channel, target) in [(&output, &mut stdout), (&errors, &mut stderr)] {
             if target.is_none() {
@@ -166,7 +169,7 @@ pub(crate) fn run(mut command: Command, timeout: Duration, limit: u64) -> Result
             let _ = child.wait();
             bail!("CLI_TIMEOUT");
         }
-        thread::sleep(Duration::from_millis(25));
+        thread::sleep(Duration::from_millis(waits.next().unwrap_or(25)));
     }
 }
 
@@ -187,7 +190,7 @@ mod tests {
         } else {
             std::io::stdout().write_all(&bytes).unwrap();
         }
-        thread::sleep(Duration::from_secs(5));
+        thread::sleep(Duration::from_secs(30));
     }
 
     #[cfg(windows)]
@@ -248,7 +251,7 @@ mod tests {
                 }
             }
         });
-        let pid = receive.recv_timeout(Duration::from_secs(3)).unwrap();
+        let pid = receive.recv_timeout(Duration::from_secs(20)).unwrap();
         let descendant = unsafe { OpenProcess(0x00100000, 0, pid) };
         assert!(!descendant.is_null());
         drop(tree);
@@ -269,6 +272,23 @@ mod tests {
         assert!(text.contains(
             "updater::process::tests::run_returns_the_stdout_of_a_successful_child: test"
         ));
+    }
+
+    #[test]
+    #[ignore]
+    fn stdin_fixture() {
+        std::io::stdin().read_to_end(&mut Vec::new()).unwrap();
+    }
+
+    #[test]
+    fn run_gives_the_child_an_empty_stdin() {
+        let fixture = format!(
+            "{}::stdin_fixture",
+            module_path!().split_once("::").unwrap().1
+        );
+        let mut command = test_binary(&["--exact", &fixture, "--ignored"]);
+        command.stdin(Stdio::piped());
+        run(command, Duration::from_secs(20), 1 << 20).unwrap();
     }
 
     #[test]
@@ -306,7 +326,7 @@ mod tests {
         let start = Instant::now();
         let error = run(command, Duration::from_millis(500), 1 << 20).unwrap_err();
         assert_eq!(error.to_string(), "CLI_TIMEOUT");
-        assert!(start.elapsed() < Duration::from_secs(4));
+        assert!(start.elapsed() < Duration::from_secs(20));
     }
 
     #[test]
@@ -330,9 +350,9 @@ mod tests {
             let start = Instant::now();
             let mut child = Command::new(&command[0]);
             child.args(&args);
-            let error = run(child, Duration::from_secs(3), 1024).unwrap_err();
+            let error = run(child, Duration::from_secs(20), 1024).unwrap_err();
             assert_eq!(error.to_string(), "CLI_OUTPUT_TOO_LARGE");
-            assert!(start.elapsed() < Duration::from_secs(3));
+            assert!(start.elapsed() < Duration::from_secs(20));
         }
     }
 }

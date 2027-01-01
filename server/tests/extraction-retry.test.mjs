@@ -1,22 +1,17 @@
-// cron での事実・トピック抽出の拾い直し（retryMissingExtractions）。通常の補強が途中で止まった行を、
-// 既存の15分 cron が30分に1件だけ、extractEnrichment を1回呼んで回復する。埋め込みは呼ばず、版と updated_at は変えない。
 import test, { assert } from "./support/test.mjs";
 import { fixture, output, embedding } from "./worker-fixture.mjs";
 import worker from "../src/index.ts";
 
 const CRON = "*/15 * * * *";
 const SLOT = 900_000;
-// 毎時15分・45分の枠（15分枠の番号が奇数）。枠の外は毎時0分・30分。
 const IN_SLOT = Date.UTC(2026, 5, 1, 0, 15);
 const OUT_SLOT = Date.UTC(2026, 5, 1, 0, 0);
-// テストの Worker は時計が 2026-10-21T01:00Z に固定されている（保存した行の created_at がこの日になる）。その日の枠（01:15）。
 const WORKER_NOW = "2026-10-21T01:00:00.000Z";
 const TODAY_SLOT = Date.UTC(2026, 9, 21, 1, 15);
 const FACT = { subject: "Remnifold", predicate: "stores memories in", object: "D1", confidence: 0.9, exclusive: false };
 
 const minutesAgo = (minutes) => new Date(Date.now() - minutes * 60_000).toISOString();
 const gate = () => { let release; const promise = new Promise((resolve) => { release = resolve; }); return { promise, release }; };
-// 専用の ctx で cron を始め、その cron の仕事だけを待てるようにする。
 function startCron(event, env) {
   const tasks = [];
   worker.scheduled(event, env, { waitUntil: (task) => tasks.push(Promise.resolve(task).then(() => ({ status: "fulfilled" }), (error) => ({ status: "rejected", error: String(error) }))) });
@@ -28,7 +23,6 @@ async function until(check, message) {
   assert.ok(false, message);
 }
 
-// 抽出（messages）と埋め込み（text）の AI 呼び出しを数える差し替え。
 function setup(f, behavior = async () => ({ facts: [FACT], topics: ["Validation"] })) {
   const state = { extracts: [], embeds: 0, behavior, vectors: new Map() };
   f.env.AI_ENRICHMENT_MODE = "on";
@@ -46,7 +40,6 @@ function setup(f, behavior = async () => ({ facts: [FACT], topics: ["Validation"
   return state;
 }
 
-// 抽出が未完了の行。保存は AI なしで行い（応答後の補強を走らせない）、状態を直接書いて「途中で止まった行」にする。
 async function pending(f, customId, content, { fact = "pending", topic = "pending", age = 30, metadata } = {}) {
   const mode = f.env.AI_ENRICHMENT_MODE;
   f.env.AI_ENRICHMENT_MODE = "off";
@@ -62,7 +55,6 @@ const row = (f, id) => f.db.prepare(`SELECT embedding_status, embedded_at, fact_
 const retry = (f, id) => f.db.prepare("SELECT source_revision, attempts, next_attempt_at FROM memory_extraction_retries WHERE memory_id = ?").get(id);
 const facts = (f, id) => f.db.prepare("SELECT subject, predicate, object, status, updated_at FROM facts WHERE source_memory_id = ?").all(id);
 const topics = (f, id) => f.db.prepare("SELECT topic FROM memory_topics WHERE memory_id = ? ORDER BY topic").all(id).map((entry) => entry.topic);
-// 既定は、同じ fixture で呼ぶたびに次の枠（30分後）へ進める。同じ枠を続けて使うと2回目は確保できないため。
 const nextSlot = (f) => IN_SLOT + (f.slotIndex = (f.slotIndex ?? -1) + 1) * 2 * SLOT;
 const cron = async (f, scheduledTime = nextSlot(f)) => { worker.scheduled({ cron: CRON, scheduledTime }, f.env, f.ctx); return f.drain(); };
 const withFixture = (name, run, options) => test(name, async () => {
@@ -70,7 +62,6 @@ const withFixture = (name, run, options) => test(name, async () => {
   try { await run(f); } finally { await f.drain(); f.db.close(); }
 });
 
-// 180秒のタイマーだけを手動にし、片付け（clearTimeout）を観測する。
 function manualTimeout() {
   const original = { set: globalThis.setTimeout, clear: globalThis.clearTimeout };
   const timers = [];
@@ -215,7 +206,6 @@ withFixture("a failing row stops after 3 attempts with 6h/24h backoff, and a new
   await cron(f);
   assert.equal(s.extracts.length, 3, "no call after 3 attempts");
   assert.equal(row(f, id).fact_status, "failed");
-  // 編集や /v4/enrich で版が変わると、1回目から再開する。
   f.db.prepare("UPDATE memories SET topic_revision = 'next-revision' WHERE id = ?").run(id);
   await cron(f);
   assert.equal(s.extracts.length, 4);
@@ -271,7 +261,6 @@ withFixture("concurrent crons call the AI once for the same row", async (f) => {
   const id = await pending(f, "race", "body race");
   const crons = [startCron({ cron: CRON, scheduledTime: IN_SLOT }, f.env), startCron({ cron: CRON, scheduledTime: IN_SLOT }, f.env)];
   await until(() => s.extracts.length >= 1, "extraction started");
-  // 抽出が止まっている間に、枠を確保できなかった方の cron だけが終わる。
   const finished = crons.map((started) => started.finished());
   await Promise.race(finished);
   hold.release();
@@ -314,7 +303,6 @@ withFixture("after 180 seconds the result is dropped as a failure, the timer is 
     assert.match(row(f, id).enrichment_error, /timed out after 180s/);
     assert.equal(retry(f, id).attempts, 1);
     hold.release();
-    // 解放後の続きは microtask だけで進むので、1 回のマクロタスクの後に結果が出そろう。
     await tick(0);
     await f.drain();
     assert.deepEqual(facts(f, id), []);
@@ -339,7 +327,6 @@ withFixture("rows that must not be picked cause no AI call, while an eligible ol
     disabledBoth: await pending(f, "disabled", "body disabled", { fact: "disabled", topic: "disabled" }),
   };
   f.db.prepare("UPDATE memories SET embedded_at = ? WHERE id = ?").run(minutesAgo(5), skipped.enriched);
-  // 埋め込みが未完了の行。埋め込みの拾い直し（別の段）の対象にならないよう、埋め込みの値は持たせておく。
   f.db.prepare("UPDATE memories SET embedding_status = 'processing', embedding_json = json(?) WHERE id = ?").run(JSON.stringify(embedding), skipped.notEmbedded);
   f.db.prepare("UPDATE memories SET is_forgotten = 1 WHERE id = ?").run(skipped.forgotten);
   f.db.prepare("UPDATE memories SET metadata_json = json_set(metadata_json, '$.memoryIndex.recallable', json('false')) WHERE id = ?").run(skipped.recallableFalse);
@@ -370,9 +357,7 @@ withFixture("the candidate SELECT uses the partial index and neither scans memor
   assert.ok(!plan.some((detail) => detail.includes("TEMP B-TREE")), plan.join("\n"));
 });
 
-// 期限付き一括モード（EXTRACTION_BACKLOG_UNTIL）。通常の枠（毎時0分・30分）の外の OUT_SLOT でも動くことで、一括モードかどうかを見分ける。
 const DAY = 86_400_000;
-// pending は AI の設定を一時的に切り替えるので、並行に呼ばず順に作る。
 async function pendingMany(f, count, prefix = "bulk") {
   const ids = [];
   for (let i = 0; i < count; i++) ids.push(await pending(f, `${prefix}-${i}`, `body ${prefix} ${i}`, { age: 30 + i }));
@@ -394,7 +379,6 @@ withFixture("backlog mode: unset, empty, invalid, past, over 7 days and after th
   assert.equal(s.extracts.length, 3, "a deadline exactly 7 days ahead is bulk mode");
 });
 
-// 抽出が未完了の 25 件と、その日の記録 300 件（忙しい日）。バックログ期限は翌日。
 async function backlogOfTwentyFiveOnBusyDay(f) {
   await pendingMany(f, 25);
   f.db.prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)

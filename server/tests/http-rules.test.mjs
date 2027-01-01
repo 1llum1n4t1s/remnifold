@@ -12,8 +12,6 @@ const validRow = () => ({
 const post = (body, headers = {}) => new Request("https://example.test/v4/search", { method: "POST", body, headers });
 const httpError = (status, message) => (error) => error instanceof HttpError && error.status === status && error.message === message;
 
-// ---- isMemoryRow ----
-
 test("isMemoryRow: a complete row with every nullable column null", () => {
   assert.equal(isMemoryRow(validRow()), true);
 });
@@ -49,8 +47,6 @@ test("isMemoryRow: a nullable column holding a number", () => {
 test("isMemoryRow: a nullable column left undefined", () => {
   assert.equal(isMemoryRow({ ...validRow(), embedding_json: undefined }), false);
 });
-
-// ---- readJson ----
 
 test("readJson: an empty body is an empty object", async () => {
   assert.deepEqual(await readJson(post("")), {});
@@ -109,8 +105,6 @@ test("readJson: a body of exactly the limit is accepted", async () => {
   assert.equal((await readJson(post(`{"q":"${filler}"}`))).q.length, filler.length);
 });
 
-// ---- isD1Overload ----
-
 test("isD1Overload: the overload message", () => {
   assert.equal(isD1Overload(new Error("D1_ERROR: D1 DB is overloaded. Requests queued for too long.")), true);
 });
@@ -138,8 +132,6 @@ for (const [name, value] of [["another error", new Error("boom")], ["null", null
     assert.equal(isD1Overload(value), false);
   });
 }
-
-// ---- queryInteger ----
 
 const url = (query) => new URL(`https://example.test/v4/topics${query}`);
 

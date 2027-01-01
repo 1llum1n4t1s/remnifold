@@ -5,10 +5,8 @@ use std::path::{Path, PathBuf};
 use std::{collections::HashSet, fs, process::Command, sync::OnceLock, time::Duration};
 
 pub(crate) fn compile_regex(p: &str) -> regex::Regex {
-    // JavaScript's word boundary is ASCII, including next to Japanese prose.
     regex::Regex::new(&p.replace(r"\b", r"(?-u:\b)")).expect("constant regex")
 }
-// 固定式だけを呼出し箇所ごとに共有し、動的な式は保持しない。
 macro_rules! re {
     ($pattern:literal) => {{
         static PATTERN: std::sync::LazyLock<regex::Regex> =
@@ -57,6 +55,21 @@ pub fn truncate_utf16(value: &str, limit: usize) -> String {
         })
         .collect()
 }
+pub(crate) fn utf16_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+pub(crate) fn utf8_lines(
+    reader: impl std::io::BufRead,
+) -> impl Iterator<Item = std::io::Result<Option<String>>> {
+    reader.split(b'\n').map(|line| {
+        line.map(|mut bytes| {
+            if bytes.last() == Some(&b'\r') {
+                bytes.pop();
+            }
+            String::from_utf8(bytes).ok()
+        })
+    })
+}
 pub fn codex_home() -> PathBuf {
     std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
@@ -68,7 +81,7 @@ pub fn home_dir() -> PathBuf {
         .unwrap_or_default()
 }
 
-use crate::paths::CONFIG_NAMES;
+use crate::paths::{CONFIG_NAMES, parse_user_json};
 fn env_first(names: &[&str]) -> String {
     names
         .iter()
@@ -107,8 +120,6 @@ pub fn normalize_endpoint(value: &str) -> Result<String> {
     Ok(endpoint.to_string().trim_end_matches('/').to_owned())
 }
 
-// 接続設定を読む。`home` は旧来の Codex home（--codex-home の明示指定）で、
-// 新しい場所に設定が無いときの移行元と、Codex の会話記録の場所として使う。
 pub fn load_config(home: Option<&Path>) -> Result<Config> {
     let home = home.map(Path::to_path_buf).unwrap_or_else(codex_home);
     let roots = crate::paths::Roots::current();
@@ -126,7 +137,6 @@ pub fn load_config(home: Option<&Path>) -> Result<Config> {
     load_config_with(home, roots, &codex_home(), env_url, env_key)
 }
 
-// 環境（既定の Codex home・環境変数の接続値）を呼び出し側が決める形の load_config。
 fn load_config_with(
     home: PathBuf,
     roots: crate::paths::Roots,
@@ -135,8 +145,6 @@ fn load_config_with(
     env_key: String,
 ) -> Result<Config> {
     let mut raw = json!({});
-    // 移行元は既定の Codex home だけにする（--codex-home で明示した会話記録の場所からは移さない）。
-    // 新旧どちらにも無い場合だけ、明示した場所の旧設定を（コピーせずに）読む。
     let explicit = || {
         CONFIG_NAMES
             .iter()
@@ -146,7 +154,7 @@ fn load_config_with(
     if let Some(path) = crate::paths::config_file(&roots, default_codex_home)?.or_else(explicit) {
         match fs::read(&path)
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|bytes| parse_user_json(&bytes).ok())
             .filter(Value::is_object)
         {
             Some(value) => raw = value,
@@ -184,15 +192,13 @@ fn load_config_with(
 }
 
 pub fn read_settings(config: &Config) -> Value {
-    // 接続ファイルが壊れ環境変数で接続できる場合も、設定は旧ファイルから回復する。
-    // 新しい場所を先に、旧来の Codex home を後に見る。
     let raw = CONFIG_NAMES
         .iter()
         .flat_map(|name| [config.roots.config.join(name), config.codex_home.join(name)])
         .find_map(|path| {
             fs::read(path)
                 .ok()
-                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .and_then(|bytes| parse_user_json(&bytes).ok())
                 .filter(Value::is_object)
         })
         .unwrap_or_else(|| config.raw.clone());
@@ -258,7 +264,6 @@ pub fn absolute_path(path: &Path) -> Result<PathBuf> {
     Ok(normalized)
 }
 
-// `C:\repo`・`C:/repo` は scp 形式ではなくローカルのドライブパス。
 fn is_windows_drive_path(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/')
@@ -268,7 +273,6 @@ fn normalize_remote(raw: &str) -> String {
     normalize_remote_with(raw, cfg!(windows))
 }
 
-// ドライブパスの判定を入れる前の正規化（`C:\Repo` を `c/\repo` にしていた）。旧 containerTag の復元だけに使う。
 fn normalize_remote_with(raw: &str, drive_paths_are_local: bool) -> String {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -311,7 +315,6 @@ fn normalize_remote_with(raw: &str, drive_paths_are_local: bool) -> String {
     normalized.to_lowercase()
 }
 
-// 作業ディレクトリが属するリポジトリの最上位。Git 管理外なら作業ディレクトリ自身の絶対パス。
 fn project_root(cwd: &Path) -> Result<PathBuf> {
     let git_root = git(&["rev-parse", "--show-toplevel"], cwd);
     Ok(if git_root.is_empty() {
@@ -325,16 +328,11 @@ pub fn get_project_context(cwd: &Path) -> Result<Value> {
     Ok(project_context_at(&project_root(cwd)?))
 }
 
-// 解決済みの最上位からプロジェクト名と containerTag を求める。
-// 読み取り文脈でも同じ最上位を使うため、git の子プロセスを重ねて起動しないよう分けている。
 fn project_context_at(root: &Path) -> Value {
     let remote = normalize_remote(&git(&["remote", "get-url", "origin"], root));
     project_context_for(root, remote)
 }
 
-// origin がドライブパス（`C:\Repo`）のリポジトリが、ドライブパスの判定を入れる前に使っていた containerTag。
-// 識別が変わり過去の記憶を想起できなくなるのを避けるため、読み取りのタグにだけ加える。
-// 判定の対象外（Windows 以外、ドライブパス以外、識別が変わらない）なら None。
 fn legacy_container_tag(root: &Path, raw_origin: &str) -> Option<String> {
     let raw = raw_origin.trim();
     if !cfg!(windows) || !is_windows_drive_path(raw) {
@@ -344,7 +342,6 @@ fn legacy_container_tag(root: &Path, raw_origin: &str) -> Option<String> {
     legacy["containerTag"].as_str().map(str::to_owned)
 }
 
-// `remote` は normalize_remote 済みの origin（無ければ空）。git を起動しない判断だけの部分。
 fn project_context_for(root: &Path, remote: String) -> Value {
     let name_source = if remote.is_empty() {
         root.to_string_lossy().into_owned()
@@ -364,8 +361,7 @@ fn project_context_for(root: &Path, remote: String) -> Value {
     } else {
         without_suffix
     };
-    let project = regex::Regex::new("[^a-z0-9]+")
-        .unwrap()
+    let project = re!("[^a-z0-9]+")
         .replace_all(&repo_name.to_lowercase(), "_")
         .trim_matches('_')
         .chars()
@@ -570,7 +566,6 @@ fn api_with_limit(
         retry_after_ms: None,
     })?;
     let status = response.status();
-    // Retry-After は秒数の形式だけを読む（日付形式や不正値は無視して None）。上限は1時間。
     let retry_after_ms = response
         .headers()
         .get(reqwest::header::RETRY_AFTER)
@@ -606,7 +601,7 @@ fn api_with_limit(
             .or_else(|| detail.get("message"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        let unsupported = status.as_u16()==400 && regex::Regex::new("(?i)container.?tag.*required|all.?containers.*(?:unsupported|invalid|unknown)|unsupported.*all.?containers").unwrap().is_match(detail);
+        let unsupported = status.as_u16()==400 && re!("(?i)container.?tag.*required|all.?containers.*(?:unsupported|invalid|unknown)|unsupported.*all.?containers").is_match(detail);
         return Err(ApiError {
             status: Some(status.as_u16()),
             unsupported_global_search: unsupported,
@@ -644,11 +639,13 @@ pub fn atomic_write(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
     }
     let _ = private;
     let mut output = options.open(&temporary)?;
-    output.write_all(bytes)?;
-    output.sync_all()?;
+    let written = output.write_all(bytes).and_then(|()| output.sync_all());
     drop(output);
-    fs::rename(temporary, path)?;
-    Ok(())
+    let replaced = written.and_then(|()| fs::rename(&temporary, path));
+    if replaced.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    Ok(replaced?)
 }
 
 #[cfg(test)]
@@ -1113,6 +1110,25 @@ mod tests {
             "Remnifold configuration must contain valid JSON. Values are never printed.";
         fn loaded(config: Config) -> (String, String, Value) {
             (config.base_url, config.api_key, config.raw)
+        }
+        #[test]
+        fn a_leading_byte_order_mark_is_accepted() {
+            let env = env();
+            write(
+                &env.roots.config,
+                "\u{feff}{\"baseUrl\":\"https://m.example\",\"apiKey\":\"k\",\"recallMode\":\"all\"}",
+            );
+            let config = load(&env, "", "").unwrap();
+            assert_eq!(config.api_key, "k");
+            assert_eq!(read_settings(&config)["recallMode"], "all");
+        }
+        #[test]
+        fn a_failed_replacement_leaves_no_temporary_file() {
+            let env = env();
+            let occupied = env.roots.state.join("occupied");
+            fs::create_dir_all(occupied.join("child")).unwrap();
+            assert!(atomic_write(&occupied, b"x", true).is_err());
+            assert_eq!(fs::read_dir(&env.roots.state).unwrap().count(), 1);
         }
         #[test]
         fn a_file_with_padded_values_is_trimmed_and_keeps_other_fields() {

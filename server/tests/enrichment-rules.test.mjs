@@ -10,13 +10,9 @@ const httpError = (status, message) => (error) => error instanceof HttpError && 
 const payload = (facts, topics = ["Cloudflare D1"]) => JSON.stringify({ facts, topics });
 const fact = (overrides = {}) => ({ subject: "Remnifold", predicate: "uses", object: "D1", confidence: 0.9, exclusive: false, ...overrides });
 
-// ---- normalizedFactPart ----
-
 test("normalizedFactPart: width, case and whitespace are folded", () => {
   assert.equal(normalizedFactPart("  Ｃloud \n FLARE\t d "), "cloud flare d");
 });
-
-// ---- cleanFactPart ----
 
 test("cleanFactPart: a string with inner and outer whitespace", () => {
   assert.equal(cleanFactPart("  Ｃloud \n  flare ", 100), "Cloud flare");
@@ -37,8 +33,6 @@ test("cleanFactPart: a string longer than the maximum", () => {
 test("cleanFactPart: a cut that would split a surrogate pair", () => {
   assert.equal(cleanFactPart("a😀b", 2), "a");
 });
-
-// ---- normalizeTopic ----
 
 test("normalizeTopic: a plain content topic", () => {
   assert.equal(normalizeTopic("Cloudflare D1"), "Cloudflare D1");
@@ -104,8 +98,6 @@ test("normalizeTopic: a project label with a short word", () => {
   assert.equal(normalizeTopic("project plan"), "project plan");
 });
 
-// ---- validatedTopics ----
-
 test("validatedTopics: labels are normalized in order", () => {
   assert.deepEqual(validatedTopics([" Cloudflare ", "ＴypeScript"]), ["Cloudflare", "TypeScript"]);
 });
@@ -134,8 +126,6 @@ test("validatedTopics: a label that is not a content topic", () => {
   assert.throws(() => validatedTopics(["Cloudflare", "__unclassified__"]), httpError(400, "metadata.topics labels must be content topics up to 80 characters"));
 });
 
-// ---- parseEnrichmentPayload ----
-
 test("parseEnrichmentPayload: a fact with every field", () => {
   assert.deepEqual(parseEnrichmentPayload(payload([fact({ exclusive: true })])), {
     facts: [{ subject: "Remnifold", predicate: "uses", object: "D1", confidence: 0.9, exclusive: true }],
@@ -151,15 +141,15 @@ test("parseEnrichmentPayload: facts may be omitted", () => {
   assert.deepEqual(parseEnrichmentPayload('{"topics":["Cloudflare D1"]}'), { facts: [], topics: ["Cloudflare D1"] });
 });
 
-for (const [name, text] of [["not JSON", "{"], ["an array", "[]"], ["facts that are not a list", '{"facts":{},"topics":[]}'], ["topics that are not a list", '{"facts":[],"topics":"x"}']]) {
+test("parseEnrichmentPayload: not JSON", () => {
+  assert.throws(() => parseEnrichmentPayload("{"), (error) => error instanceof Error);
+});
+
+for (const [name, text] of [["an array", "[]"], ["null", "null"], ["facts that are not a list", '{"facts":{},"topics":[]}'], ["topics that are not a list", '{"facts":[],"topics":{}}']]) {
   test(`parseEnrichmentPayload: ${name}`, () => {
-    assert.throws(() => parseEnrichmentPayload(text), (error) => error instanceof Error);
+    assert.throws(() => parseEnrichmentPayload(text), { message: "Workers AI returned an invalid enrichment payload" });
   });
 }
-
-test("parseEnrichmentPayload: a payload that is not an object names the failure", () => {
-  assert.throws(() => parseEnrichmentPayload("[]"), { message: "Workers AI returned an invalid enrichment payload" });
-});
 
 test("parseEnrichmentPayload: facts that are not objects are skipped", () => {
   assert.deepEqual(parseEnrichmentPayload(payload([null, "x", 3, fact()])).facts, [
@@ -217,8 +207,6 @@ test("parseEnrichmentPayload: fact parts are cut at their limits", () => {
   const long = parseEnrichmentPayload(payload([fact({ subject: "s".repeat(300), predicate: "p".repeat(300), object: "o".repeat(1500) })])).facts[0];
   assert.deepEqual([long.subject.length, long.predicate.length, long.object.length], [200, 160, 1000]);
 });
-
-// ---- cleanConsolidationText ----
 
 test("cleanConsolidationText: control characters are removed but line breaks and tabs stay", () => {
   assert.equal(cleanConsolidationText("a\u0000b\nc\td\u007f\u000b", 100), "ab\nc\td");

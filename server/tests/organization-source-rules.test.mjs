@@ -1,5 +1,5 @@
 import test, { assert } from "./support/test.mjs";
-import { pageSize, parseSourceCursor, sourceEntry } from "../src/organization-source-rules.ts";
+import { parseSourceCursor, sourceEntry } from "../src/organization-source-rules.ts";
 
 const token = (items) => encodeURIComponent(JSON.stringify(items));
 const parse = (cursor, kind = "summary") => parseSourceCursor(cursor, "doc", kind, "root", "r1");
@@ -9,8 +9,6 @@ const rejection = (reason) => ({ rejection: reason });
 const row = (overrides = {}) => ({ id: "m-1", containerTag: "space", createdAt: "c", updatedAt: "u", revision: "r1", forgotten: 0, generated: 0, checkpoint: 0, filepath: null, filepathTruncated: 0, ...overrides });
 const member = (overrides = {}) => ({ id: "m-1", source_revision: "r1", ...overrides });
 const at = (phase, g = "", after = "") => ({ phase, group: g, after });
-
-// ---- parseSourceCursor ----
 
 test("parseSourceCursor: a direct position", () => {
   assert.deepEqual(parse(token(direct())), { position: { phase: "direct", group: "", after: "m-1" } });
@@ -131,22 +129,6 @@ test("parseSourceCursor: a direct phase with a group id", () => {
 test("parseSourceCursor: a direct phase with an empty after value", () => {
   assert.deepEqual(parse(token(direct(""))), rejection("invalid"));
 });
-
-// ---- pageSize ----
-
-test("pageSize: a value above 50", () => {
-  assert.equal(pageSize(1000), 50);
-});
-
-test("pageSize: NaN", () => {
-  assert.equal(pageSize(Number.NaN), 50);
-});
-
-test("pageSize: Infinity", () => {
-  assert.equal(pageSize(Number.POSITIVE_INFINITY), 50);
-});
-
-// ---- sourceEntry ----
 
 test("sourceEntry: an ordinary document", () => {
   assert.deepEqual(sourceEntry(row(), member(), at("direct")), { id: "m-1", containerTag: "space", createdAt: "c", updatedAt: "u", sourceKind: "document" });

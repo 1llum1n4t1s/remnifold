@@ -1,4 +1,3 @@
-// 認証済みWorkerと移行済みSQLiteを使う検証の共通fixture。シナリオは呼び出し元に置く。
 import test, { assert } from "./support/test.mjs";
 import { migrations, applyMigrations } from "./support/migrations.mjs";
 

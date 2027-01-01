@@ -3,10 +3,8 @@ import {
   base64, bearerToken, csrfCookie, escapeHtml, isTokenShape, isVerifierShape, parseRegistration, registrationIdentity, validRedirect,
 } from "../src/mcp-oauth-rules.ts";
 
-const TOKEN = "A".repeat(41) + "-_"; // 43 base64url characters
+const TOKEN = "A".repeat(41) + "-_";
 const registration = (fields) => JSON.stringify({ redirect_uris: ["https://client.example/callback"], ...fields });
-
-// ---- base64 ----
 
 test("base64: no bytes", () => {
   assert.equal(base64(new Uint8Array([])), "");
@@ -27,8 +25,6 @@ test("base64: two bytes lose their padding character", () => {
 test("base64: three bytes need no padding", () => {
   assert.equal(base64(new Uint8Array([1, 2, 3])), "AQID");
 });
-
-// ---- escapeHtml ----
 
 test("escapeHtml: an ampersand", () => {
   assert.equal(escapeHtml("a&b"), "a&amp;b");
@@ -53,8 +49,6 @@ test("escapeHtml: an already escaped entity is escaped again", () => {
 test("escapeHtml: text without special characters", () => {
   assert.equal(escapeHtml("plain text 記憶"), "plain text 記憶");
 });
-
-// ---- validRedirect ----
 
 test("validRedirect: an https callback on a public host", () => {
   assert.equal(validRedirect("https://client.example/callback"), true);
@@ -188,8 +182,6 @@ test("validRedirect: an https .internal host", () => {
   assert.equal(validRedirect("https://svc.internal/cb"), false);
 });
 
-// ---- bearerToken ----
-
 test("bearerToken: a well-formed header", () => {
   assert.equal(bearerToken(`Bearer ${TOKEN}`), TOKEN);
 });
@@ -221,8 +213,6 @@ test("bearerToken: two spaces after the scheme", () => {
 test("bearerToken: another scheme", () => {
   assert.equal(bearerToken(`Basic ${TOKEN}`), "");
 });
-
-// ---- isTokenShape / isVerifierShape ----
 
 test("isTokenShape: 43 base64url characters", () => {
   assert.equal(isTokenShape(TOKEN), true);
@@ -272,8 +262,6 @@ test("isVerifierShape: a plus sign", () => {
   assert.equal(isVerifierShape(`${"v".repeat(42)}+`), false);
 });
 
-// ---- registrationIdentity ----
-
 test("registrationIdentity: an IPv4 address", () => {
   assert.equal(registrationIdentity("192.0.2.1"), "192.0.2.1");
 });
@@ -301,8 +289,6 @@ test("registrationIdentity: a character outside the address alphabet", () => {
 test("registrationIdentity: a forwarded list of addresses", () => {
   assert.equal(registrationIdentity("1.2.3.4, 5.6.7.8"), "unknown");
 });
-
-// ---- parseRegistration ----
 
 test("parseRegistration: the minimum metadata", () => {
   assert.deepEqual(parseRegistration(registration({})), { redirectUris: ["https://client.example/callback"], name: "OAuth client" });
@@ -413,8 +399,6 @@ test("parseRegistration: an unsupported response type", () => {
 test("parseRegistration: response types that are not an array", () => {
   assert.equal(parseRegistration(registration({ response_types: "code" })), null);
 });
-
-// ---- csrfCookie ----
 
 test("csrfCookie: no cookies", () => {
   assert.equal(csrfCookie(""), "");

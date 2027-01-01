@@ -152,12 +152,10 @@ test('organization core: stale reset cannot erase a newer active capture or its 
       try {await Promise.race([gate,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Reset barrier did not release')),5000);})]);}
       finally {clearTimeout(timer);}
     };
-    // B has observed the old retryable generation but has not executed its reset CAS.
     stale=f.api('/v4/organize/prepare',{});
     let timer;
     try {await Promise.race([paused,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Reset barrier was not reached')),5000);})]);}
     finally {clearTimeout(timer);}
-    // A wins the reset and publishes while B still holds the stale read.
     const reading=await prepare(f);assert.equal(reading.group.generation,original+1);
     assert.equal((await f.api('/v4/organize/commit',{batchId:reading.batchId,summaries:[],coverage:[],groupProgress:{status:'partial',memo:'Both complete source IDs support the final decision, with decision dates unknown.'}})).status,200);
     const ready=await prepare(f);assert.equal(ready.group.phase,'ready');
