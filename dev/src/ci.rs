@@ -648,6 +648,7 @@ mod tests {
             ));
         }
         assert!(step.contains("save-if: ${{ github.ref == 'refs/heads/main' }}"));
+        assert!(step.contains("prefix-key: v0-rust-${{ hashFiles('Cargo.toml') }}"));
     }
 
     #[test]

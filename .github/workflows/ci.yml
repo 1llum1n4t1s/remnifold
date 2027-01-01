@@ -132,6 +132,8 @@ jobs:
         if: ${{ (matrix.target == 'x86_64-pc-windows-msvc' || matrix.target == 'x86_64-unknown-linux-gnu') && !startsWith(github.ref, 'refs/heads/release/') }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # 最適化の設定だけを変えてもキーは変わらず、古い成果物が残って毎回コンパイルし直すので、設定のハッシュを含める。
+          prefix-key: v0-rust-${{ hashFiles('Cargo.toml') }}
           shared-key: ${{ matrix.target == 'x86_64-pc-windows-msvc' && 'contracts-windows-x64-long-paths' || 'contracts-linux-x64' }}
           workspaces: '. -> target'
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -264,6 +266,8 @@ jobs:
         if: ${{ !startsWith(github.ref, 'refs/heads/release/') }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # 最適化の設定だけを変えてもキーは変わらず、古い成果物が残って毎回コンパイルし直すので、設定のハッシュを含める。
+          prefix-key: v0-rust-${{ hashFiles('Cargo.toml') }}
           shared-key: contracts-linux-x64
           workspaces: '. -> target'
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -377,6 +381,8 @@ jobs:
         if: ${{ !startsWith(github.ref, 'refs/heads/release/') }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # 最適化の設定だけを変えてもキーは変わらず、古い成果物が残って毎回コンパイルし直すので、設定のハッシュを含める。
+          prefix-key: v0-rust-${{ hashFiles('Cargo.toml') }}
           shared-key: contracts-windows-x64-long-paths
           workspaces: '. -> target'
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -486,6 +492,8 @@ jobs:
         if: ${{ !startsWith(github.ref, 'refs/heads/release/') }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # 最適化の設定だけを変えてもキーは変わらず、古い成果物が残って毎回コンパイルし直すので、設定のハッシュを含める。
+          prefix-key: v0-rust-${{ hashFiles('Cargo.toml') }}
           key: long-paths
           workspaces: '. -> target'
           save-if: ${{ github.ref == 'refs/heads/main' }}

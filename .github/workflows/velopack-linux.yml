@@ -80,6 +80,8 @@ jobs:
         if: ${{ !startsWith(github.ref, 'refs/heads/release/') }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # 最適化の設定だけを変えてもキーは変わらず、古い成果物が残って毎回コンパイルし直すので、設定のハッシュを含める。
+          prefix-key: v0-rust-${{ hashFiles('Cargo.toml') }}
           workspaces: '. -> target'
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
