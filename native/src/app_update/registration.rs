@@ -925,6 +925,10 @@ mod tests {
     fn the_state_follows_a_move_a_missing_cli_and_a_partial_removal() {
         let dir = std::env::temp_dir().join(format!("remnifold-reg-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
+        // 実在しないことを確かめられるパスを使う（GitHub の Windows ランナーには `D:\a` がある）。
+        let path = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+        let (a, b) = (path("a"), path("b"));
+        let (a, b) = (a.as_str(), b.as_str());
         let set = |items: &[&str]| -> BTreeSet<String> {
             items.iter().map(|item| item.to_string()).collect()
         };
@@ -939,35 +943,35 @@ mod tests {
         let expect = |executable: Option<&str>, done: &[&str], former: &[&str], logon: bool| {
             (executable.map(str::to_owned), set(done), set(former), logon)
         };
-        let mut state = fresh_state(&State::default(), "/a");
+        let mut state = fresh_state(&State::default(), a);
         state.done = set(&["claude", "codex"]);
         state.logon = true;
         settle(&mut state, true);
         assert_eq!(
             row(&state),
-            expect(Some("/a"), &["claude", "codex"], &[], true)
+            expect(Some(a), &["claude", "codex"], &[], true)
         );
-        let mut state = fresh_state(&state, "/b");
-        assert_eq!(row(&state), expect(Some("/b"), &[], &["/a"], false));
+        let mut state = fresh_state(&state, b);
+        assert_eq!(row(&state), expect(Some(b), &[], &[a], false));
         state.done = set(&["codex"]);
         state.logon = true;
         settle(&mut state, false);
-        assert_eq!(row(&state), expect(Some("/b"), &["codex"], &["/a"], true));
+        assert_eq!(row(&state), expect(Some(b), &["codex"], &[a], true));
         save(&dir, &state).unwrap();
         forget_except(&dir, &["codex"], false).unwrap();
         let state = load(&dir);
-        assert_eq!(row(&state), expect(None, &["codex"], &["/a", "/b"], false));
+        assert_eq!(row(&state), expect(None, &["codex"], &[a, b], false));
         assert_eq!(state.version, None);
-        let next = plan(&state, "/b", "1.0.0", false, |_| true).unwrap();
+        let next = plan(&state, b, "1.0.0", false, |_| true).unwrap();
         assert_eq!((next.fresh, next.tools), (true, vec!["claude", "codex"]));
-        let mut state = fresh_state(&state, "/b");
-        assert_eq!(row(&state), expect(Some("/b"), &[], &["/a"], false));
+        let mut state = fresh_state(&state, b);
+        assert_eq!(row(&state), expect(Some(b), &[], &[a], false));
         state.done = set(&["claude", "codex"]);
         state.logon = true;
         settle(&mut state, true);
         assert_eq!(
             row(&state),
-            expect(Some("/b"), &["claude", "codex"], &[], true)
+            expect(Some(b), &["claude", "codex"], &[], true)
         );
         save(&dir, &state).unwrap();
         forget_except(&dir, &[], false).unwrap();
