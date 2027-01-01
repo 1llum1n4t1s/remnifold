@@ -130,9 +130,12 @@ fn validation_reports_bounded(root: &Path, limit: usize) -> Result<Vec<PathBuf>>
 mod tests {
     use super::*;
     fn root() -> PathBuf {
+        // 並列のテストが同じ時刻を読んでも、フォルダー名が重ならないようにする。
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let root = env::temp_dir().canonicalize().unwrap().join(format!(
-            "remnifold-ci-contract-{}-{}",
+            "remnifold-ci-contract-{}-{}-{}",
             std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
