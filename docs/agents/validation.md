@@ -16,7 +16,7 @@ git diff --check
 
 `cargo xtask updater-test` は `--focus <name>`（`success`、`witness-missing` などの R2 シナリオ名）で 1 件だけを診断できる。全件の契約は実行されず、どのシナリオにも一致しない名前はエラーになる。`check` には指定できない。
 
-`check` は、型チェック、ネイティブテスト、実際の workerd を使うサーバーテスト、ネイティブのクライアント E2E、プラットフォームのパッケージング／検証、ローカルのチェックアウト検証を伴う隔離されたアップデーターテストを組み合わせる（公開は行わない）。成功を報告する前に、検証のアーティファクトと失敗を確認する。`remnifold server-live-test`（リモートのエンドポイント。明示的な依頼があるときだけ）は、通常のチェックには含まれない。事実の抽出を成功条件に残しているため、トピックだけを抽出する現在のサーバーには失敗する（理由は [enrichment-and-topics.md](../design/enrichment-and-topics.md#トピックと-api)）。
+`check` は、型チェック、ネイティブテスト、実際の workerd を使うサーバーテスト、ネイティブのクライアント E2E、プラットフォームのパッケージング／検証、ローカルのチェックアウト検証を伴う隔離されたアップデーターテストを組み合わせる（公開は行わない）。成功を報告する前に、検証のアーティファクトと失敗を確認する。`remnifold server-live-test`（リモートのエンドポイント。明示的な依頼があるときだけ）は、通常のチェックには含まれない。確かめる内容は [enrichment-and-topics.md](../design/enrichment-and-topics.md#トピックと-api) を参照。
 
 プラットフォームパッケージは `cargo xtask package --target <Rust-target>` で作る（任意で `--binary <absolute-prebuilt-executable>`、`--output <absolute-tar.gz-path>`、`--source-commit <sha>`）。既定の `--source-mode commit` は、実際の Git コミット、未追跡のソースがないクリーンなソースファイル、一致する Git blob の識別を要求する。SHA を与えるだけでは、その識別の証明にならない。対応ターゲットは、`x86_64-pc-windows-msvc`、`aarch64-apple-darwin`、`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu` である。パッケージには、`remnifold/bin/remnifold`（Windows: `remnifold.exe`）と、ターゲット、ソースコミット、バージョン、ファイルのダイジェストを結び付ける `native-build.json` が含まれる。パッケージングを行ったチェックアウトから、`cargo xtask verify --target <Rust-target> --binary <same-absolute-executable> --archive <absolute-archive>` で検証する。未コミットまたはエクスポートしたソースのローカルチェックでは、両方のコマンドに `--source-mode checkout` を渡す（Git が使えないときは `--source-commit <sha>` も）。これは公開の準備が整ったことを決して証明しない。公開は別の操作で、バージョンタグで始まる（[Setup installer (Velopack)](setup-installer-velopack.md) を参照）。
 
