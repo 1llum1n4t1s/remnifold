@@ -132,7 +132,7 @@ jobs:
         if: ${{ (matrix.target == 'x86_64-pc-windows-msvc' || matrix.target == 'x86_64-unknown-linux-gnu') && !startsWith(github.ref, 'refs/heads/release/') }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ${{ matrix.target == 'x86_64-pc-windows-msvc' && 'contracts-windows-x64' || 'contracts-linux-x64' }}
+          shared-key: ${{ matrix.target == 'x86_64-pc-windows-msvc' && 'contracts-windows-x64-long-paths' || 'contracts-linux-x64' }}
           workspaces: '. -> target'
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Prepare pinned native build tools
@@ -326,6 +326,9 @@ jobs:
           unset GIT_CONFIG_VALUE_0 GIT_CONFIG_KEY_0 GIT_CONFIG_COUNT CHECKOUT_TOKEN authorization
           git checkout --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Keep dependency paths stable across cache restores
+        # aws-lc-sys は 8.3 形式の短いパスを記録する。復元で短い名前の番号がずれると毎回コンパイルし直すので、短い名前を作らせない。
+        run: fsutil 8dot3name set 1
       - name: Install locked Rust toolchain
         run: rustup toolchain install 1.101.0 --profile minimal && rustup default 1.101.0
       - name: Configure isolated output directories
@@ -374,7 +377,7 @@ jobs:
         if: ${{ !startsWith(github.ref, 'refs/heads/release/') }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: contracts-windows-x64
+          shared-key: contracts-windows-x64-long-paths
           workspaces: '. -> target'
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test native runtime and development contracts
@@ -432,6 +435,9 @@ jobs:
           unset GIT_CONFIG_VALUE_0 GIT_CONFIG_KEY_0 GIT_CONFIG_COUNT CHECKOUT_TOKEN authorization
           git checkout --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Keep dependency paths stable across cache restores
+        # aws-lc-sys は 8.3 形式の短いパスを記録する。復元で短い名前の番号がずれると毎回コンパイルし直すので、短い名前を作らせない。
+        run: fsutil 8dot3name set 1
       - name: Install locked Rust toolchain
         run: rustup toolchain install 1.101.0 --profile minimal && rustup default 1.101.0
       - name: Configure isolated output directories
@@ -480,6 +486,7 @@ jobs:
         if: ${{ !startsWith(github.ref, 'refs/heads/release/') }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          key: long-paths
           workspaces: '. -> target'
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test native client, capture, recall, and ranking

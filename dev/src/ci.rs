@@ -665,10 +665,18 @@ mod tests {
         );
         for (id, key) in [
             ("server-contracts", "contracts-linux-x64"),
-            ("windows-native-contracts", "contracts-windows-x64"),
+            (
+                "windows-native-contracts",
+                "contracts-windows-x64-long-paths",
+            ),
         ] {
             assert!(job(&blocks, id).contains(&format!("          shared-key: {key}\n")));
             assert!(job(&blocks, "native-package").contains(&format!("'{key}'")));
+        }
+        for id in ["windows-native-contracts", "windows-client-contracts"] {
+            let block = job(&blocks, id);
+            let long_paths = block.find("run: fsutil 8dot3name set 1\n").unwrap();
+            assert!(long_paths < block.find("rustup toolchain install").unwrap());
         }
         let package = job(&blocks, "native-package");
         for (name, shipped, light) in [("LTO", "thin", "off"), ("CODEGEN_UNITS", "1", "16")] {
